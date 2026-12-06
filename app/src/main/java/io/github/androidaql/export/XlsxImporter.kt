@@ -83,12 +83,8 @@ object XlsxImporter {
                         it.sliceLabel.isBlank()
                 }
 
-        fun timeShifted(targetEndEpochSec: Long, stepSec: Long = 15L): ParsedXlsxWorkbook {
-            if (rows.isEmpty()) return this
-            val alignedEnd = (targetEndEpochSec / stepSec) * stepSec
-            val maxBucket = rows.maxOf { it.slot.bucketEpochSec }
-            val deltaSec = alignedEnd - maxBucket
-            if (deltaSec == 0L) return this
+        fun shiftBy(deltaSec: Long): ParsedXlsxWorkbook {
+            if (rows.isEmpty() || deltaSec == 0L) return this
             return copy(
                 trip = trip.copy(
                     startEpochSec = trip.startEpochSec?.let { it + deltaSec },
@@ -110,6 +106,13 @@ object XlsxImporter {
                     r.copy(slot = r.slot.copy(bucketEpochSec = r.slot.bucketEpochSec + deltaSec))
                 }
             )
+        }
+
+        fun timeShifted(targetEndEpochSec: Long, stepSec: Long = 15L): ParsedXlsxWorkbook {
+            if (rows.isEmpty()) return this
+            val alignedEnd = (targetEndEpochSec / stepSec) * stepSec
+            val maxBucket = rows.maxOf { it.slot.bucketEpochSec }
+            return shiftBy(alignedEnd - maxBucket)
         }
     }
 
@@ -563,6 +566,13 @@ object XlsxImporter {
         }
         parsed.sortBy { it.slot.bucketEpochSec }
         return parsed
+    }
+
+    fun findStartIndexForOffset(rows: List<ParsedSampleRow>, startOffsetSec: Long): Int {
+        if (rows.isEmpty() || startOffsetSec <= 0L) return 0
+        val baseEpochSec = rows.first().slot.bucketEpochSec
+        val idx = rows.indexOfFirst { (it.slot.bucketEpochSec - baseEpochSec) >= startOffsetSec }
+        return if (idx >= 0) idx else rows.lastIndex
     }
 
     private fun parseFlexLong(raw: String): Long? {

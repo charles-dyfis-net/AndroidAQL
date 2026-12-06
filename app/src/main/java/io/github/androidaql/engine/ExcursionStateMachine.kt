@@ -64,6 +64,16 @@ class ExcursionStateMachine(
     var userExcursionBleMode: BleCollectionMode = BleCollectionMode.PERIODIC_GATT_KEEPALIVE
 
     @Synchronized
+    fun reset() {
+        currentState = CollectorState.IDLE_OUT_OF_RANGE
+        lastBlePacketEpochSec = -1L
+        currentKnownPlaceId = 0
+        isManualExcursionOverride = false
+        wifiLostSinceEpochSec = null
+        manualEndHoldUntilKnownPlaceOrBleTimeout = false
+    }
+
+    @Synchronized
     fun onBleAdvertisement(
         timestampEpochSec: Long,
         connectedKnownPlaceId: Int,

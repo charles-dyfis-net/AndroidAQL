@@ -321,6 +321,9 @@ class MainActivity : AppCompatActivity() {
 
         val rootView = buildRootLayout()
         setContentView(rootView)
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(window)
+        }
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
@@ -565,6 +568,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun captureScreenshotPresetFromIntent(sourceIntent: Intent?) {
+        if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
+            AqlCollectorService.isDebugBuild(this) &&
+            sourceIntent.hasExtra("show_touch_overlay")
+        ) {
+            TouchIndicatorOverlay.isEnabled = sourceIntent.getBooleanExtra("show_touch_overlay", false)
+            if (TouchIndicatorOverlay.isEnabled) {
+                TouchIndicatorOverlay.installOnWindow(window)
+            }
+        }
         if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
             AqlCollectorService.isDevCommandAuthorized(this)
         ) {
@@ -2998,6 +3010,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         dialog.show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(dialog.window)
+        }
     }
 
     // =========================================================================
@@ -3375,6 +3390,9 @@ class MainActivity : AppCompatActivity() {
             .setView(scroll)
             .setPositiveButton(R.string.dialog_close, null)
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(activeHelpDialog?.window)
+        }
     }
 
     private fun splitAtCurrentCursor() {
@@ -3617,6 +3635,9 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.dialog_cancel, null)
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(dialogRef?.window)
+        }
     }
 
     private fun confirmDeleteTrip(exc: ExcursionRecord, initiatedByUnpin: Boolean = false) {
@@ -3838,6 +3859,9 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.dialog_cancel, null)
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(dialogRef?.window)
+        }
     }
 
     private fun showEditOrPromoteNoteDialog(
@@ -3912,6 +3936,9 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.dialog_cancel, null)
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(dialogRef?.window)
+        }
     }
 
     private fun showPromoteNoteToSplitDialog(
@@ -3965,7 +3992,7 @@ class MainActivity : AppCompatActivity() {
         val rightLabel = if (isQuickMarker) null else note.text
 
         val splitTimeStr = exactTimeFmt.format(Instant.ofEpochSecond(alignedSplit))
-        AlertDialog.Builder(this)
+        val promoteDialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.dialog_promote_split_title, splitTimeStr))
             .setMessage(
                 getString(
@@ -3980,6 +4007,9 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton(neutralText) { _, _ -> finishSplit(newRightLabel = null, deleteNote = false) }
             .setNegativeButton(R.string.dialog_cancel, null)
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(promoteDialog.window)
+        }
     }
 
     private fun showTripPickerDialog() {
@@ -3996,7 +4026,7 @@ class MainActivity : AppCompatActivity() {
             options.add(getString(R.string.trips_picker_reload_demo))
             options.add(getString(R.string.trips_demo_replay_xlsx_btn))
         }
-        AlertDialog.Builder(this)
+        val pickerDialog = AlertDialog.Builder(this)
             .setTitle(R.string.dialog_trip_picker_title)
             .setItems(options.toTypedArray()) { _, which ->
                 customWindowStartEpochSec = null
@@ -4019,6 +4049,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(pickerDialog.window)
+        }
     }
 
     private fun slugifyFilenamePart(raw: String, fallback: String): String =

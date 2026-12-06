@@ -8,6 +8,7 @@ import io.github.androidaql.engine.GpsMovementFilter
 import io.github.androidaql.export.XlsxExporter
 import io.github.androidaql.export.XlsxImporter
 import io.github.androidaql.export.XlsxWorkbook
+import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.BleCollectionMode
 import io.github.androidaql.storage.ExcursionRecord
@@ -2431,6 +2432,73 @@ class AqlCoreEngineTest {
             )
         } finally {
             Files.deleteIfExists(secretPath)
+        }
+    }
+
+    @Test
+    fun xlsxImporterFindStartIndexForOffsetMatchesExpectedRows() {
+        assertEquals(0, XlsxImporter.findStartIndexForOffset(emptyList(), 120L))
+
+        val baseEpoch = 1_794_826_692L
+        val rows = listOf(0L, 15L, 30L, 60L, 120L).map { offset ->
+            XlsxImporter.ParsedSampleRow(
+                slot = AqlRingBufferStore.RingSlotRecord(
+                    bucketEpochSec = baseEpoch + offset,
+                    sampleCount = 1,
+                    knownPlaceId = 0,
+                    co2PpmMean = 600,
+                    co2PpmMin = 600,
+                    co2PpmMax = 600,
+                    pm25MeanX10 = 10,
+                    pm25Max = 1,
+                    pm10MeanX10 = 10,
+                    pm10Max = 1,
+                    tempCMeanX10 = 210,
+                    humidityMeanX10 = 400,
+                    batteryPctLast = 90,
+                    rssiDbmLast = -55,
+                    speedMpsX100 = 0,
+                    gpsAccuracyMX10 = 100
+                ),
+                contextState = "FIELD_EXCURSION_ACTIVE",
+                knownPlaceLabel = "",
+                sliceId = null,
+                sliceLabel = ""
+            )
+        }
+
+        assertEquals(0, XlsxImporter.findStartIndexForOffset(rows, 0L))
+        assertEquals(0, XlsxImporter.findStartIndexForOffset(rows, -10L))
+        assertEquals(2, XlsxImporter.findStartIndexForOffset(rows, 30L))
+        assertEquals(3, XlsxImporter.findStartIndexForOffset(rows, 45L))
+        assertEquals(4, XlsxImporter.findStartIndexForOffset(rows, 999L))
+    }
+
+    @Test
+    fun resolveFileInsideDirConfinesPathsToBaseDir() {
+        val baseDir = Files.createTempDirectory("aql_path_confinement_").toFile()
+        try {
+            val direct = AqlCollectorService.resolveFileInsideDir(baseDir, "demo_hospital_trip.xlsx")
+            assertNotNull(direct)
+            assertEquals(File(baseDir.canonicalFile, "demo_hospital_trip.xlsx"), direct)
+
+            val nested = AqlCollectorService.resolveFileInsideDir(baseDir, "nested/demo.xlsx")
+            assertNotNull(nested)
+            assertEquals(File(baseDir.canonicalFile, "nested/demo.xlsx"), nested)
+
+            assertNull(AqlCollectorService.resolveFileInsideDir(baseDir, ""))
+            assertNull(AqlCollectorService.resolveFileInsideDir(baseDir, "   "))
+            assertNull(AqlCollectorService.resolveFileInsideDir(baseDir, "../escape.xlsx"))
+            assertNull(AqlCollectorService.resolveFileInsideDir(baseDir, "nested/../../escape.xlsx"))
+            assertNull(
+                AqlCollectorService.resolveFileInsideDir(
+                    baseDir,
+                    File(baseDir.canonicalFile, "demo_hospital_trip.xlsx").absolutePath
+                )
+            )
+            assertNull(AqlCollectorService.resolveFileInsideDir(baseDir, "/tmp/evil.xlsx"))
+        } finally {
+            baseDir.deleteRecursively()
         }
     }
 }

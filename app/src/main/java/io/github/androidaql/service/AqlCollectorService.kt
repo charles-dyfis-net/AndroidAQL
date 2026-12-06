@@ -350,12 +350,22 @@ class AqlCollectorService : Service() {
         private set
     private var demoTickCounter: Int = 0
     private var demoStreamRows: List<XlsxImporter.ParsedSampleRow> = emptyList()
+    private var demoStreamIntervalMs: Long = 3_000L
+    private var isDemoReplayContextOverrideActive: Boolean = false
+    private var demoReplayForceOutsidePlace: Boolean = false
+    private var demoReplaySpeedMps: Float? = null
+    private var demoReplayGpsAccuracyM: Float? = null
+    private var demoReplaySpeedSource: StepMovementEstimator.SpeedSource? = null
+    private var demoReplayIsLocationActive: Boolean = false
+    private var demoReplayIsStepSensorActive: Boolean = false
 
     private val demoStreamRunnable = object : Runnable {
         override fun run() {
             if (!isDemoStreamRunning) return
             emitNextDemoReplayFrame()
-            mainHandler.postDelayed(this, 3_000L)
+            if (isDemoStreamRunning) {
+                mainHandler.postDelayed(this, demoStreamIntervalMs)
+            }
         }
     }
 
@@ -807,6 +817,39 @@ class AqlCollectorService : Service() {
         }
         if (intent.getBooleanExtra("poke_now", false) || gattScript != null) {
             triggerImmediateKeepAlivePoke(if (gattScript != null) "adb_gatt_script" else "adb_intent_poke")
+        }
+        if (isDebugBuild(this)) {
+            if (intent.getBooleanExtra("demo_playback_stop", false)) {
+                stopDemoStream()
+            }
+            val playbackXlsxPath = intent.getStringExtra("demo_playback_xlsx")?.trim()?.takeIf { it.isNotEmpty() }
+            if (playbackXlsxPath != null) {
+                val file = resolveFileInsideDir(filesDir, playbackXlsxPath)
+                if (file != null) {
+                    val offsetSec = parseIntentLongExtra(intent, "demo_playback_offset_sec", 0L)
+                    val intervalMs = parseIntentLongExtra(intent, "demo_playback_interval_ms", 2_000L)
+                    val titleOverride = intent.getStringExtra("demo_playback_title")
+                    val importPriorNotes = intent.getBooleanExtra("demo_playback_import_prior_notes", false)
+                    val clearExisting = intent.getBooleanExtra("demo_playback_clear_existing", false)
+                    startLivePlaybackFromXlsx(
+                        file = file,
+                        startOffsetSec = offsetSec,
+                        intervalMs = intervalMs,
+                        titleOverride = titleOverride,
+                        importPriorNotes = importPriorNotes,
+                        clearExistingTrips = clearExisting
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseIntentLongExtra(intent: Intent, key: String, defaultValue: Long): Long {
+        val raw = intent.extras?.get(key) ?: return defaultValue
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull() ?: defaultValue
+            else -> defaultValue
         }
     }
 
@@ -1701,7 +1744,7 @@ class AqlCollectorService : Service() {
         readFallbackWifiInfoIfNeeded()
         val knownPlaces = metadataDb.getKnownPlaces()
         val hasPlaces = knownPlaces.isNotEmpty()
-        val matchedPlace = resolveMatchedKnownPlace(knownPlaces)
+        val matchedPlace = if (demoReplayForceOutsidePlace) null else resolveMatchedKnownPlace(knownPlaces)
         val knownPlaceId = matchedPlace?.id ?: 0
 
         val nowSec = decoded.timestampMs / 1000L
@@ -2831,6 +2874,12 @@ class AqlCollectorService : Service() {
     }
 
     private fun refreshEffectiveSpeed() {
+        if (isDemoReplayContextOverrideActive) {
+            latestGpsAccuracyM = demoReplayGpsAccuracyM
+            latestSpeedMps = demoReplaySpeedMps
+            latestSpeedSource = demoReplaySpeedSource ?: StepMovementEstimator.SpeedSource.NONE
+            return
+        }
         val stepSpd = if (isStepSensorActive) {
             stepMovementEstimator.estimateSpeedMps(SystemClock.elapsedRealtime())
         } else {
@@ -3011,8 +3060,10 @@ class AqlCollectorService : Service() {
                     getString(R.string.notif_status_title_monitoring_no_place)
                 }
             ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE -> when {
-                isLocationActive -> getString(R.string.notif_status_title_trip_gps)
-                isStepSensorActive -> getString(R.string.notif_status_title_trip_steps)
+                isLocationActive || (isDemoReplayContextOverrideActive && demoReplayIsLocationActive) ->
+                    getString(R.string.notif_status_title_trip_gps)
+                isStepSensorActive || (isDemoReplayContextOverrideActive && demoReplayIsStepSensorActive) ->
+                    getString(R.string.notif_status_title_trip_steps)
                 else -> getString(R.string.notif_status_title_trip_gps_off)
             }
             ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED ->
@@ -3307,10 +3358,23 @@ class AqlCollectorService : Service() {
     }
 
     fun stopDemoStream() {
-        if (!isDemoStreamRunning) return
+        val wasRunning = isDemoStreamRunning
+        val hadOverride = isDemoReplayContextOverrideActive || demoReplayForceOutsidePlace
         isDemoStreamRunning = false
+        demoStreamIntervalMs = 3_000L
+        isDemoReplayContextOverrideActive = false
+        demoReplayForceOutsidePlace = false
+        demoReplaySpeedMps = null
+        demoReplayGpsAccuracyM = null
+        demoReplaySpeedSource = null
+        demoReplayIsLocationActive = false
+        demoReplayIsStepSensorActive = false
         mainHandler.removeCallbacks(demoStreamRunnable)
-        notifyListeners()
+        if (wasRunning || hadOverride) {
+            refreshEffectiveSpeed()
+            updateOngoingForegroundNotification(force = true)
+            notifyListeners()
+        }
     }
 
     private fun buildSyntheticCgdn1Frame(
@@ -3349,11 +3413,63 @@ class AqlCollectorService : Service() {
         return demoStreamRows
     }
 
+    private fun ensureKnownPlaceByLabel(label: String): KnownPlace {
+        val clean = label.ifBlank { "Home" }
+        metadataDb.getKnownPlaces().firstOrNull { it.label.equals(clean, ignoreCase = true) }?.let { return it }
+        val ssid = if (clean.equals("Home", ignoreCase = true)) "Home-5G" else "$clean-WiFi"
+        return metadataDb.createKnownPlaceWithWifi(clean, ssid, "AA:BB:CC:11:22:33")
+    }
+
+    private fun applyDemoReplayRowContext(row: XlsxImporter.ParsedSampleRow) {
+        val slot = row.slot
+        val isStationary = row.contextState == "STATIONARY_KNOWN_AP" || row.knownPlaceLabel.isNotBlank()
+        if (isStationary) {
+            val place = ensureKnownPlaceByLabel(row.knownPlaceLabel.ifBlank { "Home" })
+            manualKnownPlaceOverrideId = place.id
+            demoReplayForceOutsidePlace = false
+            demoReplaySpeedMps = null
+            demoReplayGpsAccuracyM = null
+            demoReplaySpeedSource = StepMovementEstimator.SpeedSource.NONE
+            demoReplayIsLocationActive = false
+            demoReplayIsStepSensorActive = false
+        } else {
+            manualKnownPlaceOverrideId = 0
+            demoReplayForceOutsidePlace = true
+            demoReplaySpeedMps = slot.speedMps
+            demoReplayGpsAccuracyM = slot.gpsAccuracyM
+            when {
+                slot.gpsAccuracyM != null -> {
+                    demoReplaySpeedSource = StepMovementEstimator.SpeedSource.GPS
+                    demoReplayIsLocationActive = true
+                    demoReplayIsStepSensorActive = true
+                }
+                slot.speedMps != null -> {
+                    demoReplaySpeedSource = StepMovementEstimator.SpeedSource.STEP_CADENCE
+                    demoReplayIsLocationActive = false
+                    demoReplayIsStepSensorActive = true
+                }
+                else -> {
+                    demoReplaySpeedSource = StepMovementEstimator.SpeedSource.NONE
+                    demoReplayIsLocationActive = true
+                    demoReplayIsStepSensorActive = true
+                }
+            }
+        }
+        refreshEffectiveSpeed()
+    }
+
     private fun emitNextDemoReplayFrame() {
         val rows = ensureDemoStreamRows()
         if (rows.isEmpty()) return
+        if (isDemoReplayContextOverrideActive && demoTickCounter >= rows.size) {
+            stopDemoStream()
+            return
+        }
         val row = rows[demoTickCounter % rows.size]
         demoTickCounter++
+        if (isDemoReplayContextOverrideActive) {
+            applyDemoReplayRowContext(row)
+        }
         val slot = row.slot
         val decoded = buildSyntheticCgdn1Frame(
             co2Ppm = slot.co2PpmMean,
@@ -3365,6 +3481,109 @@ class AqlCollectorService : Service() {
             rssiDbm = if (slot.rssiDbmLast > -128) slot.rssiDbmLast else -58
         ) ?: return
         handleDecodedFrame(decoded, isSyntheticDemo = true)
+    }
+
+    /**
+     * Pre-warms the ring buffer and active trip from an `.xlsx` recording up to [startOffsetSec],
+     * then streams subsequent rows live while mirroring movement speed, GPS/step flags, and
+     * status notifications for deterministic demos and screen captures.
+     */
+    fun startLivePlaybackFromXlsx(
+        file: File,
+        startOffsetSec: Long = 0L,
+        intervalMs: Long = 2_000L,
+        titleOverride: String? = null,
+        importPriorNotes: Boolean = false,
+        clearExistingTrips: Boolean = false
+    ): Boolean {
+        if (!file.isFile) return false
+        val parsed = runCatching { file.inputStream().use { XlsxImporter.parseXlsx(it) } }.getOrNull()
+            ?: return false
+        if (parsed.rows.isEmpty()) return false
+
+        stopDemoStream()
+        val startIdx = XlsxImporter.findStartIndexForOffset(parsed.rows, startOffsetSec)
+        val nowBucketSec = (System.currentTimeMillis() / 1000L / 15L) * 15L
+        val deltaSec = nowBucketSec - parsed.rows[startIdx].slot.bucketEpochSec
+        val shifted = parsed.shiftBy(deltaSec)
+
+        if (clearExistingTrips) {
+            for (exc in metadataDb.getExcursions()) {
+                detachActiveExcursionIfMatching(exc.id)
+                metadataDb.deleteExcursion(exc.id)
+            }
+            for (note in metadataDb.getTimelineNotesInRange(0L, Long.MAX_VALUE)) {
+                metadataDb.deleteTimelineNote(note.id)
+            }
+        }
+        if (metadataDb.getKnownPlaces().isEmpty()) {
+            ensureKnownPlaceByLabel("Home")
+        }
+
+        val dev = metadataDb.upsertMonitorDevice(
+            macAddress = shifted.deviceMac,
+            modelCode = "CGDN1 (0x0E)",
+            nickname = shifted.deviceNickname
+        )
+        val placesByLabel = metadataDb.getKnownPlaces().associateBy { it.label }.toMutableMap()
+        for (i in 0..startIdx) {
+            val row = shifted.rows[i]
+            val isStationary = row.contextState == "STATIONARY_KNOWN_AP" || row.knownPlaceLabel.isNotBlank()
+            val placeId = if (isStationary) {
+                val lbl = row.knownPlaceLabel.ifBlank { "Home" }
+                placesByLabel.getOrPut(lbl) { ensureKnownPlaceByLabel(lbl) }.id
+            } else {
+                0
+            }
+            ringStore.writeSlot(row.slot.copy(knownPlaceId = placeId))
+        }
+
+        if (importPriorNotes) {
+            for (n in shifted.notes) {
+                if (n.timestampEpochSec < nowBucketSec) {
+                    metadataDb.addTimelineNote(n.timestampEpochSec, n.text, n.createdEpochSec)
+                }
+            }
+        }
+
+        stateMachine.reset()
+        val startRow = shifted.rows[startIdx]
+        val startStationary = startRow.contextState == "STATIONARY_KNOWN_AP" || startRow.knownPlaceLabel.isNotBlank()
+        if (!startStationary) {
+            val excTitle = titleOverride?.takeIf { it.isNotBlank() } ?: shifted.excursionTitle
+            val exc = metadataDb.startExcursion(
+                deviceId = dev.id,
+                startEpochSec = shifted.rows.first().slot.bucketEpochSec,
+                title = excTitle,
+                isManual = false
+            )
+            metadataDb.updateOngoingExcursionEnd(exc.id, nowBucketSec, closeExcursion = false)
+            activeExcursionId = exc.id
+            manualKnownPlaceOverrideId = 0
+            demoReplayForceOutsidePlace = true
+            stateMachine.onBleAdvertisement(
+                timestampEpochSec = nowBucketSec - 15L,
+                connectedKnownPlaceId = 0,
+                hasConfiguredKnownPlaces = true
+            )
+        } else {
+            val place = ensureKnownPlaceByLabel(startRow.knownPlaceLabel.ifBlank { "Home" })
+            manualKnownPlaceOverrideId = place.id
+            demoReplayForceOutsidePlace = false
+            stateMachine.onBleAdvertisement(
+                timestampEpochSec = nowBucketSec - 15L,
+                connectedKnownPlaceId = place.id,
+                hasConfiguredKnownPlaces = true
+            )
+        }
+
+        demoStreamRows = shifted.rows
+        demoTickCounter = startIdx
+        demoStreamIntervalMs = intervalMs.coerceIn(500L, 15_000L)
+        isDemoReplayContextOverrideActive = true
+        isDemoStreamRunning = true
+        mainHandler.post(demoStreamRunnable)
+        return true
     }
 
     /**
@@ -3493,8 +3712,8 @@ class AqlCollectorService : Service() {
             mergedTempC = latestTempC,
             mergedHumidityPct = latestHumidityPct,
             mergedBatteryPct = latestBatteryPct,
-            isGpsActive = isLocationActive,
-            isStepSensorActive = isStepSensorActive,
+            isGpsActive = isLocationActive || (isDemoReplayContextOverrideActive && demoReplayIsLocationActive),
+            isStepSensorActive = isStepSensorActive || (isDemoReplayContextOverrideActive && demoReplayIsStepSensorActive),
             currentSpeedMps = latestSpeedMps,
             currentSpeedSource = latestSpeedSource,
             currentGpsAccuracyM = latestGpsAccuracyM,
@@ -3820,8 +4039,21 @@ class AqlCollectorService : Service() {
             context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
                 .getBoolean("demo_data_enabled", false)
 
+        fun isDebugBuild(context: Context): Boolean =
+            (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
         fun isDevCommandAuthorized(context: Context): Boolean =
-            (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 ||
-                isDeveloperModeEnabled(context)
+            isDebugBuild(context) || isDeveloperModeEnabled(context)
+
+        internal fun resolveFileInsideDir(baseDir: File, relativePath: String): File? {
+            val trimmed = relativePath.trim()
+            if (trimmed.isEmpty() || File(trimmed).isAbsolute) return null
+            return runCatching {
+                val baseCanon = baseDir.canonicalFile
+                val candidate = File(baseCanon, trimmed).canonicalFile
+                val prefix = baseCanon.path.trimEnd(File.separatorChar) + File.separatorChar
+                if (candidate.path.startsWith(prefix)) candidate else null
+            }.getOrNull()
+        }
     }
 }

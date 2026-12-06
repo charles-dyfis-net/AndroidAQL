@@ -165,6 +165,9 @@ class SettingsScreenDialog(
         }
         dialog = d
         d.show()
+        if (TouchIndicatorOverlay.isEnabled) {
+            TouchIndicatorOverlay.installOnWindow(d.window)
+        }
     }
 
     fun captureFullHeightPng(outputFile: File): Boolean = runCatching {
