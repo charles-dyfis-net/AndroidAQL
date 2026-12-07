@@ -138,8 +138,8 @@
     <string name="trips_switch_trip_btn">Switch Trip</string>
     <string name="trips_choose_trip_btn">Trips</string>
     <string name="trips_14d_window_btn">🗓️ 14d Window</string>
+    <string name="trips_land_zoom_30m">🔍 30m</string>
     <string name="trips_land_zoom_10m">🔍 10m</string>
-    <string name="trips_land_zoom_3m">🔍 3m</string>
     <string name="trips_land_zoom_full">🔍 Full</string>
     <string name="trips_focus_seg_btn">🎯 Seg</string>
     <string name="trips_land_add_note_btn">📝 Note</string>
@@ -151,9 +151,9 @@
     <string name="trips_zoom_view_full_span">🔍 View: Full (%1$s)</string>
     <string name="trips_zoom_active">🔍 Zoom: %1$s of %2$s</string>
     <string name="trips_zoom_preset_full">Full</string>
+    <string name="trips_zoom_preset_1h">1h</string>
     <string name="trips_zoom_preset_30m">30m</string>
     <string name="trips_zoom_preset_10m">10m</string>
-    <string name="trips_zoom_preset_3m">3m</string>
     <string name="trips_edit_done_btn">👁️ Done Editing</string>
     <string name="trips_edit_trip_btn">✏️ Edit Trip</string>
     <string name="trips_cursor_btn">🎯 Cursor</string>

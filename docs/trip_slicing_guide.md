@@ -44,7 +44,7 @@ Trip Start (4:59 PM)    ⇔ 1|2 (5:17 PM)    ⇔ 2|3 (5:44 PM)   ⇔ 3|4 (5:59 P
 Whether you are reviewing a 20-minute errand or a multi-hour excursion, the Trips chart provides several ways to zoom in cleanly and scrub without losing context:
 
 * **Overview Minimap Drag & Tap:** Drag the highlighted viewport thumb left or right—or tap anywhere along the minimap bar—to jump or pan smoothly across the full trip while keeping overall air-quality peaks, yellow divider ticks, and the white cursor marker visible.
-* **Quick-Zoom Presets (Portrait):** Below the chart, the status line displays **`🔍 View: Full (<duration>)`** at full scale or **`🔍 Zoom: <window> of <trip>`** while zoomed in. Tap **`Full`**, **`30m`**, **`10m`**, **`3m`**, or **`🎯 Seg`** to switch zoom windows centered on the cursor (presets wider than the current trip appear dimmed; minimum zoom window is `3m`).
+* **Quick-Zoom Presets (Portrait):** Below the chart, the status line displays **`🔍 View: Full (<duration>)`** at full scale or **`🔍 Zoom: <window> of <trip>`** while zoomed in. Tap **`Full`**, **`1h`**, **`30m`**, **`10m`**, or **`🎯 Seg`** to switch zoom windows centered on the cursor (presets wider than the current trip appear dimmed; minimum pinch/minimap zoom window remains `3m`).
 * **Touch Gestures & Edge Auto-Scroll:**
   * **Two-finger pinch & pan:** Pinch horizontally inside the chart panes to zoom around the focal timestamp, or slide with two fingers to pan.
   * **Double-tap chart:** Double-tap anywhere inside the 3-pane plot area to toggle between zoomed detail and the full trip view.
@@ -100,7 +100,7 @@ Timeline Notes are lightweight point-in-time bookmarks you can drop at an exact 
 
 ## 6. Zero-Scroll Landscape View
 
-Rotate your device to **Landscape** to view all three sensor panes, the Segment Strip, the Overview Minimap, and the compact top bar (`Switch Trip`, **`🔍 10m`** / **`🔍 3m`** / **`🔍 Full`**, **`🎯 Seg`**, **`📝 Note`** in View Mode, **`👁️ Done Editing`**, and **`✂️ Split | -1m | -15s | +15s | +1m`**) simultaneously with zero vertical scrolling. Landscape gives wider horizontal spacing, making long trips, minimap scrubbing, and fine boundary placement even easier.
+Rotate your device to **Landscape** to view all three sensor panes, the Segment Strip, the Overview Minimap, and the compact top bar (`Switch Trip`, **`🔍 30m`** on trips over 2h or **`🔍 10m`** on 10m–2h trips / **`🔍 Full`**, **`🎯 Seg`**, **`📝 Note`** in View Mode, **`👁️ Done Editing`**, and **`✂️ Split | -1m | -15s | +15s | +1m`**) simultaneously with zero vertical scrolling. Landscape gives wider horizontal spacing, making long trips, minimap scrubbing, and fine boundary placement even easier.
 
 ![Zero-scroll Landscape view of the 3-Pane Trip Slicer in Edit Mode](screenshots/trips_landscape.webp)
 

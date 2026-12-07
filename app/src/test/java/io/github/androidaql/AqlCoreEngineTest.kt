@@ -2501,4 +2501,33 @@ class AqlCoreEngineTest {
             baseDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun landscapeQuickZoomTargetScalesWithTripDuration() {
+        assertNull(DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(0L))
+        assertNull(DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(300L))
+        assertNull(DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(600L))
+
+        assertEquals(
+            DualPaneSlicerView.ZOOM_PRESET_10M_SEC,
+            DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(615L)
+        )
+        assertEquals(
+            DualPaneSlicerView.ZOOM_PRESET_10M_SEC,
+            DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(1_800L)
+        )
+        assertEquals(
+            DualPaneSlicerView.ZOOM_PRESET_10M_SEC,
+            DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(7_200L)
+        )
+
+        assertEquals(
+            DualPaneSlicerView.ZOOM_PRESET_30M_SEC,
+            DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(7_215L)
+        )
+        assertEquals(
+            DualPaneSlicerView.ZOOM_PRESET_30M_SEC,
+            DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(51_463L)
+        )
+    }
 }

@@ -1779,9 +1779,16 @@ class DualPaneSlicerView(context: Context) : View(context) {
         // Timeline & Zoom Presets
         const val STEP_SEC = 15L
         const val MIN_VIEWPORT_SPAN_SEC = 180L
+        const val ZOOM_PRESET_1H_SEC = 60L * 60L
         const val ZOOM_PRESET_30M_SEC = 30L * 60L
         const val ZOOM_PRESET_10M_SEC = 10L * 60L
-        const val ZOOM_PRESET_3M_SEC = MIN_VIEWPORT_SPAN_SEC
+        const val LANDSCAPE_QUICK_ZOOM_LONG_TRIP_THRESHOLD_SEC = 2L * ZOOM_PRESET_1H_SEC
+
+        fun computeLandscapeQuickZoomTargetSec(tripSpanSec: Long): Long? = when {
+            tripSpanSec > LANDSCAPE_QUICK_ZOOM_LONG_TRIP_THRESHOLD_SEC -> ZOOM_PRESET_30M_SEC
+            tripSpanSec > ZOOM_PRESET_10M_SEC -> ZOOM_PRESET_10M_SEC
+            else -> null
+        }
         const val MAX_ZOOM_FACTOR = 64f
         const val DEFAULT_VISIBLE_MARGIN_RATIO = 0.10f
         const val MAX_VISIBLE_MARGIN_RATIO = 0.45f

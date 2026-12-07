@@ -134,9 +134,9 @@ class MainActivity : AppCompatActivity() {
     private var zoomControlBar: LinearLayout? = null
     private var zoomStatusView: TextView? = null
     private var zoomFullBtn: Button? = null
+    private var zoom1hBtn: Button? = null
     private var zoom30mBtn: Button? = null
     private var zoom10mBtn: Button? = null
-    private var zoom3mBtn: Button? = null
     private var zoomSegBtn: Button? = null
     private var landZoomToggleBtn: Button? = null
     private var landFocusSegBtn: Button? = null
@@ -1340,9 +1340,9 @@ class MainActivity : AppCompatActivity() {
             zoomControlBar = null
             zoomStatusView = null
             zoomFullBtn = null
+            zoom1hBtn = null
             zoom30mBtn = null
             zoom10mBtn = null
-            zoom3mBtn = null
             zoomSegBtn = null
 
             val landRoot = LinearLayout(this).apply {
@@ -1365,7 +1365,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { showTripPickerDialog() }
             }
             val landZoomBtn = Button(this).apply {
-                text = getString(R.string.trips_land_zoom_10m)
+                text = getString(R.string.trips_land_zoom_30m)
                 isAllCaps = false
                 maxLines = 1
                 minWidth = 0
@@ -1378,14 +1378,10 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         val (tStart, tEnd) = dualPaneSlicerView.getTripBoundsEpochSec()
                         val span = maxOf(DualPaneSlicerView.STEP_SEC, tEnd - tStart)
-                        val target = if (span <= DualPaneSlicerView.ZOOM_PRESET_10M_SEC &&
-                            span > DualPaneSlicerView.ZOOM_PRESET_3M_SEC
-                        ) {
-                            DualPaneSlicerView.ZOOM_PRESET_3M_SEC
-                        } else {
-                            DualPaneSlicerView.ZOOM_PRESET_10M_SEC
+                        val target = DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(span)
+                        if (target != null) {
+                            dualPaneSlicerView.zoomToWindowAroundCursor(target)
                         }
-                        dualPaneSlicerView.zoomToWindowAroundCursor(target)
                     }
                 }
             }
@@ -1583,29 +1579,29 @@ class MainActivity : AppCompatActivity() {
                 }
 
             val fullBtn = makeZoomBtn(getString(R.string.trips_zoom_preset_full), 1f) { dualPaneSlicerView.resetZoom() }
+            val z1hBtn = makeZoomBtn(getString(R.string.trips_zoom_preset_1h), 1f) {
+                dualPaneSlicerView.zoomToWindowAroundCursor(DualPaneSlicerView.ZOOM_PRESET_1H_SEC)
+            }
             val z30Btn = makeZoomBtn(getString(R.string.trips_zoom_preset_30m), 1f) {
                 dualPaneSlicerView.zoomToWindowAroundCursor(DualPaneSlicerView.ZOOM_PRESET_30M_SEC)
             }
             val z10Btn = makeZoomBtn(getString(R.string.trips_zoom_preset_10m), 1f) {
                 dualPaneSlicerView.zoomToWindowAroundCursor(DualPaneSlicerView.ZOOM_PRESET_10M_SEC)
             }
-            val z3Btn = makeZoomBtn(getString(R.string.trips_zoom_preset_3m), 1f) {
-                dualPaneSlicerView.zoomToWindowAroundCursor(DualPaneSlicerView.ZOOM_PRESET_3M_SEC)
-            }
             val segBtn = makeZoomBtn(getString(R.string.trips_focus_seg_btn), 1.15f) { focusCurrentSegmentOrDivider() }
             zoomFullBtn = fullBtn
+            zoom1hBtn = z1hBtn
             zoom30mBtn = z30Btn
             zoom10mBtn = z10Btn
-            zoom3mBtn = z3Btn
             zoomSegBtn = segBtn
 
             val zoomBtnRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(fullBtn)
+                addView(z1hBtn)
                 addView(z30Btn)
                 addView(z10Btn)
-                addView(z3Btn)
                 addView(segBtn)
             }
             val zBar = LinearLayout(this).apply {
@@ -1751,6 +1747,11 @@ class MainActivity : AppCompatActivity() {
 
         stylePresetButton(zoomFullBtn, active = !isZoomed, enabledHint = hasSlots)
         stylePresetButton(
+            zoom1hBtn,
+            active = isZoomed && abs(viewSpanSec - DualPaneSlicerView.ZOOM_PRESET_1H_SEC) <= DualPaneSlicerView.STEP_SEC,
+            enabledHint = hasSlots && tripSpanSec > DualPaneSlicerView.ZOOM_PRESET_1H_SEC
+        )
+        stylePresetButton(
             zoom30mBtn,
             active = isZoomed && abs(viewSpanSec - DualPaneSlicerView.ZOOM_PRESET_30M_SEC) <= DualPaneSlicerView.STEP_SEC,
             enabledHint = hasSlots && tripSpanSec > DualPaneSlicerView.ZOOM_PRESET_30M_SEC
@@ -1760,24 +1761,19 @@ class MainActivity : AppCompatActivity() {
             active = isZoomed && abs(viewSpanSec - DualPaneSlicerView.ZOOM_PRESET_10M_SEC) <= DualPaneSlicerView.STEP_SEC,
             enabledHint = hasSlots && tripSpanSec > DualPaneSlicerView.ZOOM_PRESET_10M_SEC
         )
-        stylePresetButton(
-            zoom3mBtn,
-            active = isZoomed && abs(viewSpanSec - DualPaneSlicerView.ZOOM_PRESET_3M_SEC) <= DualPaneSlicerView.STEP_SEC,
-            enabledHint = hasSlots && tripSpanSec > DualPaneSlicerView.ZOOM_PRESET_3M_SEC
-        )
         val canFocusSeg = hasSlots && (dualPaneSlicerView.slices.size > 1 ||
             (isTripEditMode && dualPaneSlicerView.selectedDividerIndex >= 0))
         stylePresetButton(zoomSegBtn, active = false, enabledHint = canFocusSeg)
 
+        val quickTarget = DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(tripSpanSec)
         landZoomToggleBtn?.apply {
             visibility = if (hasSlots) View.VISIBLE else View.GONE
             text = when {
                 isZoomed -> getString(R.string.trips_land_zoom_full)
-                tripSpanSec in (DualPaneSlicerView.ZOOM_PRESET_3M_SEC + 1L)..DualPaneSlicerView.ZOOM_PRESET_10M_SEC ->
-                    getString(R.string.trips_land_zoom_3m)
+                quickTarget == DualPaneSlicerView.ZOOM_PRESET_30M_SEC -> getString(R.string.trips_land_zoom_30m)
                 else -> getString(R.string.trips_land_zoom_10m)
             }
-            alpha = if (hasSlots && (isZoomed || tripSpanSec > DualPaneSlicerView.MIN_VIEWPORT_SPAN_SEC)) {
+            alpha = if (hasSlots && (isZoomed || quickTarget != null)) {
                 ENABLED_BUTTON_ALPHA
             } else {
                 DISABLED_BUTTON_ALPHA
