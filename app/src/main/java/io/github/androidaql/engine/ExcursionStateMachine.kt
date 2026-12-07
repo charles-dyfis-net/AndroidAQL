@@ -22,6 +22,12 @@ class ExcursionStateMachine(
         FIELD_EXCURSION_SIGNAL_PAUSED
     }
 
+    enum class WifiIdentityAccessState {
+        AVAILABLE,
+        TRANSIENT_UNKNOWN,
+        RESTRICTED_BY_OS
+    }
+
     data class TransitionOutput(
         val previousState: CollectorState,
         val currentState: CollectorState,
@@ -34,7 +40,8 @@ class ExcursionStateMachine(
         val startedByManualOverride: Boolean = false,
         val closedExcursionEndEpochSec: Long? = null,
         val suggestManualTripEndPlaceId: Int? = null,
-        val clearManualTripEndSuggestion: Boolean = false
+        val clearManualTripEndSuggestion: Boolean = false,
+        val closedAutoTripDueToRestrictedWifi: Boolean = false
     )
 
     var wifiLossDebounceSec: Long = wifiLossDebounceSec.coerceAtLeast(0L)
@@ -50,6 +57,9 @@ class ExcursionStateMachine(
         private set
 
     var hasConfiguredKnownPlaces: Boolean = true
+        private set
+
+    var wifiIdentityAccessState: WifiIdentityAccessState = WifiIdentityAccessState.AVAILABLE
         private set
 
     var isManualExcursionOverride: Boolean = false
@@ -68,6 +78,7 @@ class ExcursionStateMachine(
         currentState = CollectorState.IDLE_OUT_OF_RANGE
         lastBlePacketEpochSec = -1L
         currentKnownPlaceId = 0
+        wifiIdentityAccessState = WifiIdentityAccessState.AVAILABLE
         isManualExcursionOverride = false
         wifiLostSinceEpochSec = null
         manualEndHoldUntilKnownPlaceOrBleTimeout = false
@@ -77,12 +88,14 @@ class ExcursionStateMachine(
     fun onBleAdvertisement(
         timestampEpochSec: Long,
         connectedKnownPlaceId: Int,
-        hasConfiguredKnownPlaces: Boolean = this.hasConfiguredKnownPlaces
+        hasConfiguredKnownPlaces: Boolean = this.hasConfiguredKnownPlaces,
+        wifiIdentityAccessState: WifiIdentityAccessState = this.wifiIdentityAccessState
     ): TransitionOutput {
         lastBlePacketEpochSec = max(lastBlePacketEpochSec, timestampEpochSec)
         val prevKnownPlaceId = currentKnownPlaceId
         currentKnownPlaceId = connectedKnownPlaceId
         this.hasConfiguredKnownPlaces = hasConfiguredKnownPlaces
+        this.wifiIdentityAccessState = wifiIdentityAccessState
         return evaluate(timestampEpochSec, previousKnownPlaceId = prevKnownPlaceId)
     }
 
@@ -90,11 +103,13 @@ class ExcursionStateMachine(
     fun onWifiContextChanged(
         timestampEpochSec: Long,
         connectedKnownPlaceId: Int,
-        hasConfiguredKnownPlaces: Boolean = this.hasConfiguredKnownPlaces
+        hasConfiguredKnownPlaces: Boolean = this.hasConfiguredKnownPlaces,
+        wifiIdentityAccessState: WifiIdentityAccessState = this.wifiIdentityAccessState
     ): TransitionOutput {
         val prevKnownPlaceId = currentKnownPlaceId
         currentKnownPlaceId = connectedKnownPlaceId
         this.hasConfiguredKnownPlaces = hasConfiguredKnownPlaces
+        this.wifiIdentityAccessState = wifiIdentityAccessState
         return evaluate(timestampEpochSec, previousKnownPlaceId = prevKnownPlaceId)
     }
 
@@ -142,10 +157,16 @@ class ExcursionStateMachine(
         } else {
             0
         }
-        val isStationaryOrUnconfigured = forceClose ||
+        val suppressAutoTripStart = !isManualExcursionOverride &&
+            (wifiIdentityAccessState != WifiIdentityAccessState.AVAILABLE)
+        val closeAutoTripForRedactedWifi = !isManualExcursionOverride &&
+            (wifiIdentityAccessState == WifiIdentityAccessState.RESTRICTED_BY_OS)
+        val baseStationary = forceClose ||
             (effectiveKnownPlaceId > 0) ||
             (!hasConfiguredKnownPlaces && !isManualExcursionOverride) ||
             manualEndHoldUntilKnownPlaceOrBleTimeout
+        val isStationaryForStart = baseStationary || suppressAutoTripStart
+        val isStationaryForContinue = baseStationary || closeAutoTripForRedactedWifi
 
         var startedExcursion = false
         var startedExcursionStartSec: Long? = null
@@ -156,7 +177,7 @@ class ExcursionStateMachine(
             CollectorState.IDLE_OUT_OF_RANGE -> {
                 when {
                     !isBleFresh -> {
-                        if (isManualExcursionOverride && bleAgeSec <= excursionCloseTimeoutSec && !isStationaryOrUnconfigured) {
+                        if (isManualExcursionOverride && bleAgeSec <= excursionCloseTimeoutSec && !isStationaryForStart) {
                             startedExcursion = true
                             startedExcursionStartSec = nowEpochSec
                             startedByManual = true
@@ -165,7 +186,7 @@ class ExcursionStateMachine(
                             CollectorState.IDLE_OUT_OF_RANGE
                         }
                     }
-                    isStationaryOrUnconfigured -> CollectorState.STATIONARY_KNOWN_AP
+                    isStationaryForStart -> CollectorState.STATIONARY_KNOWN_AP
                     else -> {
                         startedExcursion = true
                         startedExcursionStartSec = nowEpochSec
@@ -178,7 +199,7 @@ class ExcursionStateMachine(
                 when {
                     !isBleFresh -> {
                         wifiLostSinceEpochSec = null
-                        if (isManualExcursionOverride && bleAgeSec <= excursionCloseTimeoutSec && !isStationaryOrUnconfigured) {
+                        if (isManualExcursionOverride && bleAgeSec <= excursionCloseTimeoutSec && !isStationaryForStart) {
                             startedExcursion = true
                             startedExcursionStartSec = nowEpochSec
                             startedByManual = true
@@ -187,7 +208,7 @@ class ExcursionStateMachine(
                             CollectorState.IDLE_OUT_OF_RANGE
                         }
                     }
-                    isStationaryOrUnconfigured -> {
+                    isStationaryForStart -> {
                         wifiLostSinceEpochSec = null
                         CollectorState.STATIONARY_KNOWN_AP
                     }
@@ -216,7 +237,7 @@ class ExcursionStateMachine(
             }
             CollectorState.FIELD_EXCURSION_ACTIVE -> {
                 when {
-                    isStationaryOrUnconfigured -> {
+                    isStationaryForContinue -> {
                         closedExcursion = true
                         if (isBleFresh) CollectorState.STATIONARY_KNOWN_AP else CollectorState.IDLE_OUT_OF_RANGE
                     }
@@ -230,7 +251,7 @@ class ExcursionStateMachine(
             }
             CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED -> {
                 when {
-                    isStationaryOrUnconfigured -> {
+                    isStationaryForContinue -> {
                         closedExcursion = true
                         if (isBleFresh) CollectorState.STATIONARY_KNOWN_AP else CollectorState.IDLE_OUT_OF_RANGE
                     }
@@ -254,9 +275,18 @@ class ExcursionStateMachine(
             null
         }
 
+        val wasManualOverride = isManualExcursionOverride
         if (closedExcursion) {
             isManualExcursionOverride = false
         }
+        val closedAutoTripDueToRestrictedWifi = closedExcursion &&
+            !forceClose &&
+            !wasManualOverride &&
+            effectiveKnownPlaceId == 0 &&
+            hasConfiguredKnownPlaces &&
+            !manualEndHoldUntilKnownPlaceOrBleTimeout &&
+            closeAutoTripForRedactedWifi &&
+            bleAgeSec <= excursionCloseTimeoutSec
 
         val isManualTripOngoing = isManualExcursionOverride &&
             !closedExcursion &&
@@ -296,7 +326,8 @@ class ExcursionStateMachine(
             startedByManualOverride = startedByManual,
             closedExcursionEndEpochSec = closedExcursionEndSec,
             suggestManualTripEndPlaceId = if (enteredSavedPlaceDuringManualTrip) currentKnownPlaceId else null,
-            clearManualTripEndSuggestion = closedExcursion || leftSavedPlaceDuringManualTrip
+            clearManualTripEndSuggestion = closedExcursion || leftSavedPlaceDuringManualTrip,
+            closedAutoTripDueToRestrictedWifi = closedAutoTripDueToRestrictedWifi
         )
     }
 

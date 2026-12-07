@@ -192,7 +192,23 @@ class AqlCollectorService : Service() {
         val gattConnectionStatus: String,
         val gattDiscoveredServicesLog: List<String>,
         val recentRawFramesLog: List<String>,
-        val isPendingWifiLossDebounce: Boolean = false
+        val isPendingWifiLossDebounce: Boolean = false,
+        val hasLocationForegroundCapability: Boolean = true,
+        val wifiIdentityAccessState: ExcursionStateMachine.WifiIdentityAccessState =
+            ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+    )
+
+    data class WifiNetworkIdentity(
+        val ssid: String?,
+        val bssid: String?,
+        val isIdentityRedacted: Boolean
+    )
+
+    data class ResolvedWifiContext(
+        val isWifiConnected: Boolean,
+        val ssid: String?,
+        val bssid: String?,
+        val wifiIdentityAccessState: ExcursionStateMachine.WifiIdentityAccessState
     )
 
     data class ActiveLinkableMonitor(
@@ -313,11 +329,14 @@ class AqlCollectorService : Service() {
 
     private var connectivityManager: ConnectivityManager? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val activeWifiNetworks = LinkedHashMap<Network, WifiNetworkIdentity>()
     private var rawWifiSsid: String? = null
     private var currentWifiBssid: String? = null
     var fakeWifiSsidOverride: String? = null
         private set
     private var manualKnownPlaceOverrideId: Int = 0
+    @Volatile private var hasLocationForegroundCapability: Boolean = false
+    private var lastLoggedLocationFgsFallbackReason: String? = null
 
     private var locationManager: LocationManager? = null
     private var isLocationActive = false
@@ -508,7 +527,6 @@ class AqlCollectorService : Service() {
 
         createNotificationChannels()
         registerPowerConnectionReceiver()
-        registerWifiCallback()
         restoreLastSampleFromRingBuffer()
         // Do not auto-seed synthetic demo data on startup so physical hardware ring buffers remain pure.
         isWatchdogScheduled = true
@@ -569,6 +587,7 @@ class AqlCollectorService : Service() {
             "SERVICE_START_COMMAND",
             mapOf("reason" to startReason, "start_id" to startId)
         )
+        val hadLocationCap = hasLocationForegroundCapability
         val enteredForeground = startForegroundWithCurrentType(startReason)
         if (!enteredForeground) {
             postResumeRequiredNotification(this, startReason)
@@ -576,6 +595,12 @@ class AqlCollectorService : Service() {
             return START_NOT_STICKY
         }
         cancelResumeRequiredNotification(this)
+        if (wifiNetworkCallback == null) {
+            registerWifiCallback()
+            refreshWifiAndPlaceState(reRegisterWifiCallback = false)
+        } else if (!hadLocationCap && hasLocationForegroundCapability) {
+            refreshWifiAndPlaceState(reRegisterWifiCallback = true)
+        }
         ensureWatchdogScheduled()
         startBleScan()
         if (intent?.action == ACTION_DEV_COMMAND && isDevCommandAuthorized(this)) {
@@ -873,10 +898,35 @@ class AqlCollectorService : Service() {
                 idleOutOfRangeSinceMs = serviceStartedAtMs
             }
         }
+        if (wifiNetworkCallback == null) {
+            registerWifiCallback()
+        }
+        if (!hasLocationForegroundCapability &&
+            hasFineLocationPermission(this) &&
+            !isSleepingForAbsentCompanion &&
+            !isUserStopping
+        ) {
+            startForegroundWithCurrentType("client_bind")
+        }
+        refreshWifiAndPlaceState(reRegisterWifiCallback = true)
         ensureWatchdogScheduled()
         if (hasBluetoothScanPermission(this)) {
             startBleScan()
         }
+    }
+
+    fun onLocationPermissionStateChanged() {
+        if (hasBackgroundLocationPermission(this)) {
+            cancelRestrictedWifiTripInterruptedNotification(this)
+        }
+        if (!hasLocationForegroundCapability &&
+            hasFineLocationPermission(this) &&
+            !isSleepingForAbsentCompanion &&
+            !isUserStopping
+        ) {
+            startForegroundWithCurrentType("permission_change")
+        }
+        refreshWifiAndPlaceState(reRegisterWifiCallback = true)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -897,6 +947,7 @@ class AqlCollectorService : Service() {
         stopGpsCollection()
         stopStepCollection()
         unregisterWifiCallback()
+        hasLocationForegroundCapability = false
         cancelManualTripStopSuggestionNotification()
         ringStore.close()
         metadataDb.close()
@@ -1030,6 +1081,7 @@ class AqlCollectorService : Service() {
         )
         stopBleScan()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        hasLocationForegroundCapability = false
         lastPostedStatusNotificationKey = null
         stopSelf()
         return true
@@ -1111,6 +1163,7 @@ class AqlCollectorService : Service() {
         cancelManualTripStopSuggestionNotification()
         cancelResumeRequiredNotification(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
+        hasLocationForegroundCapability = false
         lastPostedStatusNotificationKey = null
         userStopListeners.toList().forEach { it() }
         stopSelf()
@@ -1200,8 +1253,11 @@ class AqlCollectorService : Service() {
         notifyListeners()
     }
 
-    private fun effectiveWifiSsid(): String? =
-        if (!rawWifiSsid.isNullOrBlank()) (fakeWifiSsidOverride ?: rawWifiSsid) else null
+    private fun effectiveWifiSsid(): String? = when {
+        !rawWifiSsid.isNullOrBlank() -> fakeWifiSsidOverride ?: rawWifiSsid
+        manualKnownPlaceOverrideId > 0 && !fakeWifiSsidOverride.isNullOrBlank() -> fakeWifiSsidOverride
+        else -> null
+    }
 
     private fun resolveMatchedKnownPlace(knownPlaces: List<KnownPlace> = metadataDb.getKnownPlaces()): KnownPlace? {
         if (manualKnownPlaceOverrideId > 0) {
@@ -1227,23 +1283,30 @@ class AqlCollectorService : Service() {
         refreshWifiAndPlaceState()
     }
 
-    fun refreshWifiAndPlaceState() {
-        if (rawWifiSsid.isNullOrBlank() &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
+    fun refreshWifiAndPlaceState(reRegisterWifiCallback: Boolean = false) {
+        if (reRegisterWifiCallback &&
+            hasFineLocationPermission(this) &&
+            (wifiNetworkCallback == null ||
+                ((activeWifiNetworks.isNotEmpty() || isActiveNetworkWifiTransport()) && rawWifiSsid.isNullOrBlank()))
         ) {
             unregisterWifiCallback()
             registerWifiCallback()
         }
-        readFallbackWifiInfoIfNeeded()
+        val wifiContext = resolveCurrentWifiContext()
         val knownPlaces = metadataDb.getKnownPlaces()
         val hasPlaces = knownPlaces.isNotEmpty()
         val matchedPlace = resolveMatchedKnownPlace(knownPlaces)
+        val effectiveWifiAccess = if (matchedPlace != null) {
+            ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        } else {
+            wifiContext.wifiIdentityAccessState
+        }
         val nowSec = System.currentTimeMillis() / 1000L
         val transition = stateMachine.onWifiContextChanged(
             timestampEpochSec = nowSec,
             connectedKnownPlaceId = matchedPlace?.id ?: 0,
-            hasConfiguredKnownPlaces = hasPlaces
+            hasConfiguredKnownPlaces = hasPlaces,
+            wifiIdentityAccessState = effectiveWifiAccess
         )
         applyStateTransition(transition, nowSec)
         updateOngoingForegroundNotification()
@@ -1741,17 +1804,23 @@ class AqlCollectorService : Service() {
 
         metadataDb.upsertMonitorDevice(decoded.macAddress, decoded.productName, "Qingping ${decoded.productName}")
 
-        readFallbackWifiInfoIfNeeded()
+        val wifiContext = resolveCurrentWifiContext()
         val knownPlaces = metadataDb.getKnownPlaces()
         val hasPlaces = knownPlaces.isNotEmpty()
         val matchedPlace = if (demoReplayForceOutsidePlace) null else resolveMatchedKnownPlace(knownPlaces)
         val knownPlaceId = matchedPlace?.id ?: 0
+        val effectiveWifiAccess = if (demoReplayForceOutsidePlace || matchedPlace != null) {
+            ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        } else {
+            wifiContext.wifiIdentityAccessState
+        }
 
         val nowSec = decoded.timestampMs / 1000L
         val transition = stateMachine.onBleAdvertisement(
             timestampEpochSec = nowSec,
             connectedKnownPlaceId = knownPlaceId,
-            hasConfiguredKnownPlaces = hasPlaces
+            hasConfiguredKnownPlaces = hasPlaces,
+            wifiIdentityAccessState = effectiveWifiAccess
         )
         applyStateTransition(transition, nowSec)
 
@@ -1807,15 +1876,11 @@ class AqlCollectorService : Service() {
         notifyListeners()
     }
 
-    private fun isCurrentlyAtSavedWifiPlace(): Boolean {
-        readFallbackWifiInfoIfNeeded()
-        return resolveMatchedKnownPlace() != null
-    }
-
     private fun applyStateTransition(
         transition: ExcursionStateMachine.TransitionOutput,
         nowEpochSec: Long
     ) {
+        val hadActiveExcursion = activeExcursionId != null
         if (transition.startedNewExcursion && activeExcursionId == null) {
             val startSec = transition.startedExcursionStartEpochSec ?: nowEpochSec
             val fmt = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US).withZone(ZoneId.systemDefault())
@@ -1854,6 +1919,9 @@ class AqlCollectorService : Service() {
             pendingBlipCleanupAfterEpochSec =
                 nowEpochSec + MetadataDatabase.MICRO_EXCURSION_COALESCE_GAP_SEC + 1L
             activeExcursionId = null
+            if (hadActiveExcursion && transition.closedAutoTripDueToRestrictedWifi) {
+                postRestrictedWifiTripInterruptedNotification()
+            }
         }
 
         if (transition.clearManualTripEndSuggestion) {
@@ -2762,6 +2830,23 @@ class AqlCollectorService : Service() {
     @SuppressLint("MissingPermission")
     private fun startGpsCollection() {
         if (isLocationActive) return
+        if (!hasFineLocationPermission(this)) return
+        if (!hasLocationForegroundCapability) {
+            if (boundClientCount > 0 || hasBackgroundLocationPermission(this)) {
+                startForegroundWithCurrentType("gps_start")
+            }
+            if (!hasLocationForegroundCapability) {
+                hwLogger.logEvent(
+                    "GPS_START_DEFERRED_NO_LOCATION_FGS",
+                    mapOf(
+                        "has_fine_location" to hasFineLocationPermission(this),
+                        "has_bg_location" to hasBackgroundLocationPermission(this),
+                        "bound_clients" to boundClientCount
+                    )
+                )
+                return
+            }
+        }
         val lm = locationManager ?: return
         try {
             val provider = if (lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
@@ -2771,7 +2856,7 @@ class AqlCollectorService : Service() {
             }
             lm.requestLocationUpdates(provider, 5_000L, 0f, locationListener, Looper.getMainLooper())
             isLocationActive = true
-            startForegroundWithCurrentType()
+            updateOngoingForegroundNotification()
         } catch (_: SecurityException) {
             isLocationActive = false
         } catch (_: Exception) {
@@ -2792,7 +2877,7 @@ class AqlCollectorService : Service() {
             latestGpsFilteredSpeedMps = null
             latestGpsAccuracyM = null
             refreshEffectiveSpeed()
-            startForegroundWithCurrentType()
+            updateOngoingForegroundNotification()
         }
     }
 
@@ -2925,22 +3010,31 @@ class AqlCollectorService : Service() {
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build()
             val callback = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onAvailable(network: Network) {
+                    mainHandler.post {
+                        if (wifiNetworkCallback !== this) return@post
+                        activeWifiNetworks.putIfAbsent(
+                            network,
+                            WifiNetworkIdentity(ssid = null, bssid = null, isIdentityRedacted = true)
+                        )
+                    }
+                }
+
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                     val wifiInfo = networkCapabilities.transportInfo as? WifiInfo
-                    val ssid = wifiInfo?.ssid?.removeSurrounding("\"")?.takeIf { it != "<unknown ssid>" }
-                    val bssid = wifiInfo?.bssid?.takeIf { it != "02:00:00:00:00:00" }
+                    val identity = parseWifiIdentity(wifiInfo?.ssid, wifiInfo?.bssid)
                     mainHandler.post {
-                        rawWifiSsid = ssid
-                        currentWifiBssid = bssid
-                        refreshWifiAndPlaceState()
+                        if (wifiNetworkCallback !== this) return@post
+                        activeWifiNetworks[network] = identity
+                        refreshWifiAndPlaceState(reRegisterWifiCallback = false)
                     }
                 }
 
                 override fun onLost(network: Network) {
                     mainHandler.post {
-                        rawWifiSsid = null
-                        currentWifiBssid = null
-                        refreshWifiAndPlaceState()
+                        if (wifiNetworkCallback !== this) return@post
+                        activeWifiNetworks.remove(network)
+                        refreshWifiAndPlaceState(reRegisterWifiCallback = false)
                     }
                 }
             }
@@ -2950,29 +3044,61 @@ class AqlCollectorService : Service() {
         }
     }
 
+    private fun isActiveNetworkWifiTransport(): Boolean = runCatching {
+        val cm = connectivityManager ?: return false
+        val activeNet = cm.activeNetwork ?: return false
+        cm.getNetworkCapabilities(activeNet)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }.getOrDefault(false)
+
     @Suppress("DEPRECATION")
-    private fun readFallbackWifiInfoIfNeeded() {
-        if (!rawWifiSsid.isNullOrBlank()) return
-        try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            val info = wm.connectionInfo ?: return
-            val ssid = info.ssid?.removeSurrounding("\"")?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
-            val bssid = info.bssid?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
-            if (ssid != null) {
-                rawWifiSsid = ssid
-                currentWifiBssid = bssid
-            }
-        } catch (_: Exception) {
+    private fun readFallbackWifiIdentity(hasWifiTransport: Boolean): WifiNetworkIdentity? {
+        if (!hasWifiTransport && activeWifiNetworks.isEmpty()) return null
+        val cmIdentity = runCatching {
+            val cm = connectivityManager ?: return@runCatching null
+            val activeNet = cm.activeNetwork ?: return@runCatching null
+            val caps = cm.getNetworkCapabilities(activeNet) ?: return@runCatching null
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@runCatching null
+            val wifiInfo = caps.transportInfo as? WifiInfo ?: return@runCatching null
+            parseWifiIdentity(wifiInfo.ssid, wifiInfo.bssid)
+        }.getOrNull()
+        if (cmIdentity != null && (cmIdentity.ssid != null || cmIdentity.bssid != null)) {
+            return cmIdentity
         }
+        return runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return@runCatching cmIdentity
+            val info = wm.connectionInfo ?: return@runCatching cmIdentity
+            val parsed = parseWifiIdentity(info.ssid, info.bssid)
+            if (parsed.ssid != null || parsed.bssid != null) parsed else cmIdentity
+        }.getOrDefault(cmIdentity)
+    }
+
+    private fun canReadWifiIdentityInCurrentState(): Boolean =
+        hasFineLocationPermission(this) &&
+            (hasLocationForegroundCapability || hasBackgroundLocationPermission(this) || boundClientCount > 0)
+
+    private fun resolveCurrentWifiContext(): ResolvedWifiContext {
+        val hasActiveWifiTransport = isActiveNetworkWifiTransport()
+        val fallback = readFallbackWifiIdentity(hasActiveWifiTransport)
+        val ctx = resolveWifiContext(
+            activeNetworks = activeWifiNetworks.values,
+            fallbackIdentity = fallback,
+            hasActiveWifiTransport = hasActiveWifiTransport,
+            canReadWifiIdentityInCurrentState = canReadWifiIdentityInCurrentState()
+        )
+        rawWifiSsid = ctx.ssid
+        currentWifiBssid = ctx.bssid
+        return ctx
     }
 
     private fun unregisterWifiCallback() {
-        val cb = wifiNetworkCallback ?: return
+        val cb = wifiNetworkCallback
+        wifiNetworkCallback = null
+        activeWifiNetworks.clear()
+        if (cb == null) return
         try {
             connectivityManager?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
         }
-        wifiNetworkCallback = null
     }
 
     private fun createNotificationChannels() {
@@ -3008,17 +3134,73 @@ class AqlCollectorService : Service() {
     private fun startForegroundWithCurrentType(startReason: String = "activity"): Boolean {
         val key = buildStatusNotificationKey()
         val notification = buildStatusNotification(key)
-        // Always include FOREGROUND_SERVICE_TYPE_LOCATION when location permission is granted so
-        // Android 14+ allows starting LocationManager updates later when walking out of a Saved Wi-Fi
-        // Place with the phone in a pocket (background). Actual GPS hardware polling remains 0 mW
-        // until startGpsCollection() is called during FIELD_EXCURSION_ACTIVE.
+        val shouldIncludeLocation = shouldRequestLocationForegroundServiceType(
+            hasFineLocation = hasFineLocationPermission(this),
+            hasBackgroundLocation = hasBackgroundLocationPermission(this),
+            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+            startReason = startReason,
+            alreadyHasLocationForegroundCapability = hasLocationForegroundCapability
+        )
+        if (!shouldIncludeLocation) {
+            hasLocationForegroundCapability = false
+            if (hasFineLocationPermission(this) && lastLoggedLocationFgsFallbackReason != startReason) {
+                lastLoggedLocationFgsFallbackReason = startReason
+                hwLogger.logEvent(
+                    "FGS_LOCATION_FALLBACK",
+                    mapOf(
+                        "reason" to startReason,
+                        "has_fine_location" to true,
+                        "has_bg_location" to hasBackgroundLocationPermission(this),
+                        "error" to "deferred_without_bg_location"
+                    )
+                )
+            }
+            return try {
+                startForeground(
+                    NOTIFICATION_ID_FOREGROUND,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+                lastPostedStatusNotificationKey = key
+                true
+            } catch (fallbackErr: Exception) {
+                hwLogger.logEvent(
+                    "FGS_START_FAILED",
+                    mapOf(
+                        "reason" to startReason,
+                        "first_error" to "deferred_without_bg_location",
+                        "fallback_error" to "${fallbackErr.javaClass.simpleName}: ${fallbackErr.message}"
+                    )
+                )
+                false
+            }
+        }
+
+        // Include FOREGROUND_SERVICE_TYPE_LOCATION when eligible so Android 14+ allows starting
+        // LocationManager updates later when walking out of a Saved Wi-Fi Place with the phone in
+        // a pocket. Actual GPS hardware polling remains 0 mW until startGpsCollection() runs.
         val fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
         try {
             startForeground(NOTIFICATION_ID_FOREGROUND, notification, fgsType)
+            hasLocationForegroundCapability = true
+            lastLoggedLocationFgsFallbackReason = null
             lastPostedStatusNotificationKey = key
             return true
         } catch (firstErr: Exception) {
-            // Fallback if location permission not yet granted
+            // Fallback if location permission or background location capability is not yet available
+            hasLocationForegroundCapability = false
+            if (lastLoggedLocationFgsFallbackReason != startReason) {
+                lastLoggedLocationFgsFallbackReason = startReason
+                hwLogger.logEvent(
+                    "FGS_LOCATION_FALLBACK",
+                    mapOf(
+                        "reason" to startReason,
+                        "has_fine_location" to hasFineLocationPermission(this),
+                        "has_bg_location" to hasBackgroundLocationPermission(this),
+                        "error" to "${firstErr.javaClass.simpleName}: ${firstErr.message}"
+                    )
+                )
+            }
             try {
                 startForeground(
                     NOTIFICATION_ID_FOREGROUND,
@@ -3054,13 +3236,17 @@ class AqlCollectorService : Service() {
         val matchedPlace = metadataDb.getKnownPlaces().firstOrNull { it.id == stateMachine.currentKnownPlaceId }
         val contextTitle = when (stateMachine.currentState) {
             ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP ->
-                if (matchedPlace != null) {
-                    getString(R.string.notif_status_title_at_place, matchedPlace.label)
-                } else {
-                    getString(R.string.notif_status_title_monitoring_no_place)
+                when {
+                    matchedPlace != null ->
+                        getString(R.string.notif_status_title_at_place, matchedPlace.label)
+                    stateMachine.wifiIdentityAccessState == ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS ->
+                        getString(R.string.notif_status_title_monitoring_bg_location_limited)
+                    else ->
+                        getString(R.string.notif_status_title_monitoring_no_place)
                 }
             ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE -> when {
-                isLocationActive || (isDemoReplayContextOverrideActive && demoReplayIsLocationActive) ->
+                (isLocationActive && hasLocationForegroundCapability) ||
+                    (isDemoReplayContextOverrideActive && demoReplayIsLocationActive) ->
                     getString(R.string.notif_status_title_trip_gps)
                 isStepSensorActive || (isDemoReplayContextOverrideActive && demoReplayIsStepSensorActive) ->
                     getString(R.string.notif_status_title_trip_steps)
@@ -3266,6 +3452,72 @@ class AqlCollectorService : Service() {
     private fun cancelManualTripStopSuggestionNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         nm.cancel(NOTIFICATION_ID_MANUAL_TRIP_STOP_SUGGESTION)
+    }
+
+    private fun postRestrictedWifiTripInterruptedNotification() {
+        val hasPostNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        val screenshotAutomationActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean("screenshot_automation_active", false)
+        val isDemoOrScreenshot = isDemoStreamRunning || isDemoDataEnabled(this) || screenshotAutomationActive
+        if (!shouldPostRestrictedWifiTripInterruptedNotification(
+                hasBackgroundLocation = hasBackgroundLocationPermission(this),
+                hasNotificationPermission = hasPostNotif,
+                isDemoOrScreenshotMode = isDemoOrScreenshot
+            )
+        ) {
+            return
+        }
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        ensureLifecycleNotificationChannel(this)
+        val title = getString(R.string.notif_bg_location_trip_interrupted_title)
+        val body = getString(R.string.notif_bg_location_trip_interrupted_body)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openAppPendingIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID_BG_LOCATION_TRIP_INTERRUPTED,
+            openAppIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val requestBgIntent = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_REQUEST_BACKGROUND_LOCATION
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val requestBgPendingIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID_BG_LOCATION_TRIP_INTERRUPTED + 1,
+            requestBgIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_LIFECYCLE)
+            .setSmallIcon(R.drawable.ic_stat_aql)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openAppPendingIntent)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .addAction(
+                android.R.drawable.ic_menu_mylocation,
+                getString(R.string.notif_action_allow_bg_location),
+                requestBgPendingIntent
+            )
+            .build()
+        try {
+            nm.notify(NOTIFICATION_ID_BG_LOCATION_TRIP_INTERRUPTED, notification)
+            hwLogger.logEvent(
+                "BG_LOCATION_TRIP_INTERRUPTED_NOTIF_POSTED",
+                mapOf(
+                    "has_fine_location" to hasFineLocationPermission(this),
+                    "has_bg_location" to hasBackgroundLocationPermission(this)
+                )
+            )
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun maybePostCompanionLinkSuggestionNotification(bleAddress: String, monitorName: String?) {
@@ -3712,7 +3964,8 @@ class AqlCollectorService : Service() {
             mergedTempC = latestTempC,
             mergedHumidityPct = latestHumidityPct,
             mergedBatteryPct = latestBatteryPct,
-            isGpsActive = isLocationActive || (isDemoReplayContextOverrideActive && demoReplayIsLocationActive),
+            isGpsActive = (isLocationActive && hasLocationForegroundCapability) ||
+                (isDemoReplayContextOverrideActive && demoReplayIsLocationActive),
             isStepSensorActive = isStepSensorActive || (isDemoReplayContextOverrideActive && demoReplayIsStepSensorActive),
             currentSpeedMps = latestSpeedMps,
             currentSpeedSource = latestSpeedSource,
@@ -3720,7 +3973,9 @@ class AqlCollectorService : Service() {
             gattConnectionStatus = gattStatusText,
             gattDiscoveredServicesLog = gattServicesLog.toList(),
             recentRawFramesLog = rawFrameHistory.toList(),
-            isPendingWifiLossDebounce = stateMachine.isPendingWifiLossDebounce
+            isPendingWifiLossDebounce = stateMachine.isPendingWifiLossDebounce,
+            hasLocationForegroundCapability = hasLocationForegroundCapability,
+            wifiIdentityAccessState = stateMachine.wifiIdentityAccessState
         )
     }
 
@@ -3740,8 +3995,10 @@ class AqlCollectorService : Service() {
         const val NOTIFICATION_ID_RESUME_REQUIRED = 1004
         const val NOTIFICATION_ID_MANUAL_TRIP_STOP_SUGGESTION = 1005
         const val NOTIFICATION_ID_COMPANION_LINK_SUGGESTION = 1006
+        const val NOTIFICATION_ID_BG_LOCATION_TRIP_INTERRUPTED = 1007
         const val EXTRA_START_REASON = "io.github.androidaql.extra.START_REASON"
         const val ACTION_LINK_COMPANION_MONITOR = "io.github.androidaql.ACTION_LINK_COMPANION_MONITOR"
+        const val ACTION_REQUEST_BACKGROUND_LOCATION = "io.github.androidaql.ACTION_REQUEST_BACKGROUND_LOCATION"
         const val EXTRA_LINK_COMPANION_BLE_ADDRESS = "io.github.androidaql.extra.LINK_COMPANION_BLE_ADDRESS"
         const val EXTRA_LINK_COMPANION_MONITOR_NAME = "io.github.androidaql.extra.LINK_COMPANION_MONITOR_NAME"
         const val XIAOMI_MIBEACON_SERVICE_UUID_STRING = "0000fe95-0000-1000-8000-00805f9b34fb"
@@ -3768,6 +4025,98 @@ class AqlCollectorService : Service() {
         fun hasBluetoothScanPermission(context: Context): Boolean =
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
                 PackageManager.PERMISSION_GRANTED
+
+        fun hasFineLocationPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+
+        fun hasBackgroundLocationPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+
+        fun shouldAllowGpsCollection(
+            hasFineLocation: Boolean,
+            hasLocationForegroundCapability: Boolean
+        ): Boolean = hasFineLocation && hasLocationForegroundCapability
+
+        fun needsBackgroundLocationUpgrade(
+            hasFineLocation: Boolean,
+            hasBackgroundLocation: Boolean
+        ): Boolean = hasFineLocation && !hasBackgroundLocation
+
+        fun shouldRequestLocationForegroundServiceType(
+            hasFineLocation: Boolean,
+            hasBackgroundLocation: Boolean,
+            hasBoundUiClients: Boolean,
+            startReason: String,
+            alreadyHasLocationForegroundCapability: Boolean
+        ): Boolean {
+            if (!hasFineLocation) return false
+            if (hasBackgroundLocation || hasBoundUiClients || alreadyHasLocationForegroundCapability) return true
+            return startReason == "activity" || startReason == "client_bind" || startReason == "permission_change"
+        }
+
+        fun parseWifiIdentity(rawSsid: String?, rawBssid: String?): WifiNetworkIdentity {
+            val trimmedSsid = rawSsid?.trim()?.removeSurrounding("\"")?.trim() ?: ""
+            val isRedactedSsid = trimmedSsid.equals("<unknown ssid>", ignoreCase = true)
+            val cleanSsid = trimmedSsid.takeIf { it.isNotEmpty() && !isRedactedSsid }
+
+            val trimmedBssid = rawBssid?.trim() ?: ""
+            val isRedactedBssid = trimmedBssid.equals("02:00:00:00:00:00", ignoreCase = true)
+            val cleanBssid = trimmedBssid.takeIf { it.isNotEmpty() && !isRedactedBssid }
+
+            val isIdentityRedacted = (cleanSsid == null && cleanBssid == null) &&
+                (isRedactedSsid || isRedactedBssid)
+            return WifiNetworkIdentity(
+                ssid = cleanSsid,
+                bssid = cleanBssid,
+                isIdentityRedacted = isIdentityRedacted
+            )
+        }
+
+        fun resolveWifiContext(
+            activeNetworks: Collection<WifiNetworkIdentity>,
+            fallbackIdentity: WifiNetworkIdentity?,
+            hasActiveWifiTransport: Boolean,
+            canReadWifiIdentityInCurrentState: Boolean
+        ): ResolvedWifiContext {
+            val resolvedActive = activeNetworks.lastOrNull { it.ssid != null || it.bssid != null }
+            if (resolvedActive != null) {
+                return ResolvedWifiContext(
+                    isWifiConnected = true,
+                    ssid = resolvedActive.ssid,
+                    bssid = resolvedActive.bssid,
+                    wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+                )
+            }
+            if (fallbackIdentity != null && (fallbackIdentity.ssid != null || fallbackIdentity.bssid != null)) {
+                return ResolvedWifiContext(
+                    isWifiConnected = true,
+                    ssid = fallbackIdentity.ssid,
+                    bssid = fallbackIdentity.bssid,
+                    wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+                )
+            }
+            if (activeNetworks.isNotEmpty() || hasActiveWifiTransport) {
+                val accessState = if (canReadWifiIdentityInCurrentState) {
+                    ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN
+                } else {
+                    ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS
+                }
+                return ResolvedWifiContext(
+                    isWifiConnected = true,
+                    ssid = null,
+                    bssid = null,
+                    wifiIdentityAccessState = accessState
+                )
+            }
+            return ResolvedWifiContext(
+                isWifiConnected = false,
+                ssid = null,
+                bssid = null,
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+            )
+        }
 
         fun buildAutoStartIntent(context: Context, reason: String): Intent =
             Intent(context, AqlCollectorService::class.java).apply {
@@ -4004,6 +4353,17 @@ class AqlCollectorService : Service() {
         fun cancelCompanionLinkSuggestionNotification(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             nm.cancel(NOTIFICATION_ID_COMPANION_LINK_SUGGESTION)
+        }
+
+        fun shouldPostRestrictedWifiTripInterruptedNotification(
+            hasBackgroundLocation: Boolean,
+            hasNotificationPermission: Boolean,
+            isDemoOrScreenshotMode: Boolean
+        ): Boolean = !hasBackgroundLocation && hasNotificationPermission && !isDemoOrScreenshotMode
+
+        fun cancelRestrictedWifiTripInterruptedNotification(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.cancel(NOTIFICATION_ID_BG_LOCATION_TRIP_INTERRUPTED)
         }
 
         fun buildManualTripStopSuggestionCopy(placeLabel: String?): Pair<String, String> {

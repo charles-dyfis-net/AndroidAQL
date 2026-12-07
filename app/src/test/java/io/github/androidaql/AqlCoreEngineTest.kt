@@ -360,6 +360,125 @@ class AqlCoreEngineTest {
     }
 
     @Test
+    fun testStateMachineSuppressesAutoTripsWhenWifiIdentityIsRedactedOrTransient() {
+        val sm = ExcursionStateMachine(
+            gpsPauseTimeoutSec = 90L,
+            excursionCloseTimeoutSec = 2700L,
+            wifiLossDebounceSec = 0L
+        )
+
+        // 1. IDLE_OUT_OF_RANGE + BLE arrival while Wi-Fi identity is RESTRICTED_BY_OS
+        //    -> enters STATIONARY_KNOWN_AP (GPS Off), NOT FIELD_EXCURSION_ACTIVE.
+        val t1 = sm.onBleAdvertisement(
+            timestampEpochSec = 1000L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP, t1.currentState)
+        assertFalse(t1.shouldRunGps)
+        assertFalse(t1.startedNewExcursion)
+        assertFalse(t1.closedAutoTripDueToRestrictedWifi)
+        assertEquals(0, t1.activeKnownPlaceId)
+
+        // 2. When foreground UI opens and Wi-Fi resolves to North Home (placeId = 2) with AVAILABLE access,
+        //    state stays STATIONARY_KNOWN_AP and never starts an excursion.
+        val t2 = sm.onWifiContextChanged(
+            timestampEpochSec = 1015L,
+            connectedKnownPlaceId = 2,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP, t2.currentState)
+        assertFalse(t2.shouldRunGps)
+        assertFalse(t2.startedNewExcursion)
+        assertFalse(t2.closedAutoTripDueToRestrictedWifi)
+        assertEquals(2, t2.activeKnownPlaceId)
+
+        // 3. Reset and verify IDLE_OUT_OF_RANGE + TRANSIENT_UNKNOWN also suppresses bogus micro-trips.
+        sm.reset()
+        val t3 = sm.onBleAdvertisement(
+            timestampEpochSec = 2000L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP, t3.currentState)
+        assertFalse(t3.shouldRunGps)
+        assertFalse(t3.startedNewExcursion)
+
+        // 4. Start an auto-trip when Wi-Fi is clearly disconnected (AVAILABLE, placeId = 0).
+        val t4 = sm.onWifiContextChanged(
+            timestampEpochSec = 2010L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE, t4.currentState)
+        assertTrue(t4.shouldRunGps)
+        assertTrue(t4.startedNewExcursion)
+
+        // 5. Brief TRANSIENT_UNKNOWN during an active auto-trip keeps the trip open.
+        val t5 = sm.onWifiContextChanged(
+            timestampEpochSec = 2025L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE, t5.currentState)
+        assertTrue(t5.shouldRunGps)
+        assertFalse(t5.closedExcursion)
+        assertFalse(t5.closedAutoTripDueToRestrictedWifi)
+
+        // 6. RESTRICTED_BY_OS during an active auto-trip closes the auto-trip cleanly to STATIONARY_KNOWN_AP.
+        val t6 = sm.onWifiContextChanged(
+            timestampEpochSec = 2040L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP, t6.currentState)
+        assertFalse(t6.shouldRunGps)
+        assertTrue(t6.closedExcursion)
+        assertTrue(t6.closedAutoTripDueToRestrictedWifi)
+
+        // 7. Manual trip override stays open even if Wi-Fi identity is RESTRICTED_BY_OS,
+        //    and ending a manual trip under RESTRICTED_BY_OS does NOT flag closedAutoTripDueToRestrictedWifi.
+        val t7 = sm.onManualTripStart(timestampEpochSec = 2050L)
+        assertEquals(ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE, t7.currentState)
+        val t8 = sm.onBleAdvertisement(
+            timestampEpochSec = 2065L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE, t8.currentState)
+        assertFalse(t8.closedExcursion)
+        assertFalse(t8.closedAutoTripDueToRestrictedWifi)
+        val t9 = sm.onManualTripEnd(timestampEpochSec = 2070L)
+        assertTrue(t9.closedExcursion)
+        assertFalse(t9.closedAutoTripDueToRestrictedWifi)
+
+        // 8. Closing an auto-trip via normal Saved Place arrival does NOT flag closedAutoTripDueToRestrictedWifi.
+        sm.reset()
+        sm.onBleAdvertisement(
+            timestampEpochSec = 3000L,
+            connectedKnownPlaceId = 0,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        )
+        val t10 = sm.onWifiContextChanged(
+            timestampEpochSec = 3020L,
+            connectedKnownPlaceId = 1,
+            hasConfiguredKnownPlaces = true,
+            wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
+        )
+        assertEquals(ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP, t10.currentState)
+        assertTrue(t10.closedExcursion)
+        assertFalse(t10.closedAutoTripDueToRestrictedWifi)
+    }
+
+    @Test
     fun testShutdownZeroFrameIsIgnoredByMetricsAndAssembler() {
         val assembler = QingpingFrameAssembler(carryForwardWindowMs = 30_000L)
         val liveFrame = QingpingBleParser.parseServiceData(

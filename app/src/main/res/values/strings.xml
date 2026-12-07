@@ -20,6 +20,7 @@
 
     <string name="notif_status_title_at_place">🏠 At %1$s (GPS Off)</string>
     <string name="notif_status_title_monitoring_no_place">📡 Monitoring (GPS Off • No Saved Place)</string>
+    <string name="notif_status_title_monitoring_bg_location_limited">📡 Monitoring (GPS Off • Tap to Identify Wi-Fi)</string>
     <string name="notif_status_title_trip_gps">🚶 On a Trip (GPS Movement Active)</string>
     <string name="notif_status_title_trip_steps">🚶 On a Trip (Step Sensor Active • GPS Off)</string>
     <string name="notif_status_title_trip_gps_off">🚶 On a Trip (GPS Off)</string>
@@ -58,6 +59,9 @@
     <string name="notif_resume_update_body">Tap to resume passive air quality logging.</string>
     <string name="notif_resume_default_title">AirSlice passive logging paused</string>
     <string name="notif_resume_default_body">Tap to resume air quality monitoring.</string>
+    <string name="notif_bg_location_trip_interrupted_title">Auto-trip ended — Background location needed</string>
+    <string name="notif_bg_location_trip_interrupted_body">Android hid your Wi-Fi name in the background, so AirSlice stopped the auto-trip rather than risk running GPS at a Saved Place. Tap to open AirSlice for full permissions now, or request background location permission to prevent this.</string>
+    <string name="notif_action_allow_bg_location">Request Background Location</string>
 
     <!-- Keep-Alive Strategy Copy -->
     <string name="dev_keep_alive_short_auto_offline_setup">Auto: One-Shot Offline 0x88 Setup + Passive (Default)</string>
@@ -233,6 +237,11 @@
     <string name="disclosure_message">AirSlice accesses location, Wi-Fi, and physical activity step data on-device for Trip Mode and Saved Places (including in the background or with the screen off), and immediately discards almost all of it—keeping only movement speed (m/s) and GPS accuracy (m):\n\n• Saved Wi-Fi Places: Checks whether your connected Wi-Fi matches a Saved Place (Location permission required) so GPS and step sensing stay off at saved locations like your home or office, where movement tracking isn\'t needed.\n\n• Trip Movement (GPS + Steps): Outside Saved Places while your monitor is nearby, converts GPS and step sensor data into movement speed (m/s) and accuracy (m) in memory, immediately discarding raw coordinates and step counts.\n\n• 100% Local &amp; Private: Raw GPS coordinates, unconfigured Wi-Fi names, and step counts are never saved to disk or sent to any server; recorded summaries leave your phone only when you explicitly share an XLSX workbook or diagnostic log.</string>
     <string name="disclosure_continue_btn">Continue</string>
     <string name="disclosure_decline_btn">Not Now (Bluetooth Only)</string>
+    <string name="dialog_bg_location_title">📍 Allow Background Location?</string>
+    <string name="dialog_bg_location_message">When AirSlice resumes automatically in the background (after sleeping while your monitor is away, or after a reboot or update), Android hides your connected Wi-Fi name and blocks GPS unless Location is set to \"%1$s\".\n\nOn the next screen, choose \"%1$s\" so Saved Wi-Fi Places keep GPS off automatically and trips record without opening the app first.\n\nRaw GPS coordinates and unrecognized Wi-Fi names are never stored or sent off-device.</string>
+    <string name="dialog_bg_location_continue_btn">Open Location Settings</string>
+    <string name="dialog_bg_location_not_now_btn">Not Now</string>
+    <string name="bg_location_option_fallback">Allow all the time</string>
 
     <string name="help_dialog_title">❓ AirSlice Help &amp; FAQ</string>
     <string name="help_intro">AirSlice is a 100% local, cloud-free Bluetooth companion and Trip Slicer for the Qingping Air Monitor Lite (CGDN1) and compatible BTHome v2 sensors.\n\n• With a CGDN1 Monitor: Turn on the monitor (or hold its top touchbar ~7s until the Wi-Fi icon appears if unconfigured). AirSlice completes offline Bluetooth setup in ~5s and records continuously—no cloud or account needed.\n\n• No Monitor Handy? (Testing &amp; Evaluation): Enable Demo Data Mode below to unlock a simulated live sensor stream on the Now tab and a sample multi-leg excursion on the Trips tab. You can also import shared .xlsx trip files.</string>
@@ -387,6 +396,10 @@
     <string name="settings_companion_link_active_btn">Link Active Monitor (%1$s)</string>
     <string name="settings_companion_unlinked_subtitle">Link your monitor with Android so background scanning pauses when it\'s away and resumes automatically after reboots or Play Store updates.</string>
     <string name="settings_companion_link_btn">Link Monitor for Auto-Resume</string>
+    <string name="settings_bg_location_title">Background Wi-Fi &amp; GPS Access</string>
+    <string name="settings_bg_location_enabled_subtitle">Enabled (%1$s). Saved Wi-Fi Places and auto-trips work immediately even when AirSlice resumes in the background.</string>
+    <string name="settings_bg_location_limited_subtitle">Location is currently limited to while the app is open. When AirSlice wakes in the background, Android hides your Wi-Fi name and pauses GPS until you open the app. Set Location to \"%1$s\" for hands-free Saved Places and auto-trips.</string>
+    <string name="settings_bg_location_btn">Set Location to \"%1$s\"…</string>
     <string name="settings_battery_scan_title">Scanning on Battery</string>
     <string name="settings_battery_scan_efficient_option">Battery Saver</string>
     <string name="settings_battery_scan_max_option">Max Samples</string>
@@ -459,6 +472,8 @@
     <string name="toast_companion_linked_observing">Linked %1$s for auto-resume &amp; battery savings</string>
     <string name="toast_companion_linked_no_presence">Linked %1$s (auto-resume unavailable on this device)</string>
     <string name="toast_companion_unlinked">Unlinked monitor from background auto-resume</string>
+    <string name="toast_bg_location_already_enabled">Background location is already enabled</string>
+    <string name="toast_bg_location_open_app_settings">Open Permissions → Location and choose \"%1$s\"</string>
     <string name="toast_no_browser">No browser available to open %1$s</string>
     <string name="toast_demo_enabled">Demo Data Mode enabled! Try \'Toggle Live Demo Replay Stream\' on Now or \'Load Canned Demo Trip\' on Trips.</string>
     <string name="toast_demo_disabled">Demo Data Mode disabled.</string>

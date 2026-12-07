@@ -59,6 +59,7 @@ class SettingsScreenDialog(
         fun onShareDiagnosticLogRequested()
         fun onShowPrivacyDisclosureRequested()
         fun onEnablePermissionsRequested()
+        fun onRequestBackgroundLocationRequested()
         fun onStopServiceAndExitRequested()
         fun onSettingsDismissed()
     }
@@ -85,6 +86,9 @@ class SettingsScreenDialog(
     private var companionSectionContainer: LinearLayout? = null
     private var companionStatusSubtitle: TextView? = null
     private var companionActionBtn: TextView? = null
+    private var bgLocationContainer: LinearLayout? = null
+    private var bgLocationSubtitle: TextView? = null
+    private var bgLocationActionBtn: TextView? = null
     private var updatingDemoSwitch = false
     private var updatingDevSwitch = false
     private var isAdvancedExpanded = callbacks.isDeveloperModeEnabled() || callbacks.isDemoDataEnabled()
@@ -387,6 +391,7 @@ class SettingsScreenDialog(
         val vis = if (missing) View.VISIBLE else View.GONE
         enablePermissionsDivider?.visibility = vis
         enablePermissionsRow?.visibility = vis
+        refreshBackgroundLocationState()
     }
 
     private fun buildTopBar(): LinearLayout {
@@ -576,6 +581,28 @@ class SettingsScreenDialog(
         companionSectionContainer = companionContainer
         card.addView(companionContainer)
 
+        // Background Wi-Fi & GPS Access
+        val bgContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        bgContainer.addView(buildSettingTitle(context.getString(R.string.settings_bg_location_title)))
+        val bgSub = buildSubtitleText("", topDp = 2, bottomDp = 10)
+        bgLocationSubtitle = bgSub
+        bgContainer.addView(bgSub)
+        val bgBtn = buildActionButton(context.getString(R.string.settings_bg_location_btn, context.getString(R.string.bg_location_option_fallback))) {
+            callbacks.onRequestBackgroundLocationRequested()
+        }
+        bgLocationActionBtn = bgBtn
+        bgContainer.addView(bgBtn)
+        bgContainer.addView(buildCardDivider())
+        bgLocationContainer = bgContainer
+        card.addView(bgContainer)
+        refreshBackgroundLocationState()
+
         // Scanning on Battery
         card.addView(buildSettingTitle(context.getString(R.string.settings_battery_scan_title)))
         val currentPreferMax = service.getPreferMaxSamplesOnBattery()
@@ -655,6 +682,40 @@ class SettingsScreenDialog(
             }
         }
     }
+
+    fun refreshBackgroundLocationState(
+        hasFineLocation: Boolean = AqlCollectorService.hasFineLocationPermission(context),
+        hasBackgroundLocation: Boolean = AqlCollectorService.hasBackgroundLocationPermission(context)
+    ) {
+        val container = bgLocationContainer ?: return
+        val subtitle = bgLocationSubtitle ?: return
+        val btn = bgLocationActionBtn ?: return
+
+        if (!hasFineLocation) {
+            container.visibility = View.GONE
+            return
+        }
+        container.visibility = View.VISIBLE
+        val optionLabel = context.packageManager.backgroundPermissionOptionLabel
+            .toString()
+            .trim()
+            .takeIf { it.isNotEmpty() }
+            ?: context.getString(R.string.bg_location_option_fallback)
+        if (hasBackgroundLocation) {
+            subtitle.text = context.getString(R.string.settings_bg_location_enabled_subtitle, optionLabel)
+            btn.visibility = View.GONE
+        } else {
+            subtitle.text = context.getString(R.string.settings_bg_location_limited_subtitle, optionLabel)
+            btn.text = context.getString(R.string.settings_bg_location_btn, optionLabel)
+            btn.visibility = View.VISIBLE
+        }
+    }
+
+    internal fun getBackgroundLocationContainerForTesting(): View? = bgLocationContainer
+
+    internal fun getBackgroundLocationSubtitleForTesting(): TextView? = bgLocationSubtitle
+
+    internal fun getBackgroundLocationActionButtonForTesting(): TextView? = bgLocationActionBtn
 
     private fun buildAlertsSection(parent: LinearLayout) {
         parent.addView(buildSectionHeader(context.getString(R.string.settings_section_alerts)))

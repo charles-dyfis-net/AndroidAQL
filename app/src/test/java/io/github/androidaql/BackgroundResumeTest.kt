@@ -2,6 +2,7 @@ package io.github.androidaql
 
 import android.bluetooth.le.ScanSettings
 import android.content.Intent
+import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.engine.ExcursionStateMachine.CollectorState
 import io.github.androidaql.service.AqlAutoStartReceiver
 import io.github.androidaql.service.AqlCollectorService
@@ -666,6 +667,202 @@ class BackgroundResumeTest {
                 hasActiveExcursion = false,
                 hasLinkedCompanionDevice = true,
                 isDemoStreamRunning = false
+            )
+        )
+    }
+
+    @Test
+    fun parseWifiIdentityHandlesNormalRedactedAndBlankValues() {
+        val normal = AqlCollectorService.parseWifiIdentity("\"YarnHQ\"", "aa:bb:cc:dd:ee:ff")
+        assertEquals("YarnHQ", normal.ssid)
+        assertEquals("aa:bb:cc:dd:ee:ff", normal.bssid)
+        assertFalse(normal.isIdentityRedacted)
+
+        val redacted = AqlCollectorService.parseWifiIdentity("<unknown ssid>", "02:00:00:00:00:00")
+        assertNull(redacted.ssid)
+        assertNull(redacted.bssid)
+        assertTrue(redacted.isIdentityRedacted)
+
+        val blank = AqlCollectorService.parseWifiIdentity("  ", null)
+        assertNull(blank.ssid)
+        assertNull(blank.bssid)
+        assertFalse(blank.isIdentityRedacted)
+    }
+
+    @Test
+    fun resolveWifiContextHandlesRedactionHandoffAndDisconnect() {
+        val redacted = AqlCollectorService.WifiNetworkIdentity(null, null, isIdentityRedacted = true)
+        val yarnHq = AqlCollectorService.WifiNetworkIdentity("YarnHQ", "11:22:33:44:55:66", isIdentityRedacted = false)
+
+        // Redacted Wi-Fi when OS blocks background identity -> RESTRICTED_BY_OS (connected, not disconnected)
+        val restrictedCtx = AqlCollectorService.resolveWifiContext(
+            activeNetworks = listOf(redacted),
+            fallbackIdentity = redacted,
+            hasActiveWifiTransport = true,
+            canReadWifiIdentityInCurrentState = false
+        )
+        assertTrue(restrictedCtx.isWifiConnected)
+        assertNull(restrictedCtx.ssid)
+        assertEquals(ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS, restrictedCtx.wifiIdentityAccessState)
+
+        // Redacted Wi-Fi when permission/FGS is available -> TRANSIENT_UNKNOWN
+        val transientCtx = AqlCollectorService.resolveWifiContext(
+            activeNetworks = listOf(redacted),
+            fallbackIdentity = null,
+            hasActiveWifiTransport = true,
+            canReadWifiIdentityInCurrentState = true
+        )
+        assertTrue(transientCtx.isWifiConnected)
+        assertNull(transientCtx.ssid)
+        assertEquals(ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN, transientCtx.wifiIdentityAccessState)
+
+        // STA+STA multi-network handoff: old redacted network + new YarnHQ network -> resolves YarnHQ
+        val handoffCtx = AqlCollectorService.resolveWifiContext(
+            activeNetworks = listOf(redacted, yarnHq),
+            fallbackIdentity = null,
+            hasActiveWifiTransport = true,
+            canReadWifiIdentityInCurrentState = true
+        )
+        assertTrue(handoffCtx.isWifiConnected)
+        assertEquals("YarnHQ", handoffCtx.ssid)
+        assertEquals("11:22:33:44:55:66", handoffCtx.bssid)
+        assertEquals(ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE, handoffCtx.wifiIdentityAccessState)
+
+        // True disconnect: no active networks, no active Wi-Fi transport -> disconnected + AVAILABLE
+        val disconnectedCtx = AqlCollectorService.resolveWifiContext(
+            activeNetworks = emptyList(),
+            fallbackIdentity = redacted,
+            hasActiveWifiTransport = false,
+            canReadWifiIdentityInCurrentState = false
+        )
+        assertFalse(disconnectedCtx.isWifiConnected)
+        assertNull(disconnectedCtx.ssid)
+        assertEquals(ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE, disconnectedCtx.wifiIdentityAccessState)
+
+        // Active Wi-Fi transport even before callback populates activeNetworks -> still treated as connected
+        val postReregisterCtx = AqlCollectorService.resolveWifiContext(
+            activeNetworks = emptyList(),
+            fallbackIdentity = redacted,
+            hasActiveWifiTransport = true,
+            canReadWifiIdentityInCurrentState = false
+        )
+        assertTrue(postReregisterCtx.isWifiConnected)
+        assertEquals(ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS, postReregisterCtx.wifiIdentityAccessState)
+    }
+
+    @Test
+    fun gpsAndBackgroundLocationHelpersEnforceCapabilityAndUpgradeGates() {
+        assertFalse(AqlCollectorService.shouldAllowGpsCollection(hasFineLocation = false, hasLocationForegroundCapability = false))
+        assertFalse(AqlCollectorService.shouldAllowGpsCollection(hasFineLocation = true, hasLocationForegroundCapability = false))
+        assertFalse(AqlCollectorService.shouldAllowGpsCollection(hasFineLocation = false, hasLocationForegroundCapability = true))
+        assertTrue(AqlCollectorService.shouldAllowGpsCollection(hasFineLocation = true, hasLocationForegroundCapability = true))
+
+        assertFalse(AqlCollectorService.needsBackgroundLocationUpgrade(hasFineLocation = false, hasBackgroundLocation = false))
+        assertTrue(AqlCollectorService.needsBackgroundLocationUpgrade(hasFineLocation = true, hasBackgroundLocation = false))
+        assertFalse(AqlCollectorService.needsBackgroundLocationUpgrade(hasFineLocation = true, hasBackgroundLocation = true))
+    }
+
+    @Test
+    fun shouldPostRestrictedWifiTripInterruptedNotificationChecksAllGates() {
+        assertTrue(
+            AqlCollectorService.shouldPostRestrictedWifiTripInterruptedNotification(
+                hasBackgroundLocation = false,
+                hasNotificationPermission = true,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostRestrictedWifiTripInterruptedNotification(
+                hasBackgroundLocation = true,
+                hasNotificationPermission = true,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostRestrictedWifiTripInterruptedNotification(
+                hasBackgroundLocation = false,
+                hasNotificationPermission = false,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostRestrictedWifiTripInterruptedNotification(
+                hasBackgroundLocation = false,
+                hasNotificationPermission = true,
+                isDemoOrScreenshotMode = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldRequestLocationForegroundServiceTypeGuardsBackgroundStartsWithoutBgLocation() {
+        // Missing fine location -> always false
+        assertFalse(
+            AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                hasFineLocation = false,
+                hasBackgroundLocation = true,
+                hasBoundUiClients = true,
+                startReason = "activity",
+                alreadyHasLocationForegroundCapability = true
+            )
+        )
+
+        // Background starts with only while-in-use location and no bound UI / prior capability -> false
+        for (bgReason in listOf("companion_device_appeared", "companion_presence_event", "boot_completed", "sticky_restart")) {
+            assertFalse(
+                "Expected false for background startReason=$bgReason",
+                AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                    hasFineLocation = true,
+                    hasBackgroundLocation = false,
+                    hasBoundUiClients = false,
+                    startReason = bgReason,
+                    alreadyHasLocationForegroundCapability = false
+                )
+            )
+        }
+
+        // Foreground starts or bound UI with fine-only location -> true
+        for (fgReason in listOf("activity", "client_bind", "permission_change")) {
+            assertTrue(
+                "Expected true for foreground startReason=$fgReason",
+                AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                    hasFineLocation = true,
+                    hasBackgroundLocation = false,
+                    hasBoundUiClients = false,
+                    startReason = fgReason,
+                    alreadyHasLocationForegroundCapability = false
+                )
+            )
+        }
+        assertTrue(
+            AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                hasBoundUiClients = true,
+                startReason = "companion_device_appeared",
+                alreadyHasLocationForegroundCapability = false
+            )
+        )
+
+        // Background start with background location granted -> true
+        assertTrue(
+            AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                hasFineLocation = true,
+                hasBackgroundLocation = true,
+                hasBoundUiClients = false,
+                startReason = "companion_device_appeared",
+                alreadyHasLocationForegroundCapability = false
+            )
+        )
+
+        // Ongoing FGS that already holds location capability -> true
+        assertTrue(
+            AqlCollectorService.shouldRequestLocationForegroundServiceType(
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                hasBoundUiClients = false,
+                startReason = "gps_start",
+                alreadyHasLocationForegroundCapability = true
             )
         )
     }

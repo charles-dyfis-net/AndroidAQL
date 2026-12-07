@@ -18,6 +18,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -96,10 +98,13 @@ class MainActivity : AppCompatActivity() {
     private var pendingImportXlsxRequest: Pair<Uri, Boolean>? = null
     private var pendingCompanionLinkRequested: Boolean = false
     private var pendingCompanionLinkBleAddress: String? = null
+    private var pendingBackgroundLocationRequest: Boolean = false
     private var activeSegmentModalDialog: AlertDialog? = null
     private var activeDisclosureDialog: AlertDialog? = null
     private var activeHelpDialog: AlertDialog? = null
     private var activeExitConfirmDialog: AlertDialog? = null
+    private var activeBackgroundLocationDialog: AlertDialog? = null
+    private var lastBgLocationRequestStartMs: Long = 0L
     private var activeSettingsDialog: SettingsScreenDialog? = null
 
     private lateinit var topHeaderBar: LinearLayout
@@ -162,9 +167,36 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         collectorService?.startBleScan()
-        collectorService?.refreshWifiAndPlaceState()
+        collectorService?.onLocationPermissionStateChanged()
         collectorService?.refreshStepSensorRegistration()
         activeSettingsDialog?.refreshPermissionsState()
+        activeSettingsDialog?.refreshBackgroundLocationState()
+    }
+
+    private val backgroundLocationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            collectorService?.onLocationPermissionStateChanged()
+        } else if ((SystemClock.elapsedRealtime() - lastBgLocationRequestStartMs) < 350L &&
+            !AqlCollectorService.hasBackgroundLocationPermission(this)
+        ) {
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)
+                    )
+                )
+            }
+            Toast.makeText(
+                this,
+                getString(R.string.toast_bg_location_open_app_settings, getBackgroundLocationOptionLabel()),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        activeSettingsDialog?.refreshPermissionsState()
+        activeSettingsDialog?.refreshBackgroundLocationState()
     }
 
     private val companionAssociationLauncher = registerForActivityResult(
@@ -254,6 +286,7 @@ class MainActivity : AppCompatActivity() {
             collectorService = svc
             isBound = true
             svc.refreshCompanionAssociationCache()
+            svc.refreshWifiAndPlaceState(reRegisterWifiCallback = true)
             lastObservedActiveExcursionId = svc.buildSnapshot().activeExcursionId
             svc.addListener(serviceListener)
             svc.addUserStopListener(serviceUserStopListener)
@@ -317,6 +350,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             captureScreenshotPresetFromIntent(intent)
             captureCompanionLinkRequestFromIntent(intent)
+            captureBackgroundLocationRequestFromIntent(intent)
         }
 
         val rootView = buildRootLayout()
@@ -360,6 +394,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         AqlCollectorService.cancelResumeRequiredNotification(this)
+        if (AqlCollectorService.hasBackgroundLocationPermission(this)) {
+            AqlCollectorService.cancelRestrictedWifiTripInterruptedNotification(this)
+        }
         CompanionDeviceHelper.ensureObservingAll(this)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED ||
@@ -369,11 +406,12 @@ class MainActivity : AppCompatActivity() {
             setMovementDisclosureChoice(acceptedLocationAndActivity = true)
         }
         collectorService?.startBleScan()
-        collectorService?.refreshWifiAndPlaceState()
+        collectorService?.onLocationPermissionStateChanged()
         collectorService?.refreshStepSensorRegistration()
         refreshLiveRecentGraph()
         refreshTripsTab()
         activeSettingsDialog?.refreshPermissionsState()
+        activeSettingsDialog?.refreshBackgroundLocationState()
         activeSettingsDialog?.refreshCompanionAssociationState()
         tryApplyPendingScreenshotPreset()
         if (pendingCompanionLinkRequested) {
@@ -381,6 +419,9 @@ class MainActivity : AppCompatActivity() {
             pendingCompanionLinkRequested = false
             pendingCompanionLinkBleAddress = null
             requestCompanionDeviceAssociation(preferredBleAddress = targetAddr)
+        } else if (pendingBackgroundLocationRequest) {
+            pendingBackgroundLocationRequest = false
+            showBackgroundLocationUpgradeDialog()
         }
     }
 
@@ -388,6 +429,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         captureCompanionLinkRequestFromIntent(intent)
+        captureBackgroundLocationRequestFromIntent(intent)
         if (intent.action == AqlCollectorService.ACTION_DEV_COMMAND &&
             AqlCollectorService.isDevCommandAuthorized(this)
         ) {
@@ -452,6 +494,8 @@ class MainActivity : AppCompatActivity() {
         activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
+        activeBackgroundLocationDialog?.dismiss()
+        activeBackgroundLocationDialog = null
         unbindCollectorService()
         super.onDestroy()
     }
@@ -547,6 +591,8 @@ class MainActivity : AppCompatActivity() {
         activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
+        activeBackgroundLocationDialog?.dismiss()
+        activeBackgroundLocationDialog = null
         unbindCollectorService()
         finishAndRemoveTask()
     }
@@ -565,6 +611,12 @@ class MainActivity : AppCompatActivity() {
         }
         pendingCompanionLinkRequested = true
         pendingCompanionLinkBleAddress = bleAddr
+    }
+
+    private fun captureBackgroundLocationRequestFromIntent(sourceIntent: Intent?) {
+        if (sourceIntent?.action != AqlCollectorService.ACTION_REQUEST_BACKGROUND_LOCATION) return
+        AqlCollectorService.cancelRestrictedWifiTripInterruptedNotification(this)
+        pendingBackgroundLocationRequest = true
     }
 
     private fun captureScreenshotPresetFromIntent(sourceIntent: Intent?) {
@@ -610,6 +662,8 @@ class MainActivity : AppCompatActivity() {
         activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
+        activeBackgroundLocationDialog?.dismiss()
+        activeBackgroundLocationDialog = null
 
         fun prepareDemoExcursion(reseed: Boolean): Long {
             if (svc.metadataDb.getKnownPlaces().isEmpty()) {
@@ -3192,6 +3246,10 @@ class MainActivity : AppCompatActivity() {
                     requestRuntimePermissionsIfNeeded(forcePrompt = true)
                 }
 
+                override fun onRequestBackgroundLocationRequested() {
+                    showBackgroundLocationUpgradeDialog()
+                }
+
                 override fun onStopServiceAndExitRequested() {
                     stopServiceAndExitApp(
                         svc = collectorService ?: svc,
@@ -3293,6 +3351,60 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.toast_companion_linked_no_presence, label)
         }
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        val screenshotActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean("screenshot_automation_active", false)
+        if (observing &&
+            !screenshotActive &&
+            pendingScreenshotPreset == null &&
+            AqlCollectorService.needsBackgroundLocationUpgrade(
+                hasFineLocation = AqlCollectorService.hasFineLocationPermission(this),
+                hasBackgroundLocation = AqlCollectorService.hasBackgroundLocationPermission(this)
+            )
+        ) {
+            showBackgroundLocationUpgradeDialog()
+        }
+    }
+
+    private fun getBackgroundLocationOptionLabel(): String =
+        packageManager.backgroundPermissionOptionLabel
+            .toString()
+            .trim()
+            .takeIf { it.isNotEmpty() }
+            ?: getString(R.string.bg_location_option_fallback)
+
+    internal fun isBackgroundLocationDialogShowing(): Boolean = activeBackgroundLocationDialog?.isShowing == true
+
+    internal fun getBackgroundLocationDialogForTesting(): AlertDialog? = activeBackgroundLocationDialog
+
+    private fun showBackgroundLocationUpgradeDialog() {
+        if (!AqlCollectorService.hasFineLocationPermission(this)) {
+            requestRuntimePermissionsIfNeeded(forcePrompt = true)
+            return
+        }
+        if (AqlCollectorService.hasBackgroundLocationPermission(this)) {
+            Toast.makeText(this, getString(R.string.toast_bg_location_already_enabled), Toast.LENGTH_SHORT).show()
+            activeSettingsDialog?.refreshPermissionsState()
+            activeSettingsDialog?.refreshBackgroundLocationState()
+            return
+        }
+        if (activeBackgroundLocationDialog?.isShowing == true) return
+        val optionLabel = getBackgroundLocationOptionLabel()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.dialog_bg_location_title)
+            .setMessage(getString(R.string.dialog_bg_location_message, optionLabel))
+            .setPositiveButton(R.string.dialog_bg_location_continue_btn) { _, _ ->
+                lastBgLocationRequestStartMs = SystemClock.elapsedRealtime()
+                backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+            .setNegativeButton(R.string.dialog_bg_location_not_now_btn, null)
+            .create()
+        activeBackgroundLocationDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeBackgroundLocationDialog === dialog) {
+                activeBackgroundLocationDialog = null
+            }
+        }
+        dialog.show()
     }
 
     private fun unlinkCompanionDevices() {

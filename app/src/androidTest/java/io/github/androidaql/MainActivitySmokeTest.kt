@@ -1,5 +1,6 @@
 package io.github.androidaql
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -7,6 +8,7 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.view.View
 import android.widget.Button
+import android.widget.TextView
 import androidx.core.view.WindowCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -15,6 +17,7 @@ import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.ui.MainActivity
 import io.github.androidaql.ui.SettingsScreenDialog
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -130,6 +133,112 @@ class MainActivitySmokeTest {
         }
     }
 
+    @Test
+    fun testSettingsDialogBackgroundLocationStatesAndCallback() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val service = bindCollectorService(context)
+
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                var bgRequestCount = 0
+                val settingsDialog = SettingsScreenDialog(
+                    context = activity,
+                    service = service,
+                    callbacks = noOpSettingsCallbacks(onRequestBgLocation = { bgRequestCount++ })
+                )
+                settingsDialog.show()
+
+                val expectedOptionLabel = activity.packageManager.backgroundPermissionOptionLabel
+                    .toString()
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?: activity.getString(R.string.bg_location_option_fallback)
+
+                val container = settingsDialog.getBackgroundLocationContainerForTesting()
+                val subtitle = settingsDialog.getBackgroundLocationSubtitleForTesting()
+                val actionBtn = settingsDialog.getBackgroundLocationActionButtonForTesting()
+                assertNotNull(container)
+                assertNotNull(subtitle)
+                assertNotNull(actionBtn)
+
+                // State 1: Fine location not granted -> section hidden
+                settingsDialog.refreshBackgroundLocationState(hasFineLocation = false, hasBackgroundLocation = false)
+                assertEquals(View.GONE, container!!.visibility)
+
+                // State 2: Fine location granted without background location -> prompt button shown & clickable
+                settingsDialog.refreshBackgroundLocationState(hasFineLocation = true, hasBackgroundLocation = false)
+                assertEquals(View.VISIBLE, container.visibility)
+                assertEquals(View.VISIBLE, actionBtn!!.visibility)
+                assertTrue(
+                    "Expected action button '${actionBtn.text}' to include '$expectedOptionLabel'",
+                    actionBtn.text.toString().contains(expectedOptionLabel)
+                )
+                assertTrue(actionBtn.performClick())
+                assertEquals(1, bgRequestCount)
+
+                // State 3: Background location granted -> enabled copy shown & action button hidden
+                settingsDialog.refreshBackgroundLocationState(hasFineLocation = true, hasBackgroundLocation = true)
+                assertEquals(View.VISIBLE, container.visibility)
+                assertTrue(
+                    "Expected subtitle '${subtitle!!.text}' to include '$expectedOptionLabel'",
+                    subtitle.text.toString().contains(expectedOptionLabel)
+                )
+                assertEquals(View.GONE, actionBtn.visibility)
+
+                settingsDialog.dismiss()
+            }
+        }
+    }
+
+    @Test
+    fun testSplitNotificationIntentsForBackgroundLocation() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+
+        // Plain notification body tap: opens MainActivity without launching the background-location dialog
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            scenario.onActivity { activity ->
+                assertFalse(
+                    "Plain notification tap should not open background-location rationale dialog",
+                    activity.isBackgroundLocationDialogShowing()
+                )
+            }
+        }
+
+        // Action button tap: opens MainActivity and launches background-location rationale dialog when needed
+        val actionIntent = Intent(context, MainActivity::class.java).apply {
+            action = AqlCollectorService.ACTION_REQUEST_BACKGROUND_LOCATION
+        }
+        ActivityScenario.launch<MainActivity>(actionIntent).use { scenario ->
+            scenario.onActivity { activity ->
+                val expectedOptionLabel = activity.packageManager.backgroundPermissionOptionLabel
+                    .toString()
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?: activity.getString(R.string.bg_location_option_fallback)
+                if (AqlCollectorService.hasBackgroundLocationPermission(context)) {
+                    assertFalse(activity.isBackgroundLocationDialogShowing())
+                } else {
+                    assertTrue(
+                        "ACTION_REQUEST_BACKGROUND_LOCATION should show rationale dialog",
+                        activity.isBackgroundLocationDialogShowing()
+                    )
+                    val msgText = activity.getBackgroundLocationDialogForTesting()
+                        ?.findViewById<TextView>(android.R.id.message)
+                        ?.text
+                        ?.toString()
+                        .orEmpty()
+                    assertTrue(
+                        "Expected rationale dialog '$msgText' to reference '$expectedOptionLabel'",
+                        msgText.contains(expectedOptionLabel)
+                    )
+                }
+            }
+        }
+    }
+
     private fun bindCollectorService(context: Context): AqlCollectorService {
         val latch = CountDownLatch(1)
         val conn = object : ServiceConnection {
@@ -179,7 +288,9 @@ class MainActivitySmokeTest {
         return matches.firstOrNull { it is Button && it.text.toString() == label } as? Button
     }
 
-    private fun noOpSettingsCallbacks() = object : SettingsScreenDialog.Callbacks {
+    private fun noOpSettingsCallbacks(
+        onRequestBgLocation: () -> Unit = {}
+    ) = object : SettingsScreenDialog.Callbacks {
         override fun isDeveloperModeEnabled(): Boolean = false
         override fun setDeveloperModeEnabled(enabled: Boolean) {}
         override fun isDemoDataEnabled(): Boolean = false
@@ -196,6 +307,9 @@ class MainActivitySmokeTest {
         override fun onShareDiagnosticLogRequested() {}
         override fun onShowPrivacyDisclosureRequested() {}
         override fun onEnablePermissionsRequested() {}
+        override fun onRequestBackgroundLocationRequested() {
+            onRequestBgLocation()
+        }
         override fun onStopServiceAndExitRequested() {}
         override fun onSettingsDismissed() {}
     }
