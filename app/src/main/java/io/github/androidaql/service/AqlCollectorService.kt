@@ -219,7 +219,8 @@ class AqlCollectorService : Service() {
     data class StatusNotificationKey(
         val title: String,
         val body: String,
-        val hasActiveExcursion: Boolean
+        val hasActiveExcursion: Boolean,
+        val showRequestBackgroundLocationAction: Boolean = false
     )
 
     data class CompanionIdleSleepInput(
@@ -336,6 +337,7 @@ class AqlCollectorService : Service() {
         private set
     private var manualKnownPlaceOverrideId: Int = 0
     @Volatile private var hasLocationForegroundCapability: Boolean = false
+    @Volatile private var encounteredBackgroundWifiRestriction: Boolean = false
     private var lastLoggedLocationFgsFallbackReason: String? = null
 
     private var locationManager: LocationManager? = null
@@ -915,8 +917,21 @@ class AqlCollectorService : Service() {
         }
     }
 
+    fun hasEncounteredBackgroundWifiRestriction(): Boolean = encounteredBackgroundWifiRestriction
+
+    fun consumeEncounteredBackgroundWifiRestriction(): Boolean {
+        val encountered = encounteredBackgroundWifiRestriction
+        encounteredBackgroundWifiRestriction = false
+        return encountered
+    }
+
+    internal fun markBackgroundWifiRestrictionForTesting() {
+        encounteredBackgroundWifiRestriction = true
+    }
+
     fun onLocationPermissionStateChanged() {
         if (hasBackgroundLocationPermission(this)) {
+            encounteredBackgroundWifiRestriction = false
             cancelRestrictedWifiTripInterruptedNotification(this)
         }
         if (!hasLocationForegroundCapability &&
@@ -948,6 +963,7 @@ class AqlCollectorService : Service() {
         stopStepCollection()
         unregisterWifiCallback()
         hasLocationForegroundCapability = false
+        encounteredBackgroundWifiRestriction = false
         cancelManualTripStopSuggestionNotification()
         ringStore.close()
         metadataDb.close()
@@ -1300,6 +1316,16 @@ class AqlCollectorService : Service() {
             ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
         } else {
             wifiContext.wifiIdentityAccessState
+        }
+        if (effectiveWifiAccess == ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS &&
+            needsBackgroundLocationUpgrade(
+                hasFineLocation = hasFineLocationPermission(this),
+                hasBackgroundLocation = hasBackgroundLocationPermission(this)
+            ) &&
+            !isDemoStreamRunning &&
+            !isDemoDataEnabled(this)
+        ) {
+            encounteredBackgroundWifiRestriction = true
         }
         val nowSec = System.currentTimeMillis() / 1000L
         val transition = stateMachine.onWifiContextChanged(
@@ -1813,6 +1839,16 @@ class AqlCollectorService : Service() {
             ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE
         } else {
             wifiContext.wifiIdentityAccessState
+        }
+        if (effectiveWifiAccess == ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS &&
+            needsBackgroundLocationUpgrade(
+                hasFineLocation = hasFineLocationPermission(this),
+                hasBackgroundLocation = hasBackgroundLocationPermission(this)
+            ) &&
+            !isDemoStreamRunning &&
+            !isDemoDataEnabled(this)
+        ) {
+            encounteredBackgroundWifiRestriction = true
         }
 
         val nowSec = decoded.timestampMs / 1000L
@@ -3280,7 +3316,12 @@ class AqlCollectorService : Service() {
         return StatusNotificationKey(
             title = contextTitle,
             body = metricsBody,
-            hasActiveExcursion = activeExcursionId != null
+            hasActiveExcursion = activeExcursionId != null,
+            showRequestBackgroundLocationAction = shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = stateMachine.wifiIdentityAccessState,
+                hasFineLocation = hasFineLocationPermission(this),
+                hasBackgroundLocation = hasBackgroundLocationPermission(this)
+            )
         )
     }
 
@@ -3301,6 +3342,25 @@ class AqlCollectorService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+
+        if (key.showRequestBackgroundLocationAction) {
+            val requestBgIntent = PendingIntent.getActivity(
+                this,
+                NOTIFICATION_ID_FOREGROUND + 3,
+                Intent(this, MainActivity::class.java).apply {
+                    action = ACTION_REQUEST_BACKGROUND_LOCATION
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(
+                android.R.drawable.ic_menu_mylocation,
+                getString(R.string.notif_action_allow_bg_location),
+                requestBgIntent
+            )
+        }
 
         if (key.hasActiveExcursion) {
             val bookmarkIntent = PendingIntent.getBroadcast(
@@ -4009,6 +4069,7 @@ class AqlCollectorService : Service() {
         const val PREF_WIFI_LOSS_DEBOUNCE_SEC = "wifi_loss_debounce_sec"
         const val PREF_USER_STOPPED_SERVICE = "user_stopped_service"
         const val PREF_PREFER_MAX_SAMPLES_ON_BATTERY = "prefer_max_samples_on_battery"
+        const val PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED = "bg_location_auto_prompt_suppressed"
         const val MAX_WIFI_LOSS_DEBOUNCE_SEC = 300L
         const val ACTIVE_MONITOR_LINK_MAX_AGE_MS = 90_000L
         const val COMPANION_IDLE_SLEEP_GRACE_MS = 180_000L
@@ -4043,6 +4104,37 @@ class AqlCollectorService : Service() {
             hasFineLocation: Boolean,
             hasBackgroundLocation: Boolean
         ): Boolean = hasFineLocation && !hasBackgroundLocation
+
+        fun isBackgroundLocationAutoPromptSuppressed(context: Context): Boolean =
+            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+                .getBoolean(PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, false)
+
+        fun setBackgroundLocationAutoPromptSuppressed(context: Context, suppressed: Boolean) {
+            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, suppressed)
+                .apply()
+        }
+
+        fun shouldShowBackgroundLocationStatusAction(
+            wifiIdentityAccessState: ExcursionStateMachine.WifiIdentityAccessState,
+            hasFineLocation: Boolean,
+            hasBackgroundLocation: Boolean
+        ): Boolean =
+            wifiIdentityAccessState == ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS &&
+                needsBackgroundLocationUpgrade(hasFineLocation, hasBackgroundLocation)
+
+        fun shouldShowAutoBackgroundLocationPrompt(
+            encounteredRestriction: Boolean,
+            hasFineLocation: Boolean,
+            hasBackgroundLocation: Boolean,
+            isPromptSuppressed: Boolean,
+            isDemoOrScreenshotMode: Boolean
+        ): Boolean =
+            encounteredRestriction &&
+                needsBackgroundLocationUpgrade(hasFineLocation, hasBackgroundLocation) &&
+                !isPromptSuppressed &&
+                !isDemoOrScreenshotMode
 
         fun shouldRequestLocationForegroundServiceType(
             hasFineLocation: Boolean,

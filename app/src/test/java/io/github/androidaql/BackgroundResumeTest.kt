@@ -866,4 +866,98 @@ class BackgroundResumeTest {
             )
         )
     }
+
+    @Test
+    fun backgroundLocationStatusActionAndAutoPromptGatesMatchConditions() {
+        assertTrue(
+            AqlCollectorService.shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS,
+                hasFineLocation = true,
+                hasBackgroundLocation = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE,
+                hasFineLocation = true,
+                hasBackgroundLocation = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN,
+                hasFineLocation = true,
+                hasBackgroundLocation = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS,
+                hasFineLocation = false,
+                hasBackgroundLocation = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowBackgroundLocationStatusAction(
+                wifiIdentityAccessState = ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS,
+                hasFineLocation = true,
+                hasBackgroundLocation = true
+            )
+        )
+
+        assertTrue(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = true,
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = false,
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = true,
+                hasFineLocation = false,
+                hasBackgroundLocation = false,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = true,
+                hasFineLocation = true,
+                hasBackgroundLocation = true,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = true,
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                isPromptSuppressed = true,
+                isDemoOrScreenshotMode = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = true,
+                hasFineLocation = true,
+                hasBackgroundLocation = false,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = true
+            )
+        )
+    }
 }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.SystemClock
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
@@ -36,6 +37,8 @@ class MainActivitySmokeTest {
     private var prevDeveloperModePref = false
     private var hadDemoDataPref = false
     private var prevDemoDataPref = false
+    private var hadBgAutoPromptSuppressedPref = false
+    private var prevBgAutoPromptSuppressedPref = false
 
     private var boundService: AqlCollectorService? = null
     private var testServiceConnection: ServiceConnection? = null
@@ -50,6 +53,8 @@ class MainActivitySmokeTest {
         prevDeveloperModePref = prefs.getBoolean(KEY_DEVELOPER_MODE, false)
         hadDemoDataPref = prefs.contains(KEY_DEMO_DATA)
         prevDemoDataPref = prefs.getBoolean(KEY_DEMO_DATA, false)
+        hadBgAutoPromptSuppressedPref = prefs.contains(AqlCollectorService.PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED)
+        prevBgAutoPromptSuppressedPref = prefs.getBoolean(AqlCollectorService.PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, false)
 
         prefs.edit()
             .putBoolean(KEY_SCREENSHOT_AUTOMATION, true)
@@ -84,6 +89,11 @@ class MainActivitySmokeTest {
             editor.putBoolean(KEY_DEMO_DATA, prevDemoDataPref)
         } else {
             editor.remove(KEY_DEMO_DATA)
+        }
+        if (hadBgAutoPromptSuppressedPref) {
+            editor.putBoolean(AqlCollectorService.PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, prevBgAutoPromptSuppressedPref)
+        } else {
+            editor.remove(AqlCollectorService.PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED)
         }
         editor.commit()
     }
@@ -235,6 +245,67 @@ class MainActivitySmokeTest {
                         msgText.contains(expectedOptionLabel)
                     )
                 }
+            }
+        }
+    }
+
+    @Test
+    fun testNonRepeatingAutoBackgroundLocationPromptAfterRestrictedWake() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        for (perm in listOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACTIVITY_RECOGNITION,
+            Manifest.permission.POST_NOTIFICATIONS
+        )) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, perm)
+        }
+
+        val prefs = context.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(KEY_SCREENSHOT_AUTOMATION, false)
+            .putBoolean(AqlCollectorService.PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, false)
+            .commit()
+
+        val service = bindCollectorService(context)
+        service.markBackgroundWifiRestrictionForTesting()
+
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            if (!AqlCollectorService.hasBackgroundLocationPermission(context)) {
+                var shown = false
+                for (attempt in 0 until 40) {
+                    scenario.onActivity { activity ->
+                        shown = activity.isBackgroundLocationDialogShowing()
+                    }
+                    if (shown) break
+                    SystemClock.sleep(50)
+                }
+                assertTrue("Expected non-repeating auto background-location prompt on first foreground open", shown)
+                assertTrue(
+                    "Expected auto prompt suppression flag to be persisted once shown",
+                    AqlCollectorService.isBackgroundLocationAutoPromptSuppressed(context)
+                )
+            }
+        }
+
+        // Second foreground open after another restricted wake must NOT repeat the prompt
+        service.markBackgroundWifiRestrictionForTesting()
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            var consumed = false
+            for (attempt in 0 until 40) {
+                consumed = !service.hasEncounteredBackgroundWifiRestriction()
+                if (consumed) break
+                SystemClock.sleep(50)
+            }
+            assertTrue("Expected second launch to consume restriction state silently", consumed)
+            scenario.onActivity { activity ->
+                assertFalse(
+                    "Auto background-location prompt must not repeat after suppression",
+                    activity.isBackgroundLocationDialogShowing()
+                )
             }
         }
     }

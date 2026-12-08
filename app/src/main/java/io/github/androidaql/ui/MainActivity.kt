@@ -302,6 +302,7 @@ class MainActivity : AppCompatActivity() {
                 handleImportedXlsxUri(uri, timeShift)
             }
             tryApplyPendingScreenshotPreset()
+            maybeShowAutoBackgroundLocationPrompt(svc)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -421,7 +422,11 @@ class MainActivity : AppCompatActivity() {
             requestCompanionDeviceAssociation(preferredBleAddress = targetAddr)
         } else if (pendingBackgroundLocationRequest) {
             pendingBackgroundLocationRequest = false
+            collectorService?.consumeEncounteredBackgroundWifiRestriction()
+            AqlCollectorService.setBackgroundLocationAutoPromptSuppressed(this, true)
             showBackgroundLocationUpgradeDialog()
+        } else {
+            maybeShowAutoBackgroundLocationPrompt(collectorService)
         }
     }
 
@@ -3405,6 +3410,38 @@ class MainActivity : AppCompatActivity() {
             }
         }
         dialog.show()
+    }
+
+    private fun maybeShowAutoBackgroundLocationPrompt(svc: AqlCollectorService?) {
+        if (svc == null ||
+            pendingCompanionLinkRequested ||
+            pendingBackgroundLocationRequest ||
+            isBackgroundLocationDialogShowing() ||
+            activeDisclosureDialog?.isShowing == true
+        ) {
+            return
+        }
+        if (AqlCollectorService.hasBackgroundLocationPermission(this) ||
+            AqlCollectorService.isBackgroundLocationAutoPromptSuppressed(this)
+        ) {
+            svc.consumeEncounteredBackgroundWifiRestriction()
+            return
+        }
+        val screenshotActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean("screenshot_automation_active", false)
+        val isDemoOrScreenshot = isDemoDataEnabled() || screenshotActive || pendingScreenshotPreset != null
+        if (AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
+                encounteredRestriction = svc.hasEncounteredBackgroundWifiRestriction(),
+                hasFineLocation = AqlCollectorService.hasFineLocationPermission(this),
+                hasBackgroundLocation = false,
+                isPromptSuppressed = false,
+                isDemoOrScreenshotMode = isDemoOrScreenshot
+            )
+        ) {
+            svc.consumeEncounteredBackgroundWifiRestriction()
+            AqlCollectorService.setBackgroundLocationAutoPromptSuppressed(this, true)
+            showBackgroundLocationUpgradeDialog()
+        }
     }
 
     private fun unlinkCompanionDevices() {
