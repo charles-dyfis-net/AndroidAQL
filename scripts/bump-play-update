@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""
+Force Google Play Store (`com.android.vending`) on a connected Android device to
+refresh its listing for AirSlice (`net.dyfis.androidaql`) over `adb`—handy right
+after uploading a new build to the internal-testing track.
+
+Examples:
+  ./scripts/bump-play-update
+  ./scripts/bump-play-update --wait
+  ./scripts/bump-play-update -s 4A221JEBF01402 --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional
+
+DEFAULT_PACKAGE = "net.dyfis.androidaql"
+PLAY_STORE_PACKAGE = "com.android.vending"
+
+
+@dataclass
+class AdbDevice:
+    serial: str
+    state: str
+    model: Optional[str] = None
+    device: Optional[str] = None
+
+
+@dataclass
+class InstalledPackageInfo:
+    version_name: Optional[str]
+    version_code: Optional[int]
+    last_update_time: Optional[str]
+    installer_package: Optional[str]
+
+
+def find_adb(explicit_adb: Optional[str] = None) -> str:
+    if explicit_adb:
+        return explicit_adb
+    in_path = shutil.which("adb")
+    if in_path:
+        return in_path
+    candidates: List[Path] = []
+    for env_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            candidates.append(Path(val) / "platform-tools" / "adb")
+    candidates.append(Path.home() / "Library" / "Android" / "sdk" / "platform-tools" / "adb")
+    candidates.append(Path.home() / "Android" / "Sdk" / "platform-tools" / "adb")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError(
+        "Could not find `adb` in PATH, ANDROID_HOME/ANDROID_SDK_ROOT, or standard SDK platform-tools"
+    )
+
+
+def run_adb(adb_bin: str, serial: Optional[str], args: List[str]) -> subprocess.CompletedProcess[str]:
+    cmd = [adb_bin]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(args)
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+
+
+def list_devices(adb_bin: str) -> List[AdbDevice]:
+    proc = run_adb(adb_bin, None, ["devices", "-l"])
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"`adb devices -l` failed: {detail}")
+    devices: List[AdbDevice] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = None
+        dev_name = None
+        for token in parts[2:]:
+            if token.startswith("model:"):
+                model = token.split(":", 1)[1]
+            elif token.startswith("device:"):
+                dev_name = token.split(":", 1)[1]
+        devices.append(AdbDevice(serial=serial, state=state, model=model, device=dev_name))
+    return devices
+
+
+def resolve_target_device(adb_bin: str, explicit_serial: Optional[str]) -> AdbDevice:
+    all_devices = list_devices(adb_bin)
+    ready = [d for d in all_devices if d.state == "device"]
+
+    target_serial = (explicit_serial or os.environ.get("ANDROID_SERIAL", "")).strip() or None
+    if target_serial:
+        for dev in ready:
+            if dev.serial == target_serial:
+                return dev
+        for dev in all_devices:
+            if dev.serial == target_serial:
+                raise SystemExit(
+                    f"Device {target_serial} is in state '{dev.state}' (expected 'device')."
+                )
+        raise SystemExit(f"Device {target_serial} not found in `adb devices`.")
+
+    if not ready:
+        if all_devices:
+            summary = ", ".join(f"{d.serial} ({d.state})" for d in all_devices)
+            raise SystemExit(f"No ready adb devices found (detected: {summary}).")
+        raise SystemExit("No adb devices connected.")
+
+    if len(ready) > 1:
+        lines = ["Multiple ready adb devices found; re-run with -s <serial>:"]
+        for dev in ready:
+            label = " ".join(x for x in (dev.model, dev.device) if x)
+            lines.append(f"  {dev.serial}" + (f"  ({label})" if label else ""))
+        raise SystemExit("\n".join(lines))
+
+    return ready[0]
+
+
+def inspect_installed_package(
+    adb_bin: str, serial: str, package_name: str
+) -> Optional[InstalledPackageInfo]:
+    proc = run_adb(adb_bin, serial, ["shell", "dumpsys", "package", package_name])
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"`dumpsys package {package_name}` failed: {detail}")
+    out = proc.stdout
+    if f"Package [{package_name}]" not in out:
+        return None
+
+    vc_match = re.search(r"\bversionCode=(\d+)", out)
+    vn_match = re.search(r"\bversionName=([^\s]+)", out)
+    lut_match = re.search(r"\blastUpdateTime=([^\r\n]+)", out)
+    inst_match = re.search(r"\binstallerPackageName=([^\s]+)", out)
+    return InstalledPackageInfo(
+        version_name=vn_match.group(1) if vn_match else None,
+        version_code=int(vc_match.group(1)) if vc_match else None,
+        last_update_time=lut_match.group(1).strip() if lut_match else None,
+        installer_package=inst_match.group(1) if inst_match else None,
+    )
+
+
+def format_package_info(info: Optional[InstalledPackageInfo]) -> str:
+    if info is None:
+        return "(not installed)"
+    parts = []
+    if info.version_name:
+        parts.append(info.version_name)
+    if info.version_code is not None:
+        parts.append(f"versionCode={info.version_code}")
+    if info.installer_package:
+        parts.append(f"installer={info.installer_package}")
+    if info.last_update_time:
+        parts.append(f"updated={info.last_update_time}")
+    return ", ".join(parts) if parts else "(installed, version unknown)"
+
+
+def main(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Restart Google Play Store and open AirSlice's listing over adb to refresh internal builds."
+    )
+    parser.add_argument("-s", "--serial", help="Target adb device serial (defaults to sole connected device or ANDROID_SERIAL)")
+    parser.add_argument("-p", "--package", default=DEFAULT_PACKAGE, help=f"Target application ID (default: {DEFAULT_PACKAGE})")
+    parser.add_argument("--adb", help="Explicit path to adb binary")
+    parser.add_argument("--wait", action="store_true", help="Poll until the installed versionCode changes after tapping Update")
+    parser.add_argument("--timeout", type=int, default=120, help="Wait timeout in seconds when --wait is set (default: 120)")
+    parser.add_argument("--dry-run", action="store_true", help="Print the adb commands without modifying device state")
+    args = parser.parse_args(argv)
+
+    try:
+        adb_bin = find_adb(args.adb)
+        dev = resolve_target_device(adb_bin, args.serial)
+        dev_desc = f"{dev.serial}" + (f" ({dev.model})" if dev.model else "")
+        print(f"Target device: {dev_desc}")
+
+        before = inspect_installed_package(adb_bin, dev.serial, args.package)
+        print(f"Current {args.package}: {format_package_info(before)}")
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    stop_args = ["shell", "am", "force-stop", PLAY_STORE_PACKAGE]
+    open_args = [
+        "shell",
+        "am",
+        "start",
+        "-a",
+        "android.intent.action.VIEW",
+        "-d",
+        f"market://details?id={args.package}",
+    ]
+
+    if args.dry_run:
+        print("Dry run — would execute:")
+        print("  " + shlex.join([adb_bin, "-s", dev.serial, *stop_args]))
+        print("  " + shlex.join([adb_bin, "-s", dev.serial, *open_args]))
+        return 0
+
+    stop_proc = run_adb(adb_bin, dev.serial, stop_args)
+    if stop_proc.returncode != 0:
+        detail = stop_proc.stderr.strip() or stop_proc.stdout.strip() or f"exit {stop_proc.returncode}"
+        print(f"Error stopping {PLAY_STORE_PACKAGE}: {detail}", file=sys.stderr)
+        return 1
+
+    open_proc = run_adb(adb_bin, dev.serial, open_args)
+    if open_proc.returncode != 0:
+        detail = open_proc.stderr.strip() or open_proc.stdout.strip() or f"exit {open_proc.returncode}"
+        print(f"Error opening Play Store listing: {detail}", file=sys.stderr)
+        return 1
+
+    print(f"Restarted {PLAY_STORE_PACKAGE} and opened market://details?id={args.package} on {dev.serial}.")
+
+    if not args.wait:
+        return 0
+
+    baseline_vc = before.version_code if before else None
+    deadline = time.monotonic() + max(1, args.timeout)
+    print(f"Waiting up to {max(1, args.timeout)}s for versionCode change (currently {baseline_vc})...")
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            current = inspect_installed_package(adb_bin, dev.serial, args.package)
+            if current and current.version_code is not None and current.version_code != baseline_vc:
+                print(f"Updated {args.package}: {format_package_info(current)}")
+                return 0
+    except KeyboardInterrupt:
+        print("\nStopped waiting.", file=sys.stderr)
+        return 130
+    except RuntimeError as exc:
+        print(f"Error polling package version: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Timed out after {max(1, args.timeout)}s without a versionCode change.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

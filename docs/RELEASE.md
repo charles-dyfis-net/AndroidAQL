@@ -169,6 +169,12 @@ When running a specific sub-step directly outside Fastlane:
   ./scripts/with-signing-env ./gradlew bundleRelease --no-configuration-cache
   ```
 
+* **Nudge Google Play Store over `adb` to recheck internal-testing updates** via [`scripts/bump-play-update`](../scripts/bump-play-update):
+
+  ```bash
+  ./scripts/bump-play-update
+  ```
+
 * **Targeted screenshot/asset rebuilds** via [`scripts/update-play-store-screenshots`](../scripts/update-play-store-screenshots):
 
   ```bash
