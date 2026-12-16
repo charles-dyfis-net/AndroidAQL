@@ -1355,4 +1355,158 @@ class BackgroundResumeTest {
             )
         )
     }
+
+    @Test
+    fun tripSensorBatchingAndDynamicWatchdogCadenceAdaptToContext() {
+        // Step sensor FIFO batching
+        assertEquals(
+            0,
+            AqlCollectorService.chooseStepSensorReportLatencyUs(
+                hasBoundUiClients = true,
+                sensorFifoMaxEventCount = 64
+            )
+        )
+        assertEquals(
+            0,
+            AqlCollectorService.chooseStepSensorReportLatencyUs(
+                hasBoundUiClients = false,
+                sensorFifoMaxEventCount = 0
+            )
+        )
+        assertEquals(
+            AqlCollectorService.STEP_SENSOR_BACKGROUND_BATCH_LATENCY_US,
+            AqlCollectorService.chooseStepSensorReportLatencyUs(
+                hasBoundUiClients = false,
+                sensorFifoMaxEventCount = 64
+            )
+        )
+
+        // GNSS request interval & maxUpdateDelayMs
+        assertEquals(
+            AqlCollectorService.GPS_ACTIVE_INTERVAL_MS to 0L,
+            AqlCollectorService.chooseGpsRequestParams(
+                hasBoundUiClients = true,
+                isStationaryIndoors = true
+            )
+        )
+        assertEquals(
+            AqlCollectorService.GPS_ACTIVE_INTERVAL_MS to AqlCollectorService.GPS_BACKGROUND_MAX_UPDATE_DELAY_MS,
+            AqlCollectorService.chooseGpsRequestParams(
+                hasBoundUiClients = false,
+                isStationaryIndoors = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.GPS_STATIONARY_BACKOFF_INTERVAL_MS to AqlCollectorService.GPS_BACKGROUND_MAX_UPDATE_DELAY_MS,
+            AqlCollectorService.chooseGpsRequestParams(
+                hasBoundUiClients = false,
+                isStationaryIndoors = true
+            )
+        )
+
+        // Dynamic watchdog cadence
+        assertEquals(
+            AqlCollectorService.WATCHDOG_STATIONARY_BG_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        for (nonStationary in listOf(
+            CollectorState.IDLE_OUT_OF_RANGE,
+            CollectorState.FIELD_EXCURSION_ACTIVE,
+            CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED
+        )) {
+            assertEquals(
+                AqlCollectorService.WATCHDOG_ACTIVE_BG_INTERVAL_MS,
+                AqlCollectorService.computeNextWatchdogDelayMs(
+                    collectorState = nonStationary,
+                    hasBoundUiClients = false,
+                    isPendingWifiLossDebounce = false,
+                    hasPendingBlipCleanup = false,
+                    hasActiveGattOrOta = false,
+                    isRecentCompanionWake = false,
+                    isPendingPostUnbindTransition = false
+                )
+            )
+        }
+        // Any fast-timer or UI condition keeps watchdog at 5s
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = true,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = true,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = true,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = true,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = true,
+                isPendingPostUnbindTransition = false
+            )
+        )
+        assertEquals(
+            AqlCollectorService.WATCHDOG_FAST_INTERVAL_MS,
+            AqlCollectorService.computeNextWatchdogDelayMs(
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasBoundUiClients = false,
+                isPendingWifiLossDebounce = false,
+                hasPendingBlipCleanup = false,
+                hasActiveGattOrOta = false,
+                isRecentCompanionWake = false,
+                isPendingPostUnbindTransition = true
+            )
+        )
+    }
 }

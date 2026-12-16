@@ -35,6 +35,7 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -376,6 +377,10 @@ class AqlCollectorService : Service() {
 
     private var locationManager: LocationManager? = null
     private var isLocationActive = false
+    private var activeGpsProvider: String? = null
+    private var activeGpsIntervalMs: Long = 0L
+    private var activeGpsMaxDelayMs: Long = 0L
+    private var stationaryGpsSinceElapsedMs: Long? = null
     private var lastLocationFix: Location? = null
     private var latestGpsFilteredSpeedMps: Float? = null
     private var latestSpeedMps: Float? = null
@@ -385,6 +390,7 @@ class AqlCollectorService : Service() {
     private var sensorManager: SensorManager? = null
     private var activeStepSensor: Sensor? = null
     private var isStepSensorActive = false
+    private var activeStepReportLatencyUs: Int = 0
 
     private var activeExcursionId: Long? = null
     private var activeExcursionLatestSampleEpochSec: Long = 0L
@@ -444,18 +450,47 @@ class AqlCollectorService : Service() {
                 return
             }
             syncBleScanModeIfNeeded()
+            syncGpsRequestParamsIfNeeded()
+            syncStepSensorBatchLatencyIfNeeded()
             restartScanIfStalled()
             updateOngoingForegroundNotification()
             notifyListeners()
             isWatchdogScheduled = true
-            mainHandler.postDelayed(this, 5_000L)
+            mainHandler.postDelayed(this, computeNextWatchdogDelayForCurrentState(nowMs))
         }
+    }
+
+    private fun computeNextWatchdogDelayForCurrentState(nowMs: Long = System.currentTimeMillis()): Long {
+        val hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty()
+        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
+            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
+        val isRecentCompanionWake =
+            lastCompanionAppearedMs > 0L && (nowMs - lastCompanionAppearedMs) < COMPANION_WAKE_BOOST_WINDOW_MS
+        val isPendingPostUnbindTransition = !hasBoundUiClients &&
+            lastUiUnbindMs > 0L &&
+            (nowMs - lastUiUnbindMs) < (BLE_BATCH_POST_UNBIND_GRACE_MS + WATCHDOG_FAST_INTERVAL_MS)
+        return computeNextWatchdogDelayMs(
+            collectorState = stateMachine.currentState,
+            hasBoundUiClients = hasBoundUiClients,
+            isPendingWifiLossDebounce = stateMachine.isPendingWifiLossDebounce,
+            hasPendingBlipCleanup = pendingBlipCleanupAfterEpochSec != null,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isPendingPostUnbindTransition = isPendingPostUnbindTransition
+        )
+    }
+
+    private fun rescheduleWatchdogSoon() {
+        if (isSleepingForAbsentCompanion || isUserStopping) return
+        mainHandler.removeCallbacks(watchdogRunnable)
+        isWatchdogScheduled = true
+        mainHandler.postDelayed(watchdogRunnable, WATCHDOG_FAST_INTERVAL_MS)
     }
 
     private fun ensureWatchdogScheduled() {
         if (!isWatchdogScheduled) {
             isWatchdogScheduled = true
-            mainHandler.postDelayed(watchdogRunnable, 5_000L)
+            mainHandler.postDelayed(watchdogRunnable, WATCHDOG_FAST_INTERVAL_MS)
         }
     }
 
@@ -957,7 +992,9 @@ class AqlCollectorService : Service() {
         }
         flushActiveExcursionEndIfPending()
         refreshWifiAndPlaceState(reRegisterWifiCallback = true)
-        ensureWatchdogScheduled()
+        syncGpsRequestParamsIfNeeded()
+        syncStepSensorBatchLatencyIfNeeded()
+        rescheduleWatchdogSoon()
         if (hasBluetoothScanPermission(this)) {
             startBleScan()
             syncBleScanModeIfNeeded(force = true)
@@ -995,6 +1032,7 @@ class AqlCollectorService : Service() {
         boundClientCount = (boundClientCount - 1).coerceAtLeast(0)
         if (boundClientCount == 0) {
             lastUiUnbindMs = System.currentTimeMillis()
+            rescheduleWatchdogSoon()
         }
         return true
     }
@@ -3142,6 +3180,45 @@ class AqlCollectorService : Service() {
         }
     }
 
+    private fun isStationaryIndoorsForGpsBackoff(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Boolean =
+        stationaryGpsSinceElapsedMs?.let { (nowElapsedMs - it) >= GPS_STATIONARY_BACKOFF_AFTER_MS } == true
+
+    @SuppressLint("MissingPermission")
+    private fun applyGpsLocationRequest(
+        lm: LocationManager,
+        provider: String,
+        intervalMs: Long,
+        maxDelayMs: Long
+    ) {
+        val request = LocationRequest.Builder(intervalMs)
+            .setMinUpdateIntervalMillis(intervalMs)
+            .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+            .setMaxUpdateDelayMillis(maxDelayMs)
+            .build()
+        lm.requestLocationUpdates(provider, request, ContextCompat.getMainExecutor(this), locationListener)
+        activeGpsProvider = provider
+        activeGpsIntervalMs = intervalMs
+        activeGpsMaxDelayMs = maxDelayMs
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun syncGpsRequestParamsIfNeeded() {
+        if (!isLocationActive) return
+        val lm = locationManager ?: return
+        val provider = activeGpsProvider ?: return
+        val (desiredIntervalMs, desiredMaxDelayMs) = chooseGpsRequestParams(
+            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+            isStationaryIndoors = isStationaryIndoorsForGpsBackoff()
+        )
+        if (desiredIntervalMs == activeGpsIntervalMs && desiredMaxDelayMs == activeGpsMaxDelayMs) return
+        try {
+            lm.removeUpdates(locationListener)
+            applyGpsLocationRequest(lm, provider, desiredIntervalMs, desiredMaxDelayMs)
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startGpsCollection() {
         if (isLocationActive) return
@@ -3169,13 +3246,24 @@ class AqlCollectorService : Service() {
             } else {
                 LocationManager.GPS_PROVIDER
             }
-            lm.requestLocationUpdates(provider, 5_000L, 0f, locationListener, Looper.getMainLooper())
+            stationaryGpsSinceElapsedMs = null
+            val (intervalMs, maxDelayMs) = chooseGpsRequestParams(
+                hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+                isStationaryIndoors = false
+            )
+            applyGpsLocationRequest(lm, provider, intervalMs, maxDelayMs)
             isLocationActive = true
             updateOngoingForegroundNotification()
         } catch (_: SecurityException) {
             isLocationActive = false
+            activeGpsProvider = null
+            activeGpsIntervalMs = 0L
+            activeGpsMaxDelayMs = 0L
         } catch (_: Exception) {
             isLocationActive = false
+            activeGpsProvider = null
+            activeGpsIntervalMs = 0L
+            activeGpsMaxDelayMs = 0L
         }
     }
 
@@ -3187,6 +3275,10 @@ class AqlCollectorService : Service() {
         } catch (_: Exception) {
         } finally {
             isLocationActive = false
+            activeGpsProvider = null
+            activeGpsIntervalMs = 0L
+            activeGpsMaxDelayMs = 0L
+            stationaryGpsSinceElapsedMs = null
             lastLocationFix = null
             gpsMovementFilter.reset()
             latestGpsFilteredSpeedMps = null
@@ -3210,6 +3302,18 @@ class AqlCollectorService : Service() {
         latestGpsFilteredSpeedMps = filtered.speedMps
         lastLocationFix = location
         refreshEffectiveSpeed()
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val isStationaryCandidate = filtered.suppressedWithinNoiseRadius &&
+            (filtered.horizontalAccuracyM > 50f || filtered.speedMps <= 0.05f) &&
+            latestSpeedSource != StepMovementEstimator.SpeedSource.STEP_CADENCE
+        if (isStationaryCandidate) {
+            if (stationaryGpsSinceElapsedMs == null) {
+                stationaryGpsSinceElapsedMs = nowElapsedMs
+            }
+        } else {
+            stationaryGpsSinceElapsedMs = null
+        }
+        syncGpsRequestParamsIfNeeded()
         // Note: Raw latitude & longitude are intentionally not persisted to disk by default.
         notifyListeners()
     }
@@ -3240,23 +3344,59 @@ class AqlCollectorService : Service() {
             ?: return
         try {
             stepMovementEstimator.reset()
+            val desiredLatencyUs = chooseStepSensorReportLatencyUs(
+                hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+                sensorFifoMaxEventCount = sensor.fifoMaxEventCount
+            )
             val registered = sm.registerListener(
                 stepSensorListener,
                 sensor,
                 SensorManager.SENSOR_DELAY_NORMAL,
-                0,
+                desiredLatencyUs,
                 mainHandler
             )
             if (registered) {
                 activeStepSensor = sensor
                 isStepSensorActive = true
+                activeStepReportLatencyUs = desiredLatencyUs
             }
         } catch (_: SecurityException) {
             isStepSensorActive = false
             activeStepSensor = null
+            activeStepReportLatencyUs = 0
         } catch (_: Exception) {
             isStepSensorActive = false
             activeStepSensor = null
+            activeStepReportLatencyUs = 0
+        }
+    }
+
+    private fun syncStepSensorBatchLatencyIfNeeded() {
+        if (!isStepSensorActive) return
+        val sm = sensorManager ?: return
+        val sensor = activeStepSensor ?: return
+        val desiredLatencyUs = chooseStepSensorReportLatencyUs(
+            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+            sensorFifoMaxEventCount = sensor.fifoMaxEventCount
+        )
+        if (desiredLatencyUs == activeStepReportLatencyUs) return
+        try {
+            sm.unregisterListener(stepSensorListener)
+            val registered = sm.registerListener(
+                stepSensorListener,
+                sensor,
+                SensorManager.SENSOR_DELAY_NORMAL,
+                desiredLatencyUs,
+                mainHandler
+            )
+            if (registered) {
+                activeStepReportLatencyUs = desiredLatencyUs
+            } else {
+                isStepSensorActive = false
+                activeStepSensor = null
+                activeStepReportLatencyUs = 0
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -3269,6 +3409,7 @@ class AqlCollectorService : Service() {
         }
         isStepSensorActive = false
         activeStepSensor = null
+        activeStepReportLatencyUs = 0
         stepMovementEstimator.reset()
         refreshEffectiveSpeed()
     }
@@ -3312,6 +3453,10 @@ class AqlCollectorService : Service() {
                 }
             }
             refreshEffectiveSpeed()
+            if (latestSpeedSource == StepMovementEstimator.SpeedSource.STEP_CADENCE && (latestSpeedMps ?: 0f) > 0f) {
+                stationaryGpsSinceElapsedMs = null
+                syncGpsRequestParamsIfNeeded()
+            }
             notifyListeners()
         }
 
@@ -4407,6 +4552,61 @@ class AqlCollectorService : Service() {
         const val BACKGROUND_BLE_BATCH_REPORT_DELAY_MS = 10_000L
         const val BLE_BATCH_POST_UNBIND_GRACE_MS = 15_000L
         const val BLE_BATCH_DEDUP_WINDOW_MS = 1_000L
+        const val STEP_SENSOR_BACKGROUND_BATCH_LATENCY_US = 3_000_000
+        const val GPS_ACTIVE_INTERVAL_MS = 5_000L
+        const val GPS_STATIONARY_BACKOFF_INTERVAL_MS = 15_000L
+        const val GPS_BACKGROUND_MAX_UPDATE_DELAY_MS = 15_000L
+        const val GPS_STATIONARY_BACKOFF_AFTER_MS = 60_000L
+        const val WATCHDOG_FAST_INTERVAL_MS = 5_000L
+        const val WATCHDOG_ACTIVE_BG_INTERVAL_MS = 15_000L
+        const val WATCHDOG_STATIONARY_BG_INTERVAL_MS = 30_000L
+
+        fun chooseStepSensorReportLatencyUs(
+            hasBoundUiClients: Boolean,
+            sensorFifoMaxEventCount: Int
+        ): Int = if (!hasBoundUiClients && sensorFifoMaxEventCount > 0) {
+            STEP_SENSOR_BACKGROUND_BATCH_LATENCY_US
+        } else {
+            0
+        }
+
+        fun chooseGpsRequestParams(
+            hasBoundUiClients: Boolean,
+            isStationaryIndoors: Boolean
+        ): Pair<Long, Long> {
+            val intervalMs = if (!hasBoundUiClients && isStationaryIndoors) {
+                GPS_STATIONARY_BACKOFF_INTERVAL_MS
+            } else {
+                GPS_ACTIVE_INTERVAL_MS
+            }
+            val maxDelayMs = if (!hasBoundUiClients) GPS_BACKGROUND_MAX_UPDATE_DELAY_MS else 0L
+            return intervalMs to maxDelayMs
+        }
+
+        fun computeNextWatchdogDelayMs(
+            collectorState: ExcursionStateMachine.CollectorState,
+            hasBoundUiClients: Boolean,
+            isPendingWifiLossDebounce: Boolean,
+            hasPendingBlipCleanup: Boolean,
+            hasActiveGattOrOta: Boolean,
+            isRecentCompanionWake: Boolean,
+            isPendingPostUnbindTransition: Boolean
+        ): Long {
+            if (hasBoundUiClients ||
+                isPendingWifiLossDebounce ||
+                hasPendingBlipCleanup ||
+                hasActiveGattOrOta ||
+                isRecentCompanionWake ||
+                isPendingPostUnbindTransition
+            ) {
+                return WATCHDOG_FAST_INTERVAL_MS
+            }
+            return if (collectorState == ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP) {
+                WATCHDOG_STATIONARY_BG_INTERVAL_MS
+            } else {
+                WATCHDOG_ACTIVE_BG_INTERVAL_MS
+            }
+        }
 
         fun shouldPersistOngoingExcursionEnd(
             excursionId: Long,
