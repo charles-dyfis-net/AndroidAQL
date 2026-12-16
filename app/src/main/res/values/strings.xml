@@ -402,9 +402,11 @@
     <string name="settings_bg_location_btn">Set Location to \"%1$s\"…</string>
     <string name="settings_battery_scan_title">Scanning on Battery</string>
     <string name="settings_battery_scan_efficient_option">Battery Saver</string>
+    <string name="settings_battery_scan_balanced_option">Balanced</string>
     <string name="settings_battery_scan_max_option">Max Samples</string>
-    <string name="settings_battery_scan_subtitle_efficient">Saves phone battery while unplugged by scanning intermittently (always uses full-rate scanning while charging).</string>
-    <string name="settings_battery_scan_subtitle_max">Captures as many monitor readings as possible even on battery power (uses more phone battery).</string>
+    <string name="settings_battery_scan_subtitle_efficient">Lowest phone battery use while unplugged: scans at low power when stationary at Saved Places and batches background readings (always full-rate while charging).</string>
+    <string name="settings_battery_scan_subtitle_balanced">Default: balanced scanning on battery with background batching to reduce wakeups (always full-rate while charging).</string>
+    <string name="settings_battery_scan_subtitle_max">Captures as many monitor readings as possible without batching even on battery power (uses more phone battery).</string>
     <string name="settings_stop_service_title">Stop Background Service</string>
     <string name="settings_stop_service_subtitle">Stops background scanning and closes AirSlice until you open it again.</string>
     <string name="settings_stop_service_btn">Stop &amp; Exit AirSlice</string>

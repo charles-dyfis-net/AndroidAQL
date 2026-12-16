@@ -389,6 +389,19 @@ class BackgroundResumeTest {
     @Test
     fun chooseBleScanModeAdaptsToStateAndDiscoveryNeeds() {
         assertEquals(
+            AqlCollectorService.BatteryScanProfile.BALANCED,
+            AqlCollectorService.BatteryScanProfile.fromId(null, legacyPreferMaxSamples = false)
+        )
+        assertEquals(
+            AqlCollectorService.BatteryScanProfile.MAX_SAMPLES,
+            AqlCollectorService.BatteryScanProfile.fromId(null, legacyPreferMaxSamples = true)
+        )
+        assertEquals(
+            AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+            AqlCollectorService.BatteryScanProfile.fromId("battery_saver", legacyPreferMaxSamples = true)
+        )
+
+        assertEquals(
             ScanSettings.SCAN_MODE_LOW_LATENCY,
             AqlCollectorService.chooseBleScanMode(
                 strictFdcdFilterEnabled = false,
@@ -451,7 +464,8 @@ class BackgroundResumeTest {
                     hasActiveGattOrOta = false,
                     needsActiveUnprovisionedGattDiscovery = false,
                     isRecentCompanionWake = false,
-                    isExternalPowerConnected = false
+                    isExternalPowerConnected = false,
+                    batteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED
                 )
             )
             assertEquals(
@@ -474,10 +488,52 @@ class BackgroundResumeTest {
                     needsActiveUnprovisionedGattDiscovery = false,
                     isRecentCompanionWake = false,
                     isExternalPowerConnected = false,
-                    preferMaxSamplesOnBattery = true
+                    batteryScanProfile = AqlCollectorService.BatteryScanProfile.MAX_SAMPLES
                 )
             )
         }
+
+        // BATTERY_SAVER uses LOW_POWER when STATIONARY_KNOWN_AP & UI unbound, BALANCED when bound or on a trip
+        assertEquals(
+            ScanSettings.SCAN_MODE_LOW_POWER,
+            AqlCollectorService.chooseBleScanMode(
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasActiveGattOrOta = false,
+                needsActiveUnprovisionedGattDiscovery = false,
+                isRecentCompanionWake = false,
+                isExternalPowerConnected = false,
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+                hasBoundUiClients = false
+            )
+        )
+        assertEquals(
+            ScanSettings.SCAN_MODE_BALANCED,
+            AqlCollectorService.chooseBleScanMode(
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                hasActiveGattOrOta = false,
+                needsActiveUnprovisionedGattDiscovery = false,
+                isRecentCompanionWake = false,
+                isExternalPowerConnected = false,
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+                hasBoundUiClients = true
+            )
+        )
+        assertEquals(
+            ScanSettings.SCAN_MODE_BALANCED,
+            AqlCollectorService.chooseBleScanMode(
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.FIELD_EXCURSION_ACTIVE,
+                hasActiveGattOrOta = false,
+                needsActiveUnprovisionedGattDiscovery = false,
+                isRecentCompanionWake = false,
+                isExternalPowerConnected = false,
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+                hasBoundUiClients = false
+            )
+        )
+
         assertEquals(
             ScanSettings.SCAN_MODE_LOW_POWER,
             AqlCollectorService.chooseBleScanMode(
@@ -487,7 +543,7 @@ class BackgroundResumeTest {
                 needsActiveUnprovisionedGattDiscovery = false,
                 isRecentCompanionWake = false,
                 isExternalPowerConnected = true,
-                preferMaxSamplesOnBattery = true
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.MAX_SAMPLES
             )
         )
         assertEquals(
@@ -510,7 +566,49 @@ class BackgroundResumeTest {
                 needsActiveUnprovisionedGattDiscovery = false,
                 isRecentCompanionWake = true,
                 isExternalPowerConnected = false,
-                preferMaxSamplesOnBattery = true
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.MAX_SAMPLES
+            )
+        )
+
+        // Conditional 0xFE95 scan filter gating
+        assertFalse(
+            AqlCollectorService.shouldIncludeFe95ScanFilter(
+                hasActiveGattOrOta = false,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                keepAliveStrategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
+                isConfirmedPassiveBroadcast = true
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldIncludeFe95ScanFilter(
+                hasActiveGattOrOta = false,
+                collectorState = CollectorState.FIELD_EXCURSION_ACTIVE,
+                keepAliveStrategy = AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE,
+                isConfirmedPassiveBroadcast = false
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldIncludeFe95ScanFilter(
+                hasActiveGattOrOta = false,
+                collectorState = CollectorState.IDLE_OUT_OF_RANGE,
+                keepAliveStrategy = AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE,
+                isConfirmedPassiveBroadcast = true
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldIncludeFe95ScanFilter(
+                hasActiveGattOrOta = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                keepAliveStrategy = AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE,
+                isConfirmedPassiveBroadcast = true
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldIncludeFe95ScanFilter(
+                hasActiveGattOrOta = false,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                keepAliveStrategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
+                isConfirmedPassiveBroadcast = false
             )
         )
     }

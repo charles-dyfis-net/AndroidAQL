@@ -86,7 +86,7 @@ Under **⚙️ Settings → Background Logging**:
 
 * **Auto-Resume & Battery Savings:** Linking your monitor via Android's Companion Device manager allows `AirSlice` to sleep with no persistent notification while your monitor is out of range, and wake automatically when the monitor returns—or after phone reboots and Play Store updates.
 * **Switching to a different monitor:** Settings links one monitor at a time; if you switch monitors, tap **`Unlink Monitor`** and then **`Link Active Monitor (<MAC>)`**.
-* **Scanning on Battery (`Battery Saver` vs. `Max Samples`):** While unplugged on battery, **`Battery Saver`** (the default) scans intermittently to conserve phone battery while still rolling up multiple readings per 15-second slot, whereas **`Max Samples`** scans at full rate even on battery. Whenever your phone is plugged into external power, full-rate scanning is always used automatically.
+* **Scanning on Battery (`Battery Saver` vs. `Balanced` vs. `Max Samples`):** While unplugged on battery, **`Balanced`** (the default) uses balanced BLE scanning with background hardware batching to reduce wakeups; **`Battery Saver`** steps down to low-power scanning while stationary at Saved Places; and **`Max Samples`** scans at full rate without batching even on battery. Whenever your phone is plugged into external power, full-rate scanning is always used automatically.
 
 ---
 

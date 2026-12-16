@@ -148,6 +148,24 @@ class AqlCollectorService : Service() {
         }
     }
 
+    enum class BatteryScanProfile(val id: String) {
+        BATTERY_SAVER("BATTERY_SAVER"),
+        BALANCED("BALANCED"),
+        MAX_SAMPLES("MAX_SAMPLES");
+
+        companion object {
+            fun fromId(id: String?, legacyPreferMaxSamples: Boolean = false): BatteryScanProfile {
+                val trimmed = id?.trim()
+                if (!trimmed.isNullOrEmpty()) {
+                    entries.firstOrNull {
+                        it.id.equals(trimmed, ignoreCase = true) || it.name.equals(trimmed, ignoreCase = true)
+                    }?.let { return it }
+                }
+                return if (legacyPreferMaxSamples) MAX_SAMPLES else BALANCED
+            }
+        }
+    }
+
     data class DevKeepAliveConfig(
         val configEpoch: Int = 1,
         val strategy: KeepAlivePayloadStrategy = KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
@@ -264,6 +282,7 @@ class AqlCollectorService : Service() {
     private var bleScanner: BluetoothLeScanner? = null
     private var isScanning = false
     private var activeScanMode: Int = -1
+    private var activeIncludeFe95Filter: Boolean = true
     private var lastScanStartMs: Long = 0L
     @Volatile private var lastAnyScanResultMs: Long = 0L
     var strictFdcdFilterEnabled: Boolean = true
@@ -284,10 +303,11 @@ class AqlCollectorService : Service() {
     @Volatile private var lastLiveTelemetryDeviceName: String? = null
     @Volatile private var lastLiveTelemetryBleMs: Long = 0L
     private var lastRealBleHeardMs: Long = 0L
+    private var isPassiveBroadcastConfirmed: Boolean = false
     private var isExternalPowerConnected: Boolean = false
     private var isPowerReceiverRegistered: Boolean = false
     private var isScreenOnReceiverRegistered: Boolean = false
-    private var preferMaxSamplesOnBattery: Boolean = false
+    private var batteryScanProfile: BatteryScanProfile = BatteryScanProfile.BALANCED
 
     private val powerConnectionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -469,8 +489,8 @@ class AqlCollectorService : Service() {
         startBleScan()
     }
 
-    /** OR'ed hardware scan filters matching CGDN1 (0xFDCD / 0xFE95) and BTHome v2 (0xFCD2) advertisements. */
-    private fun buildQingpingScanFilters(): List<ScanFilter> {
+    /** OR'ed hardware scan filters matching CGDN1 (0xFDCD / optional 0xFE95) and BTHome v2 (0xFCD2) advertisements. */
+    private fun buildQingpingScanFilters(includeFe95: Boolean = computeDesiredIncludeFe95Filter()): List<ScanFilter> {
         val filters = mutableListOf(
             // :BA telemetry beacon — 16-bit Service Data 0xFDCD (empty data/mask = match any payload)
             ScanFilter.Builder()
@@ -480,12 +500,16 @@ class AqlCollectorService : Service() {
             ScanFilter.Builder()
                 .setServiceData(ParcelUuid.fromString(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING), ByteArray(0))
                 .build(),
-            // :BC connectable MiBeacon + GATT server — 16-bit Service Data 0xFE95
-            ScanFilter.Builder()
-                .setServiceData(ParcelUuid.fromString(XIAOMI_MIBEACON_SERVICE_UUID_STRING), ByteArray(0))
-                .build(),
             ScanFilter.Builder().setDeviceName(QINGPING_AIR_MONITOR_LITE_NAME).build()
         )
+        if (includeFe95) {
+            // :BC connectable MiBeacon + GATT server — 16-bit Service Data 0xFE95
+            filters.add(
+                ScanFilter.Builder()
+                    .setServiceData(ParcelUuid.fromString(XIAOMI_MIBEACON_SERVICE_UUID_STRING), ByteArray(0))
+                    .build()
+            )
+        }
         // Belt-and-braces: exact-address filters for any CGDN1 MACs already seen this session.
         listOfNotNull(lastSeenBleDevice?.address, lastConnectableQingpingDevice?.address)
             .distinct()
@@ -504,7 +528,7 @@ class AqlCollectorService : Service() {
         ringStore = AqlRingBufferStore(ringFile, deviceId = 1L)
         metadataDb.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore)
         stateMachine.wifiLossDebounceSec = getWifiLossDebounceSec()
-        preferMaxSamplesOnBattery = getPreferMaxSamplesOnBattery()
+        batteryScanProfile = getBatteryScanProfile()
         devConfig = loadDevKeepAliveConfig()
         fakeWifiSsidOverride = getSharedPreferences("aql_dev_keepalive", Context.MODE_PRIVATE)
             .getString("fake_wifi_ssid", null)
@@ -673,6 +697,7 @@ class AqlCollectorService : Service() {
             updated.toLogMap() + mapOf("reason" to reason)
         )
         appendRawFrameLog("DEV CFG [epoch=${updated.configEpoch}]: strategy=${updated.strategy.id} int=${updated.intervalSec}s dedup=${updated.deduplicateFdcdTrace}")
+        syncBleScanModeIfNeeded(force = true)
         notifyListeners()
     }
 
@@ -934,6 +959,7 @@ class AqlCollectorService : Service() {
         ensureWatchdogScheduled()
         if (hasBluetoothScanPermission(this)) {
             startBleScan()
+            syncBleScanModeIfNeeded(force = true)
         }
     }
 
@@ -1329,16 +1355,20 @@ class AqlCollectorService : Service() {
         notifyListeners()
     }
 
-    fun getPreferMaxSamplesOnBattery(): Boolean =
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, false)
+    fun getBatteryScanProfile(): BatteryScanProfile {
+        val prefs = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+        val rawProfile = prefs.getString(PREF_BATTERY_SCAN_PROFILE, null)
+        val legacyMax = prefs.getBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, false)
+        return BatteryScanProfile.fromId(rawProfile, legacyPreferMaxSamples = legacyMax)
+    }
 
-    fun setPreferMaxSamplesOnBattery(preferMaxSamples: Boolean) {
+    fun setBatteryScanProfile(profile: BatteryScanProfile) {
         getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, preferMaxSamples)
+            .putString(PREF_BATTERY_SCAN_PROFILE, profile.id)
+            .putBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, profile == BatteryScanProfile.MAX_SAMPLES)
             .apply()
-        preferMaxSamplesOnBattery = preferMaxSamples
+        batteryScanProfile = profile
         syncBleScanModeIfNeeded(force = true)
         notifyListeners()
     }
@@ -1534,7 +1564,19 @@ class AqlCollectorService : Service() {
             needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
             isRecentCompanionWake = isRecentCompanionWake,
             isExternalPowerConnected = isExternalPowerConnected,
-            preferMaxSamplesOnBattery = preferMaxSamplesOnBattery
+            batteryScanProfile = batteryScanProfile,
+            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty()
+        )
+    }
+
+    private fun computeDesiredIncludeFe95Filter(): Boolean {
+        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
+            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
+        return shouldIncludeFe95ScanFilter(
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            collectorState = stateMachine.currentState,
+            keepAliveStrategy = devConfig.strategy,
+            isConfirmedPassiveBroadcast = isPassiveBroadcastConfirmed
         )
     }
 
@@ -1542,16 +1584,19 @@ class AqlCollectorService : Service() {
         if (!isScanning || isSleepingForAbsentCompanion) return
         val nowMs = System.currentTimeMillis()
         val desiredMode = computeDesiredBleScanMode(nowMs)
-        if (desiredMode == activeScanMode) return
+        val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
+        if (desiredMode == activeScanMode && desiredIncludeFe95 == activeIncludeFe95Filter) return
         if (!force && (nowMs - lastScanStartMs) < MIN_SCAN_MODE_SWITCH_INTERVAL_MS) return
         hwLogger.logEvent(
             "BLE_SCAN_MODE_CHANGED",
             mapOf(
                 "from_mode" to activeScanMode,
                 "to_mode" to desiredMode,
+                "from_fe95" to activeIncludeFe95Filter,
+                "to_fe95" to desiredIncludeFe95,
                 "state" to stateMachine.currentState.name,
                 "external_power" to isExternalPowerConnected,
-                "prefer_max_samples_on_battery" to preferMaxSamplesOnBattery
+                "battery_scan_profile" to batteryScanProfile.id
             )
         )
         stopBleScan()
@@ -1584,15 +1629,17 @@ class AqlCollectorService : Service() {
             // duty cycle by collector state & power source (LOW_POWER when idle, BALANCED on battery
             // during active monitoring, LOW_LATENCY on external power / broad discovery / active GATT).
             val desiredMode = computeDesiredBleScanMode()
+            val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
             val settings = ScanSettings.Builder()
                 .setScanMode(desiredMode)
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
                 .build()
-            val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters() else emptyList()
+            val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters(desiredIncludeFe95) else emptyList()
             scanner.startScan(filters, settings, bleScanCallback)
             isScanning = true
             activeScanMode = desiredMode
+            activeIncludeFe95Filter = desiredIncludeFe95
             lastScanStartMs = System.currentTimeMillis()
             lastAnyScanResultMs = lastScanStartMs
             hwLogger.logEvent(
@@ -1600,9 +1647,10 @@ class AqlCollectorService : Service() {
                 mapOf(
                     "strict_software_filter" to strictFdcdFilterEnabled,
                     "hardware_filter_count" to filters.size,
+                    "include_fe95_filter" to desiredIncludeFe95,
                     "scan_mode" to desiredMode,
                     "external_power" to isExternalPowerConnected,
-                    "prefer_max_samples_on_battery" to preferMaxSamplesOnBattery
+                    "battery_scan_profile" to batteryScanProfile.id
                 )
             )
         } catch (se: SecurityException) {
@@ -1827,6 +1875,7 @@ class AqlCollectorService : Service() {
     ) {
         val frameCtrlHex = String.format(Locale.US, "0x%02X", decoded.frameControl)
         if (decoded.isShutdownZeroFrame) {
+            isPassiveBroadcastConfirmed = false
             prevDecodedFrameCtrl = decoded.frameControl
             hasCompletedInitialGattDiscovery = false
             lastMonitorHeardMs = 0L
@@ -1846,9 +1895,12 @@ class AqlCollectorService : Service() {
                     "raw_hex" to decoded.rawHex
                 )
             )
+            syncBleScanModeIfNeeded()
             notifyListeners()
             return
         }
+
+        isPassiveBroadcastConfirmed = decoded.isProvisionedNormalMode || decoded.isBtHomeV2
 
         val assembled = frameAssembler.onFrame(decoded)
         if (!decoded.isWarmupZeroCo2) {
@@ -2109,6 +2161,7 @@ class AqlCollectorService : Service() {
         }
 
         if (transition.currentState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) {
+            isPassiveBroadcastConfirmed = false
             if (idleOutOfRangeSinceMs == null) {
                 idleOutOfRangeSinceMs = System.currentTimeMillis()
             }
@@ -4240,6 +4293,7 @@ class AqlCollectorService : Service() {
         const val PREF_WIFI_LOSS_DEBOUNCE_SEC = "wifi_loss_debounce_sec"
         const val PREF_USER_STOPPED_SERVICE = "user_stopped_service"
         const val PREF_PREFER_MAX_SAMPLES_ON_BATTERY = "prefer_max_samples_on_battery"
+        const val PREF_BATTERY_SCAN_PROFILE = "battery_scan_profile"
         const val PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED = "bg_location_auto_prompt_suppressed"
         const val MAX_WIFI_LOSS_DEBOUNCE_SEC = 300L
         const val ACTIVE_MONITOR_LINK_MAX_AGE_MS = 90_000L
@@ -4541,7 +4595,8 @@ class AqlCollectorService : Service() {
             needsActiveUnprovisionedGattDiscovery: Boolean,
             isRecentCompanionWake: Boolean,
             isExternalPowerConnected: Boolean = false,
-            preferMaxSamplesOnBattery: Boolean = false
+            batteryScanProfile: BatteryScanProfile = BatteryScanProfile.BALANCED,
+            hasBoundUiClients: Boolean = false
         ): Int {
             if (!strictFdcdFilterEnabled || hasActiveGattOrOta || needsActiveUnprovisionedGattDiscovery) {
                 return ScanSettings.SCAN_MODE_LOW_LATENCY
@@ -4551,10 +4606,27 @@ class AqlCollectorService : Service() {
             ) {
                 return ScanSettings.SCAN_MODE_LOW_POWER
             }
-            if (isExternalPowerConnected || preferMaxSamplesOnBattery) {
+            if (isExternalPowerConnected || batteryScanProfile == BatteryScanProfile.MAX_SAMPLES) {
                 return ScanSettings.SCAN_MODE_LOW_LATENCY
             }
+            if (batteryScanProfile == BatteryScanProfile.BATTERY_SAVER &&
+                collectorState == ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP &&
+                !hasBoundUiClients
+            ) {
+                return ScanSettings.SCAN_MODE_LOW_POWER
+            }
             return ScanSettings.SCAN_MODE_BALANCED
+        }
+
+        fun shouldIncludeFe95ScanFilter(
+            hasActiveGattOrOta: Boolean,
+            collectorState: ExcursionStateMachine.CollectorState,
+            keepAliveStrategy: KeepAlivePayloadStrategy,
+            isConfirmedPassiveBroadcast: Boolean
+        ): Boolean {
+            if (hasActiveGattOrOta) return true
+            if (collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) return true
+            return keepAliveStrategy != KeepAlivePayloadStrategy.NONE_PASSIVE && !isConfirmedPassiveBroadcast
         }
 
         fun shouldRestartBleScan(

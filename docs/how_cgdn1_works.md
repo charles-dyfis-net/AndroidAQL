@@ -75,7 +75,7 @@ On the **Now** tab, the top status banner shows both your movement/privacy conte
 
 ### Background Logging & Battery Settings (`⚙️ Settings → Background Logging`)
 * **Auto-Resume & Battery Savings:** Optionally link your monitor so Android lets `AirSlice` sleep with no persistent notification while the monitor is away and wakes it automatically when the monitor comes back into range or after reboots and app updates.
-* **Scanning on Battery (`Battery Saver` vs. `Max Samples`):** Defaults to **`Battery Saver`** (intermittent BLE scanning while unplugged; always full-rate when charging), or switch to **`Max Samples`** to prioritize capturing every advertisement on battery.
+* **Scanning on Battery (`Battery Saver` vs. `Balanced` vs. `Max Samples`):** Defaults to **`Balanced`** (balanced BLE duty cycle with background hardware batching; always full-rate when charging), with **`Battery Saver`** (low-power scanning while stationary at Saved Places) and **`Max Samples`** (full-rate unbatched scanning even on battery).
 * **Stop Background Service (`Stop & Exit AirSlice`):** Stops background scanning and keeps `AirSlice` stopped until you reopen it (also available as **`Stop`** on the ongoing notification when no trip is active).
 
 ### Keep-Alive & Diagnostic Options (`⚙️ Settings → Advanced → Monitor Keep-Alive`)

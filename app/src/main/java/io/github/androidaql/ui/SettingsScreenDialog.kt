@@ -30,6 +30,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import io.github.androidaql.R
 import io.github.androidaql.service.AqlCollectorService
+import io.github.androidaql.service.AqlCollectorService.BatteryScanProfile
 import io.github.androidaql.service.AqlCollectorService.KeepAlivePayloadStrategy
 import io.github.androidaql.storage.BleCollectionMode
 import io.github.androidaql.util.TempUnitPreference
@@ -605,9 +606,9 @@ class SettingsScreenDialog(
 
         // Scanning on Battery
         card.addView(buildSettingTitle(context.getString(R.string.settings_battery_scan_title)))
-        val currentPreferMax = service.getPreferMaxSamplesOnBattery()
+        val currentBatteryProfile = service.getBatteryScanProfile()
         val batteryScanSubtitle = buildSubtitleText(
-            batteryScanSubtitleFor(currentPreferMax),
+            batteryScanSubtitleFor(currentBatteryProfile),
             topDp = 2,
             bottomDp = 10
         )
@@ -615,16 +616,17 @@ class SettingsScreenDialog(
 
         val batteryScanSelector = MultiRowSegmentedSelector(
             context = context,
-            initialSelection = currentPreferMax,
-            onSelected = { preferMax ->
-                service.setPreferMaxSamplesOnBattery(preferMax)
-                batteryScanSubtitle.text = batteryScanSubtitleFor(preferMax)
+            initialSelection = currentBatteryProfile,
+            onSelected = { profile ->
+                service.setBatteryScanProfile(profile)
+                batteryScanSubtitle.text = batteryScanSubtitleFor(profile)
             }
         )
         batteryScanSelector.addRow(
             listOf(
-                false to context.getString(R.string.settings_battery_scan_efficient_option),
-                true to context.getString(R.string.settings_battery_scan_max_option)
+                BatteryScanProfile.BATTERY_SAVER to context.getString(R.string.settings_battery_scan_efficient_option),
+                BatteryScanProfile.BALANCED to context.getString(R.string.settings_battery_scan_balanced_option),
+                BatteryScanProfile.MAX_SAMPLES to context.getString(R.string.settings_battery_scan_max_option)
             )
         )
         card.addView(batteryScanSelector.container)
@@ -1285,10 +1287,13 @@ class SettingsScreenDialog(
         TempUnitPreference.CELSIUS -> context.getString(R.string.settings_temp_subtitle_c)
     }
 
-    private fun batteryScanSubtitleFor(preferMaxSamples: Boolean): String = if (preferMaxSamples) {
-        context.getString(R.string.settings_battery_scan_subtitle_max)
-    } else {
-        context.getString(R.string.settings_battery_scan_subtitle_efficient)
+    private fun batteryScanSubtitleFor(profile: BatteryScanProfile): String = when (profile) {
+        BatteryScanProfile.BATTERY_SAVER ->
+            context.getString(R.string.settings_battery_scan_subtitle_efficient)
+        BatteryScanProfile.BALANCED ->
+            context.getString(R.string.settings_battery_scan_subtitle_balanced)
+        BatteryScanProfile.MAX_SAMPLES ->
+            context.getString(R.string.settings_battery_scan_subtitle_max)
     }
 
     private fun normalizeDebounceSelection(sec: Long): Long =
