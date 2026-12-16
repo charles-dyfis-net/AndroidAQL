@@ -107,9 +107,18 @@ class AqlRingBufferStore(
         val totalDistanceMetersEstimate: Float
     )
 
+    private data class ActiveSlotBuffer(
+        val bucketEpochSec: Long,
+        val slotOffset: Long,
+        var record: RingSlotRecord,
+        var dirty: Boolean
+    )
+
     private val raf: RandomAccessFile
     private val channel get() = raf.channel
     private val descriptors = mutableListOf<ArchiveDescriptor>()
+    private val activeSlots = HashMap<Int, ActiveSlotBuffer>()
+    private val lastPersistedHeaderBucketSec = HashMap<Int, Long>()
 
     init {
         file.parentFile?.mkdirs()
@@ -145,6 +154,8 @@ class AqlRingBufferStore(
         descBuf.flip()
 
         descriptors.clear()
+        activeSlots.clear()
+        lastPersistedHeaderBucketSec.clear()
         for (i in 0 until archiveCount) {
             val stepSec = descBuf.int
             val slotCount = descBuf.int
@@ -158,16 +169,17 @@ class AqlRingBufferStore(
             ) {
                 return false
             }
-            descriptors.add(
-                ArchiveDescriptor(
-                    index = i,
-                    stepSec = stepSec,
-                    slotCount = slotCount,
-                    slotSizeBytes = slotSizeBytes,
-                    dataOffsetBytes = dataOffsetBytes,
-                    lastBucketSec = lastBucketSec
-                )
+            val desc = ArchiveDescriptor(
+                index = i,
+                stepSec = stepSec,
+                slotCount = slotCount,
+                slotSizeBytes = slotSizeBytes,
+                dataOffsetBytes = dataOffsetBytes,
+                lastBucketSec = lastBucketSec
             )
+            lastPersistedHeaderBucketSec[i] = lastBucketSec
+            recoverArchiveLastBucketFromData(desc)
+            descriptors.add(desc)
         }
         return true
     }
@@ -239,17 +251,52 @@ class AqlRingBufferStore(
         channel.force(true)
 
         descriptors.clear()
-        descriptors.add(
-            ArchiveDescriptor(
-                index = 0,
-                stepSec = stepSec,
-                slotCount = slotCount,
-                slotSizeBytes = slotSizeBytes,
-                dataOffsetBytes = newDataOffsetBytes,
-                lastBucketSec = lastBucketSec
-            )
+        activeSlots.clear()
+        lastPersistedHeaderBucketSec.clear()
+        val migratedDesc = ArchiveDescriptor(
+            index = 0,
+            stepSec = stepSec,
+            slotCount = slotCount,
+            slotSizeBytes = slotSizeBytes,
+            dataOffsetBytes = newDataOffsetBytes,
+            lastBucketSec = lastBucketSec
         )
+        lastPersistedHeaderBucketSec[0] = lastBucketSec
+        recoverArchiveLastBucketFromData(migratedDesc)
+        descriptors.add(migratedDesc)
         return true
+    }
+
+    private fun recoverArchiveLastBucketFromData(desc: ArchiveDescriptor) {
+        val dataBytes = desc.slotCount.toLong() * SLOT_SIZE_BYTES.toLong()
+        if (dataBytes <= 0L) return
+        val chunkSize = min(65536L, dataBytes).toInt()
+        val chunkBuf = ByteBuffer.allocate(chunkSize).order(ByteOrder.LITTLE_ENDIAN)
+        var pos = desc.dataOffsetBytes.toLong()
+        var remaining = dataBytes
+        var maxBucketSec = desc.lastBucketSec
+        while (remaining > 0L) {
+            val toRead = min(chunkSize.toLong(), remaining).toInt()
+            chunkBuf.clear()
+            chunkBuf.limit(toRead)
+            if (!readFullyAt(pos, chunkBuf)) break
+            val slotsInChunk = toRead / SLOT_SIZE_BYTES
+            for (i in 0 until slotsInChunk) {
+                val base = i * SLOT_SIZE_BYTES
+                val sampleCount = chunkBuf.getShort(base + 4).toInt() and 0xFFFF
+                if (sampleCount > 0) {
+                    val bucketEpochSec = chunkBuf.getInt(base).toLong() and 0xFFFF_FFFFL
+                    if (bucketEpochSec > maxBucketSec) {
+                        maxBucketSec = bucketEpochSec
+                    }
+                }
+            }
+            pos += toRead
+            remaining -= toRead
+        }
+        if (maxBucketSec > desc.lastBucketSec) {
+            desc.lastBucketSec = maxBucketSec
+        }
     }
 
     private fun readFullyAt(offset: Long, buf: ByteBuffer): Boolean {
@@ -273,6 +320,8 @@ class AqlRingBufferStore(
         val headerSectionSize = HEADER_SIZE + archiveSpecs.size * ARCHIVE_DESC_SIZE
         var nextDataOffset = headerSectionSize
         descriptors.clear()
+        activeSlots.clear()
+        lastPersistedHeaderBucketSec.clear()
         for ((idx, spec) in archiveSpecs.withIndex()) {
             descriptors.add(
                 ArchiveDescriptor(
@@ -284,6 +333,7 @@ class AqlRingBufferStore(
                     lastBucketSec = -1L
                 )
             )
+            lastPersistedHeaderBucketSec[idx] = -1L
             nextDataOffset += spec.slotCount * SLOT_SIZE_BYTES
         }
 
@@ -357,13 +407,45 @@ class AqlRingBufferStore(
         }
     }
 
-    private fun updateLastBucketIfNewer(desc: ArchiveDescriptor, bucketSec: Long) {
+    private fun persistLastBucketHeader(desc: ArchiveDescriptor) {
+        val descLastBucketOffset = (HEADER_SIZE + desc.index * ARCHIVE_DESC_SIZE + 16).toLong()
+        val lbBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(desc.lastBucketSec)
+        lbBuf.flip()
+        channel.write(lbBuf, descLastBucketOffset)
+        lastPersistedHeaderBucketSec[desc.index] = desc.lastBucketSec
+    }
+
+    private fun updateLastBucketIfNewer(
+        desc: ArchiveDescriptor,
+        bucketSec: Long,
+        forcePersistHeader: Boolean = false
+    ) {
         if (bucketSec > desc.lastBucketSec) {
             desc.lastBucketSec = bucketSec
-            val descLastBucketOffset = (HEADER_SIZE + desc.index * ARCHIVE_DESC_SIZE + 16).toLong()
-            val lbBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(bucketSec)
-            lbBuf.flip()
-            channel.write(lbBuf, descLastBucketOffset)
+        }
+        if (desc.lastBucketSec >= 0L) {
+            val persisted = lastPersistedHeaderBucketSec[desc.index] ?: -1L
+            if (forcePersistHeader || persisted < 0L || (desc.lastBucketSec - persisted) >= HEADER_PERSIST_INTERVAL_SEC) {
+                persistLastBucketHeader(desc)
+            }
+        }
+    }
+
+    private fun flushActiveSlot(archiveIndex: Int) {
+        val active = activeSlots[archiveIndex] ?: return
+        if (active.dirty) {
+            writeSlotAtOffset(active.slotOffset, active.record)
+            active.dirty = false
+        }
+    }
+
+    @Synchronized
+    fun flush() {
+        for (desc in descriptors) {
+            flushActiveSlot(desc.index)
+            if (desc.lastBucketSec >= 0L && desc.lastBucketSec > (lastPersistedHeaderBucketSec[desc.index] ?: -1L)) {
+                persistLastBucketHeader(desc)
+            }
         }
     }
 
@@ -374,6 +456,8 @@ class AqlRingBufferStore(
     @Synchronized
     fun writeSlot(record: RingSlotRecord, archiveIndex: Int = 0) {
         val desc = descriptors.getOrNull(archiveIndex) ?: return
+        flushActiveSlot(archiveIndex)
+        activeSlots.remove(archiveIndex)
         val step = desc.stepSec.toLong()
         val bucketSec = (record.bucketEpochSec / step) * step
         if (desc.lastBucketSec >= 0L) {
@@ -385,28 +469,14 @@ class AqlRingBufferStore(
         val slotOffset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
         val normalized = if (record.bucketEpochSec == bucketSec) record else record.copy(bucketEpochSec = bucketSec)
         writeSlotAtOffset(slotOffset, normalized)
-        updateLastBucketIfNewer(desc, bucketSec)
+        updateLastBucketIfNewer(desc, bucketSec, forcePersistHeader = false)
     }
 
-    private fun writeSampleToArchive(desc: ArchiveDescriptor, sample: RawSampleInput) {
-        val step = desc.stepSec.toLong()
-        val bucketSec = (sample.timestampEpochSec / step) * step
-
-        if (desc.lastBucketSec >= 0L) {
-            val oldestValidBucketSec = desc.lastBucketSec - (desc.slotCount - 1L) * step
-            if (bucketSec < oldestValidBucketSec) return
-        }
-
-        // 1. Advance-and-clear skipped slots if time advanced forward
-        clearSkippedSlotsIfAdvancing(desc, bucketSec)
-
-        val slotIdx = ((bucketSec / step) % desc.slotCount).toInt()
-        val slotOffset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
-        val existing = readSlotAtOffset(slotOffset)
-        if (existing != null && existing.sampleCount > 0 && existing.bucketEpochSec > bucketSec) {
-            return
-        }
-
+    private fun mergeSampleIntoSlot(
+        bucketSec: Long,
+        existing: RingSlotRecord?,
+        sample: RawSampleInput
+    ): RingSlotRecord {
         val tempX10 = (sample.tempC * 10.0f).roundToInt().coerceIn(-32768, 32767)
         val humX10 = (sample.humidityPct * 10.0f).roundToInt().coerceIn(0, 1000)
         val pm25X10 = (sample.pm25Ugm3 * 10).coerceIn(0, 65535)
@@ -414,7 +484,7 @@ class AqlRingBufferStore(
         val speedX100 = sample.speedMps?.let { (it * 100.0f).roundToInt().coerceIn(0, 65534) } ?: SENTINEL_UINT16
         val accX10 = sample.gpsAccuracyM?.let { (it * 10.0f).roundToInt().coerceIn(0, 65534) } ?: SENTINEL_UINT16
 
-        val updated = if (existing != null && existing.bucketEpochSec == bucketSec && existing.sampleCount > 0) {
+        return if (existing != null && existing.bucketEpochSec == bucketSec && existing.sampleCount > 0) {
             val oldN = existing.sampleCount
             val newN = (oldN + 1).coerceAtMost(65535)
             fun avg(oldVal: Int, newVal: Int): Int = ((oldVal.toLong() * oldN + newVal) / newN).toInt()
@@ -484,9 +554,44 @@ class AqlRingBufferStore(
                 gpsAccuracyMX10 = accX10
             )
         }
+    }
 
-        writeSlotAtOffset(slotOffset, updated)
-        updateLastBucketIfNewer(desc, bucketSec)
+    private fun writeSampleToArchive(desc: ArchiveDescriptor, sample: RawSampleInput) {
+        val step = desc.stepSec.toLong()
+        val bucketSec = (sample.timestampEpochSec / step) * step
+
+        if (desc.lastBucketSec >= 0L) {
+            val oldestValidBucketSec = desc.lastBucketSec - (desc.slotCount - 1L) * step
+            if (bucketSec < oldestValidBucketSec) return
+        }
+
+        val cached = activeSlots[desc.index]
+        if (cached != null && cached.bucketEpochSec == bucketSec) {
+            cached.record = mergeSampleIntoSlot(bucketSec, cached.record, sample)
+            cached.dirty = true
+            return
+        }
+
+        flushActiveSlot(desc.index)
+        activeSlots.remove(desc.index)
+
+        // 1. Advance-and-clear skipped slots if time advanced forward
+        clearSkippedSlotsIfAdvancing(desc, bucketSec)
+
+        val slotIdx = ((bucketSec / step) % desc.slotCount).toInt()
+        val slotOffset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
+        val existing = readSlotAtOffset(slotOffset)
+        if (existing != null && existing.sampleCount > 0 && existing.bucketEpochSec > bucketSec) {
+            return
+        }
+
+        val updated = mergeSampleIntoSlot(bucketSec, existing, sample)
+        if (bucketSec >= desc.lastBucketSec) {
+            activeSlots[desc.index] = ActiveSlotBuffer(bucketSec, slotOffset, updated, dirty = true)
+            updateLastBucketIfNewer(desc, bucketSec, forcePersistHeader = false)
+        } else {
+            writeSlotAtOffset(slotOffset, updated)
+        }
     }
 
     @Synchronized
@@ -503,13 +608,18 @@ class AqlRingBufferStore(
 
         val totalRequestedSteps = ((alignedEnd - alignedStart) / step) + 1
         val results = mutableListOf<RingSlotRecord>()
+        val active = activeSlots[archiveIndex]
 
         if (totalRequestedSteps <= desc.slotCount) {
             var bucket = alignedStart
             while (bucket <= alignedEnd) {
                 val slotIdx = ((bucket / step) % desc.slotCount).toInt()
                 val offset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
-                val slot = readSlotAtOffset(offset)
+                val slot = if (active != null && offset == active.slotOffset) {
+                    active.record
+                } else {
+                    readSlotAtOffset(offset)
+                }
                 if (slot != null && slot.sampleCount > 0 && slot.bucketEpochSec == bucket) {
                     results.add(slot)
                 }
@@ -518,7 +628,11 @@ class AqlRingBufferStore(
         } else {
             for (slotIdx in 0 until desc.slotCount) {
                 val offset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
-                val slot = readSlotAtOffset(offset)
+                val slot = if (active != null && offset == active.slotOffset) {
+                    active.record
+                } else {
+                    readSlotAtOffset(offset)
+                }
                 if (slot != null && slot.sampleCount > 0 &&
                     slot.bucketEpochSec in alignedStart..alignedEnd
                 ) {
@@ -542,6 +656,8 @@ class AqlRingBufferStore(
         knownPlaceId: Int
     ) {
         if (knownPlaceId <= 0 || endEpochSec < startEpochSec) return
+        flush()
+        activeSlots.clear()
         for (desc in descriptors) {
             val step = desc.stepSec.toLong()
             val alignedStart = (startEpochSec / step) * step
@@ -579,6 +695,8 @@ class AqlRingBufferStore(
         endEpochSec: Long
     ) {
         if (endEpochSec < startEpochSec) return
+        flush()
+        activeSlots.clear()
         for (desc in descriptors) {
             val step = desc.stepSec.toLong()
             val alignedStart = (startEpochSec / step) * step
@@ -626,7 +744,9 @@ class AqlRingBufferStore(
         channel.write(buf, offset)
     }
 
+    @Synchronized
     override fun close() {
+        runCatching { flush() }
         raf.close()
     }
 
@@ -638,6 +758,7 @@ class AqlRingBufferStore(
         const val ARCHIVE_DESC_SIZE = 32
         const val SLOT_SIZE_BYTES = 32
         const val SENTINEL_UINT16 = 0xFFFF
+        const val HEADER_PERSIST_INTERVAL_SEC = 300L
 
         val DEFAULT_ARCHIVES = listOf(
             ArchiveSpec(stepSec = 15, slotCount = 80_640) // 14 days @ 15s

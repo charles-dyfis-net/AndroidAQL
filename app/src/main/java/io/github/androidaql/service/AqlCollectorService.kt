@@ -988,6 +988,7 @@ class AqlCollectorService : Service() {
         encounteredBackgroundWifiRestriction = false
         cancelManualTripStopSuggestionNotification()
         flushActiveExcursionEndIfPending()
+        ringStore.flush()
         ringStore.close()
         metadataDb.close()
         if (instance === this) instance = null
@@ -1146,6 +1147,7 @@ class AqlCollectorService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         hasLocationForegroundCapability = false
         lastPostedStatusNotificationKey = null
+        ringStore.flush()
         stopSelf()
         return true
     }
@@ -1230,6 +1232,7 @@ class AqlCollectorService : Service() {
         hasLocationForegroundCapability = false
         lastPostedStatusNotificationKey = null
         userStopListeners.toList().forEach { it() }
+        ringStore.flush()
         stopSelf()
         return true
     }
@@ -1460,6 +1463,7 @@ class AqlCollectorService : Service() {
 
     fun bookmarkActiveExcursion() {
         flushActiveExcursionEndIfPending()
+        ringStore.flush()
         val excId = activeExcursionId ?: metadataDb.getExcursions().firstOrNull()?.id ?: return
         metadataDb.setExcursionPinned(excId, true, ringStore)
         updateOngoingForegroundNotification()

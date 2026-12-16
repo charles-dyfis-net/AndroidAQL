@@ -24,6 +24,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.time.ZoneOffset
 
@@ -2648,5 +2651,69 @@ class AqlCoreEngineTest {
             DualPaneSlicerView.ZOOM_PRESET_30M_SEC,
             DualPaneSlicerView.computeLandscapeQuickZoomTargetSec(51_463L)
         )
+    }
+
+    @Test
+    fun testRingBufferActiveSlotBufferingLazyHeaderAndStartupTipRecovery() {
+        val tmpDir = Files.createTempDirectory("aqlring_lazy_hdr").toFile()
+        try {
+            val ringFile = File(tmpDir, "device_1.aqlring")
+            val specs = listOf(AqlRingBufferStore.ArchiveSpec(stepSec = 15, slotCount = 64))
+
+            AqlRingBufferStore(ringFile, deviceId = 1L, archiveSpecs = specs).use { store ->
+                // 1. Multiple samples in the same 15s bucket (1500s) are immediately visible via queryRange()
+                store.writeSample(
+                    AqlRingBufferStore.RawSampleInput(1502L, 0, 700, 5, 8, 21.0f, 40.0f)
+                )
+                store.writeSample(
+                    AqlRingBufferStore.RawSampleInput(1508L, 0, 900, 7, 10, 22.0f, 42.0f)
+                )
+                val liveSlots = store.queryRange(0, 1500L, 1530L)
+                assertEquals(1, liveSlots.size)
+                assertEquals(2, liveSlots[0].sampleCount)
+                assertEquals(800, liveSlots[0].co2PpmMean)
+
+                // 2. Rollover to 1530s flushes 1500s and caches 1530s; markStationaryRangeAsKnownPlace updates unflushed 1530s
+                store.writeSample(
+                    AqlRingBufferStore.RawSampleInput(1532L, 0, 650, 4, 6, 21.5f, 41.0f)
+                )
+                store.markStationaryRangeAsKnownPlace(1530L, 1530L, knownPlaceId = 3)
+                assertEquals(3, store.queryRange(0, 1530L, 1530L).single().knownPlaceId)
+
+                // 3. New active slot at 1560s (< 300s header persist interval) updated via clearKnownPlaceInRange
+                store.writeSample(
+                    AqlRingBufferStore.RawSampleInput(1560L, 3, 610, 3, 5, 21.2f, 39.0f)
+                )
+                store.clearKnownPlaceInRange(1560L, 1560L)
+                assertEquals(0, store.queryRange(0, 1560L, 1560L).single().knownPlaceId)
+            }
+
+            // Reopen after close() -> all slots (including 1560s) must be persisted
+            AqlRingBufferStore(ringFile, deviceId = 1L, archiveSpecs = specs).use { reopened ->
+                val slots = reopened.queryRange(0, 1500L, 1560L)
+                assertEquals(listOf(1500L, 1530L, 1560L), slots.map { it.bucketEpochSec })
+                assertEquals(1560L, reopened.getArchiveDescriptor(0).lastBucketSec)
+            }
+
+            // 4. Simulate crash where Page 0 lastBucketSec lags behind newer data slots (< 5m window):
+            // Rewind header offset 80 (HEADER_SIZE + 16) back to 1500L.
+            RandomAccessFile(ringFile, "rw").use { raf ->
+                val lagBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(1500L)
+                lagBuf.flip()
+                raf.channel.write(lagBuf, (AqlRingBufferStore.HEADER_SIZE + 16).toLong())
+            }
+
+            AqlRingBufferStore(ringFile, deviceId = 1L, archiveSpecs = specs).use { recovered ->
+                assertEquals(1560L, recovered.getArchiveDescriptor(0).lastBucketSec)
+                // Writing 1575L must NOT wipe 1530L..1560L as "skipped"
+                recovered.writeSample(
+                    AqlRingBufferStore.RawSampleInput(1575L, 0, 620, 4, 6, 21.3f, 40.0f)
+                )
+                val all = recovered.queryRange(0, 1500L, 1575L)
+                assertEquals(listOf(1500L, 1530L, 1560L, 1575L), all.map { it.bucketEpochSec })
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }
