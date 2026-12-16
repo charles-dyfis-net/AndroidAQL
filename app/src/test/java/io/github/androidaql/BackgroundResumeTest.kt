@@ -960,4 +960,219 @@ class BackgroundResumeTest {
             )
         )
     }
+
+    @Test
+    fun shouldPersistOngoingExcursionEndCoalescesByStateAndForcesWhenRequested() {
+        // First persist for a new excursion ID always runs
+        assertTrue(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_000L,
+                lastPersistedExcursionId = null,
+                lastPersistedEpochSec = 0L,
+                hasBoundUiClients = false
+            )
+        )
+        // Non-advancing sample timestamp is skipped even if >= interval elapsed since something else
+        assertFalse(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_000L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = true
+            )
+        )
+        // Background interval: suppressed < 30s, persisted >= 30s
+        assertFalse(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_029L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = false
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_030L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = false
+            )
+        )
+        // Foreground UI bound interval: suppressed < 15s, persisted >= 15s
+        assertFalse(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_014L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = true
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_015L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = true
+            )
+        )
+        // Forced flush overrides interval even for 1s advance
+        assertTrue(
+            AqlCollectorService.shouldPersistOngoingExcursionEnd(
+                excursionId = 42L,
+                latestSampleEpochSec = 1_001L,
+                lastPersistedExcursionId = 42L,
+                lastPersistedEpochSec = 1_000L,
+                hasBoundUiClients = false,
+                force = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldRefreshWifiContextOnPacketUsesCallbackCacheAndTransientRetryWindow() {
+        assertTrue(
+            AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                hasCachedContext = false,
+                hasRegisteredCallback = true,
+                cachedAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE,
+                msSinceLastResolve = 0L
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                hasCachedContext = true,
+                hasRegisteredCallback = false,
+                cachedAccessState = ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE,
+                msSinceLastResolve = 500L
+            )
+        )
+        // TRANSIENT_UNKNOWN retries after 5s
+        assertFalse(
+            AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                hasCachedContext = true,
+                hasRegisteredCallback = true,
+                cachedAccessState = ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN,
+                msSinceLastResolve = 4_999L
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                hasCachedContext = true,
+                hasRegisteredCallback = true,
+                cachedAccessState = ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN,
+                msSinceLastResolve = 5_000L
+            )
+        )
+        // AVAILABLE and RESTRICTED_BY_OS use 30s fallback poll cadence
+        for (state in listOf(
+            ExcursionStateMachine.WifiIdentityAccessState.AVAILABLE,
+            ExcursionStateMachine.WifiIdentityAccessState.RESTRICTED_BY_OS
+        )) {
+            assertFalse(
+                AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                    hasCachedContext = true,
+                    hasRegisteredCallback = true,
+                    cachedAccessState = state,
+                    msSinceLastResolve = 29_999L
+                )
+            )
+            assertTrue(
+                AqlCollectorService.shouldRefreshWifiContextOnPacket(
+                    hasCachedContext = true,
+                    hasRegisteredCallback = true,
+                    cachedAccessState = state,
+                    msSinceLastResolve = 30_000L
+                )
+            )
+        }
+    }
+
+    @Test
+    fun notificationThrottlingGatesMetricChurnWhileScreenOff() {
+        val baseKey = AqlCollectorService.StatusNotificationKey(
+            title = "At Home • GPS Off",
+            body = "CO2: 650 ppm • PM2.5: 3",
+            hasActiveExcursion = false,
+            showRequestBackgroundLocationAction = false
+        )
+        val bodyChangedKey = baseKey.copy(body = "CO2: 655 ppm • PM2.5: 3")
+        val titleChangedKey = baseKey.copy(title = "On a Trip • GPS Active", hasActiveExcursion = true)
+        val actionChangedKey = baseKey.copy(showRequestBackgroundLocationAction = true)
+
+        assertTrue(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = null,
+                newKey = baseKey,
+                isScreenInteractive = false
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = baseKey,
+                isScreenInteractive = true
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = bodyChangedKey,
+                isScreenInteractive = false
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = bodyChangedKey,
+                isScreenInteractive = true
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = bodyChangedKey,
+                isScreenInteractive = false,
+                force = true
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = titleChangedKey,
+                isScreenInteractive = false
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPostStatusNotificationUpdate(
+                previousKey = baseKey,
+                newKey = actionChangedKey,
+                isScreenInteractive = false
+            )
+        )
+
+        assertFalse(
+            AqlCollectorService.shouldPostSilentAlertUpdate(
+                isScreenInteractive = false,
+                msSinceLastSilentUpdate = 60_000L
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldPostSilentAlertUpdate(
+                isScreenInteractive = true,
+                msSinceLastSilentUpdate = 9_999L
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldPostSilentAlertUpdate(
+                isScreenInteractive = true,
+                msSinceLastSilentUpdate = 10_000L
+            )
+        )
+    }
 }

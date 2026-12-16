@@ -88,6 +88,18 @@ data class ImportedSliceSpec(
 class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION) {
 
+    private val cacheLock = Any()
+    private var knownPlacesCache: List<KnownPlace>? = null
+    private val deviceByMacCache = HashMap<String, MonitorDevice>()
+
+    override fun close() {
+        synchronized(cacheLock) {
+            knownPlacesCache = null
+            deviceByMacCache.clear()
+        }
+        super.close()
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -235,6 +247,7 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     }
 
     fun upsertMonitorDevice(macAddress: String, modelCode: String, nickname: String): MonitorDevice {
+        synchronized(cacheLock) { deviceByMacCache[macAddress] }?.let { return it }
         val db = writableDatabase
         db.rawQuery(
             "SELECT id, mac_address, model_code, nickname, is_active_portable FROM monitor_device WHERE mac_address = ?",
@@ -242,7 +255,11 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         ).use { c ->
             if (c.moveToFirst()) {
                 val id = c.getLong(0)
-                return MonitorDevice(id, c.getString(1), c.getString(2), c.getString(3), c.getInt(4) != 0)
+                val existing = MonitorDevice(id, c.getString(1), c.getString(2), c.getString(3), c.getInt(4) != 0)
+                synchronized(cacheLock) {
+                    deviceByMacCache[macAddress] = existing
+                }
+                return existing
             }
         }
         val cv = ContentValues().apply {
@@ -252,7 +269,11 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             put("is_active_portable", 1)
         }
         val id = db.insert("monitor_device", null, cv)
-        return MonitorDevice(id, macAddress, modelCode, nickname, true)
+        val created = MonitorDevice(id, macAddress, modelCode, nickname, true)
+        synchronized(cacheLock) {
+            deviceByMacCache[macAddress] = created
+        }
+        return created
     }
 
     fun getPrimaryDevice(): MonitorDevice? {
@@ -286,6 +307,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         val db = writableDatabase
         val placeCv = ContentValues().apply { put("label", placeLabel) }
         val placeId = db.insert("known_place", null, placeCv).toInt()
+        synchronized(cacheLock) {
+            knownPlacesCache = null
+        }
         linkWifiToKnownPlace(placeId, ssid, bssid)
         return getKnownPlaces().first { it.id == placeId }
     }
@@ -293,6 +317,7 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     fun linkWifiToKnownPlace(knownPlaceId: Int, ssid: String, bssid: String? = null) {
         val cleanSsid = ssid.trim().removeSurrounding("\"")
         if (cleanSsid.isEmpty()) return
+        val normalizedBssid = bssid?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
         val db = writableDatabase
         db.rawQuery(
             "SELECT id, bssid_list FROM known_wifi_network WHERE known_place_id = ? AND ssid = ?",
@@ -300,11 +325,17 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         ).use { c ->
             if (c.moveToFirst()) {
                 val netId = c.getLong(0)
-                val existingBssids = c.getString(1).split(",").filter { it.isNotBlank() }.toMutableSet()
-                if (!bssid.isNullOrBlank()) {
-                    existingBssids.add(bssid.uppercase())
+                val existingBssids = c.getString(1)
+                    .split(",")
+                    .map { it.trim().uppercase() }
+                    .filter { it.isNotEmpty() }
+                    .toMutableSet()
+                if (normalizedBssid != null && existingBssids.add(normalizedBssid)) {
                     val cv = ContentValues().apply { put("bssid_list", existingBssids.joinToString(",")) }
                     db.update("known_wifi_network", cv, "id = ?", arrayOf(netId.toString()))
+                    synchronized(cacheLock) {
+                        knownPlacesCache = null
+                    }
                 }
                 return
             }
@@ -312,12 +343,16 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         val cv = ContentValues().apply {
             put("known_place_id", knownPlaceId)
             put("ssid", cleanSsid)
-            put("bssid_list", bssid?.uppercase() ?: "")
+            put("bssid_list", normalizedBssid ?: "")
         }
         db.insert("known_wifi_network", null, cv)
+        synchronized(cacheLock) {
+            knownPlacesCache = null
+        }
     }
 
     fun getKnownPlaces(): List<KnownPlace> {
+        synchronized(cacheLock) { knownPlacesCache }?.let { return it }
         val db = readableDatabase
         val networksByPlace = mutableMapOf<Int, MutableList<KnownWifiNetwork>>()
         db.rawQuery("SELECT id, known_place_id, ssid, bssid_list FROM known_wifi_network", null).use { c ->
@@ -332,19 +367,26 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         db.rawQuery("SELECT id, label FROM known_place ORDER BY id ASC", null).use { c ->
             while (c.moveToNext()) {
                 val id = c.getInt(0)
-                places.add(KnownPlace(id, c.getString(1), networksByPlace[id] ?: emptyList()))
+                places.add(KnownPlace(id, c.getString(1), networksByPlace[id]?.toList() ?: emptyList()))
             }
         }
-        return places
+        val result = places.toList()
+        synchronized(cacheLock) {
+            knownPlacesCache = result
+        }
+        return result
     }
 
-    fun matchKnownPlaceByWifi(ssid: String?, bssid: String?): KnownPlace? {
+    fun matchKnownPlaceByWifi(
+        ssid: String?,
+        bssid: String?,
+        knownPlaces: List<KnownPlace> = getKnownPlaces()
+    ): KnownPlace? {
         val cleanSsid = ssid?.trim()?.removeSurrounding("\"") ?: ""
         val cleanBssid = bssid?.trim()?.uppercase() ?: ""
         if (cleanSsid.isEmpty() && cleanBssid.isEmpty()) return null
 
-        val places = getKnownPlaces()
-        for (place in places) {
+        for (place in knownPlaces) {
             for (net in place.networks) {
                 val bssids = net.bssidListCsv.split(",").map { it.trim().uppercase() }.filter { it.isNotEmpty() }
                 if (cleanBssid.isNotEmpty() && cleanBssid in bssids) {
@@ -589,6 +631,15 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 }
                 if (exc.isManual || exc.isPinned || hasNotes || duration >= AUTO_TRIP_MIN_DURATION_SEC) {
                     ringStore.clearKnownPlaceInRange(exc.startEpochSec, endSec)
+                }
+            } else {
+                val lastOpenSlot = ringStore.queryRange(0, exc.startEpochSec, nowSec)
+                    .lastOrNull { it.knownPlaceId == 0 }
+                if (lastOpenSlot != null) {
+                    val lastSliceEnd = getSlicesForExcursion(exc.id).lastOrNull()?.endEpochSec ?: 0L
+                    if (lastOpenSlot.bucketEpochSec > lastSliceEnd) {
+                        updateOngoingExcursionEnd(exc.id, lastOpenSlot.bucketEpochSec, closeExcursion = false)
+                    }
                 }
             }
             if (exc.isPinned) {

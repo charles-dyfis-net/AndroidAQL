@@ -262,4 +262,61 @@ class MetadataDatabaseRotationTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testKnownPlaceCacheInvalidationAndOpenExcursionCrashReconciliation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_cache_reconcile_${System.nanoTime()}.db"
+        val tmpDir = Files.createTempDirectory("aql_cache_reconcile").toFile()
+        val db = MetadataDatabase(context, dbName)
+        val ringStore = AqlRingBufferStore(File(tmpDir, "ring.aqlring"), 1L, compactSpecs())
+        try {
+            // 1. Verify monitor_device cache consistency
+            val dev1 = db.upsertMonitorDevice("EC:4D:3E:7D:79:BC", "CGDN1", "Monitor")
+            val dev2 = db.upsertMonitorDevice("EC:4D:3E:7D:79:BC", "CGDN1", "Monitor")
+            assertEquals(dev1.id, dev2.id)
+
+            // 2. Verify known_place cache invalidation across create, link, and passive mesh BSSID learning
+            assertTrue(db.getKnownPlaces().isEmpty())
+            val home = db.createKnownPlaceWithWifi("Home", "HomeNet", "11:22:33:44:55:66")
+            assertEquals(1, db.getKnownPlaces().size)
+            assertEquals("HomeNet", db.getKnownPlaces().single().networks.single().ssid)
+
+            // Duplicate BSSID should preserve the same network entry without dropping matchability
+            db.linkWifiToKnownPlace(home.id, "HomeNet", "11:22:33:44:55:66")
+            val placesAfterDup = db.getKnownPlaces()
+            assertEquals(1, placesAfterDup.single().networks.size)
+
+            // Passive mesh BSSID learning via matchKnownPlaceByWifi must invalidate cache
+            val matchedByMesh = db.matchKnownPlaceByWifi("HomeNet", "aa:bb:cc:dd:ee:ff", placesAfterDup)
+            assertEquals(home.id, matchedByMesh?.id)
+            val updatedBssids = db.getKnownPlaces().single().networks.single().bssidListCsv
+            assertTrue(updatedBssids.contains("11:22:33:44:55:66"))
+            assertTrue(updatedBssids.contains("AA:BB:CC:DD:EE:FF"))
+            assertEquals(home.id, db.matchKnownPlaceByWifi(null, "AA:BB:CC:DD:EE:FF")?.id)
+
+            // 3. Verify open excursion crash reconciliation extends slice end from ringStore
+            val exc = db.startExcursion(dev1.id, 1500L, "Open Trip Before Kill")
+            for (ts in 1500L..1575L step 15L) {
+                writeRingSample(ringStore, ts, 700 + (ts - 1500L).toInt(), knownPlaceId = 0)
+            }
+            // Simulate trailing stationary home sample after excursion slots; must not extend open slice past 1575
+            writeRingSample(ringStore, 1590L, 520, knownPlaceId = home.id)
+
+            // Before reconciliation, default initial slice ends at 1515
+            assertEquals(1515L, db.getSlicesForExcursion(exc.id).single().endEpochSec)
+
+            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = 1600L)
+
+            val reconciledExc = db.getExcursions().single { it.id == exc.id }
+            assertEquals(null, reconciledExc.endEpochSec)
+            val reconciledSlice = db.getSlicesForExcursion(exc.id).single()
+            assertEquals(1575L, reconciledSlice.endEpochSec)
+        } finally {
+            ringStore.close()
+            db.close()
+            context.deleteDatabase(dbName)
+            tmpDir.deleteRecursively()
+        }
+    }
 }

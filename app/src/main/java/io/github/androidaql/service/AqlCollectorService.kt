@@ -47,6 +47,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
@@ -285,6 +286,7 @@ class AqlCollectorService : Service() {
     private var lastRealBleHeardMs: Long = 0L
     private var isExternalPowerConnected: Boolean = false
     private var isPowerReceiverRegistered: Boolean = false
+    private var isScreenOnReceiverRegistered: Boolean = false
     private var preferMaxSamplesOnBattery: Boolean = false
 
     private val powerConnectionReceiver = object : BroadcastReceiver() {
@@ -298,6 +300,14 @@ class AqlCollectorService : Service() {
                 isExternalPowerConnected = plugged
                 syncBleScanModeIfNeeded()
             }
+        }
+    }
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_ON) return
+            lastSilentAlertUpdateElapsedMs.clear()
+            updateOngoingForegroundNotification()
         }
     }
 
@@ -329,8 +339,11 @@ class AqlCollectorService : Service() {
     private var prevDecodedFrameCtrl: Int = -1
 
     private var connectivityManager: ConnectivityManager? = null
+    private var powerManager: PowerManager? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val activeWifiNetworks = LinkedHashMap<Network, WifiNetworkIdentity>()
+    private var cachedWifiContext: ResolvedWifiContext? = null
+    private var lastWifiContextResolvedElapsedMs: Long = 0L
     private var rawWifiSsid: String? = null
     private var currentWifiBssid: String? = null
     var fakeWifiSsidOverride: String? = null
@@ -353,7 +366,11 @@ class AqlCollectorService : Service() {
     private var isStepSensorActive = false
 
     private var activeExcursionId: Long? = null
+    private var activeExcursionLatestSampleEpochSec: Long = 0L
+    private var lastPersistedExcursionEndId: Long? = null
+    private var lastPersistedExcursionEndEpochSec: Long = 0L
     private var pendingBlipCleanupAfterEpochSec: Long? = null
+    private val lastSilentAlertUpdateElapsedMs = HashMap<AlertEvaluator.MetricType, Long>()
     private var lastSampledFrame: QingpingBleParser.DecodedQingpingFrame? = null
     private var lastInterPacketDeltaMs: Long? = null
     private var latestCo2Ppm: Int = 0
@@ -507,6 +524,7 @@ class AqlCollectorService : Service() {
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
 
         hasLinkedCompanionDevice = CompanionDeviceHelper.hasAssociations(this)
         val observingCount = if (hasLinkedCompanionDevice) {
@@ -529,6 +547,7 @@ class AqlCollectorService : Service() {
 
         createNotificationChannels()
         registerPowerConnectionReceiver()
+        registerScreenOnReceiver()
         restoreLastSampleFromRingBuffer()
         // Do not auto-seed synthetic demo data on startup so physical hardware ring buffers remain pure.
         isWatchdogScheduled = true
@@ -910,6 +929,7 @@ class AqlCollectorService : Service() {
         ) {
             startForegroundWithCurrentType("client_bind")
         }
+        flushActiveExcursionEndIfPending()
         refreshWifiAndPlaceState(reRegisterWifiCallback = true)
         ensureWatchdogScheduled()
         if (hasBluetoothScanPermission(this)) {
@@ -956,7 +976,9 @@ class AqlCollectorService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         isWatchdogScheduled = false
         lastPostedStatusNotificationKey = null
+        lastSilentAlertUpdateElapsedMs.clear()
         unregisterPowerConnectionReceiver()
+        unregisterScreenOnReceiver()
         stopBleScan()
         disconnectGatt()
         stopGpsCollection()
@@ -965,6 +987,7 @@ class AqlCollectorService : Service() {
         hasLocationForegroundCapability = false
         encounteredBackgroundWifiRestriction = false
         cancelManualTripStopSuggestionNotification()
+        flushActiveExcursionEndIfPending()
         ringStore.close()
         metadataDb.close()
         if (instance === this) instance = null
@@ -1002,6 +1025,30 @@ class AqlCollectorService : Service() {
         }
         isPowerReceiverRegistered = false
     }
+
+    private fun registerScreenOnReceiver() {
+        if (isScreenOnReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenOnReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isScreenOnReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenOnReceiver() {
+        if (!isScreenOnReceiverRegistered) return
+        runCatching {
+            unregisterReceiver(screenOnReceiver)
+        }
+        isScreenOnReceiverRegistered = false
+    }
+
+    private fun isScreenInteractive(): Boolean = powerManager?.isInteractive ?: true
 
     fun refreshCompanionAssociationCache() {
         val linked = CompanionDeviceHelper.hasAssociations(this)
@@ -1165,6 +1212,7 @@ class AqlCollectorService : Service() {
                 ringStore = ringStore
             )
             activeExcursionId = null
+            resetActiveExcursionEndTracking()
         }
 
         if (isDemoStreamRunning) {
@@ -1215,6 +1263,47 @@ class AqlCollectorService : Service() {
     fun detachActiveExcursionIfMatching(excursionId: Long) {
         if (activeExcursionId == excursionId) {
             activeExcursionId = null
+            resetActiveExcursionEndTracking()
+        }
+    }
+
+    private fun resetActiveExcursionEndTracking() {
+        activeExcursionLatestSampleEpochSec = 0L
+        lastPersistedExcursionEndId = null
+        lastPersistedExcursionEndEpochSec = 0L
+    }
+
+    private fun recordActiveExcursionSampleAndPersistIfDue(
+        excId: Long,
+        sampleEpochSec: Long,
+        force: Boolean = false
+    ) {
+        activeExcursionLatestSampleEpochSec = maxOf(activeExcursionLatestSampleEpochSec, sampleEpochSec)
+        val hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty()
+        if (shouldPersistOngoingExcursionEnd(
+                excursionId = excId,
+                latestSampleEpochSec = activeExcursionLatestSampleEpochSec,
+                lastPersistedExcursionId = lastPersistedExcursionEndId,
+                lastPersistedEpochSec = lastPersistedExcursionEndEpochSec,
+                hasBoundUiClients = hasBoundUiClients,
+                force = force
+            )
+        ) {
+            metadataDb.updateOngoingExcursionEnd(
+                excId,
+                activeExcursionLatestSampleEpochSec,
+                closeExcursion = false
+            )
+            lastPersistedExcursionEndId = excId
+            lastPersistedExcursionEndEpochSec = activeExcursionLatestSampleEpochSec
+        }
+    }
+
+    private fun flushActiveExcursionEndIfPending() {
+        val excId = activeExcursionId ?: return
+        val latest = activeExcursionLatestSampleEpochSec
+        if (latest > 0L && (lastPersistedExcursionEndId != excId || latest > lastPersistedExcursionEndEpochSec)) {
+            recordActiveExcursionSampleAndPersistIfDue(excId, latest, force = true)
         }
     }
 
@@ -1280,8 +1369,8 @@ class AqlCollectorService : Service() {
             return knownPlaces.firstOrNull { it.id == manualKnownPlaceOverrideId }
         }
         val effSsid = effectiveWifiSsid()
-        return metadataDb.matchKnownPlaceByWifi(effSsid, currentWifiBssid)
-            ?: if (effSsid != rawWifiSsid) metadataDb.matchKnownPlaceByWifi(rawWifiSsid, currentWifiBssid) else null
+        return metadataDb.matchKnownPlaceByWifi(effSsid, currentWifiBssid, knownPlaces)
+            ?: if (effSsid != rawWifiSsid) metadataDb.matchKnownPlaceByWifi(rawWifiSsid, currentWifiBssid, knownPlaces) else null
     }
 
     fun setFakeWifiSsidOverride(ssid: String?) {
@@ -1308,7 +1397,21 @@ class AqlCollectorService : Service() {
             unregisterWifiCallback()
             registerWifiCallback()
         }
-        val wifiContext = resolveCurrentWifiContext()
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val existingWifiContext = cachedWifiContext
+        val wifiContext = if (
+            existingWifiContext == null ||
+            shouldRefreshWifiContextOnPacket(
+                hasCachedContext = true,
+                hasRegisteredCallback = wifiNetworkCallback != null,
+                cachedAccessState = existingWifiContext.wifiIdentityAccessState,
+                msSinceLastResolve = nowElapsedMs - lastWifiContextResolvedElapsedMs
+            )
+        ) {
+            resolveCurrentWifiContext()
+        } else {
+            existingWifiContext
+        }
         val knownPlaces = metadataDb.getKnownPlaces()
         val hasPlaces = knownPlaces.isNotEmpty()
         val matchedPlace = resolveMatchedKnownPlace(knownPlaces)
@@ -1356,6 +1459,7 @@ class AqlCollectorService : Service() {
     }
 
     fun bookmarkActiveExcursion() {
+        flushActiveExcursionEndIfPending()
         val excId = activeExcursionId ?: metadataDb.getExcursions().firstOrNull()?.id ?: return
         metadataDb.setExcursionPinned(excId, true, ringStore)
         updateOngoingForegroundNotification()
@@ -1830,7 +1934,21 @@ class AqlCollectorService : Service() {
 
         metadataDb.upsertMonitorDevice(decoded.macAddress, decoded.productName, "Qingping ${decoded.productName}")
 
-        val wifiContext = resolveCurrentWifiContext()
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val existingWifiContext = cachedWifiContext
+        val wifiContext = if (
+            existingWifiContext == null ||
+            shouldRefreshWifiContextOnPacket(
+                hasCachedContext = true,
+                hasRegisteredCallback = wifiNetworkCallback != null,
+                cachedAccessState = existingWifiContext.wifiIdentityAccessState,
+                msSinceLastResolve = nowElapsedMs - lastWifiContextResolvedElapsedMs
+            )
+        ) {
+            resolveCurrentWifiContext()
+        } else {
+            existingWifiContext
+        }
         val knownPlaces = metadataDb.getKnownPlaces()
         val hasPlaces = knownPlaces.isNotEmpty()
         val matchedPlace = if (demoReplayForceOutsidePlace) null else resolveMatchedKnownPlace(knownPlaces)
@@ -1890,7 +2008,7 @@ class AqlCollectorService : Service() {
                 )
             )
             activeExcursionId?.let { excId ->
-                metadataDb.updateOngoingExcursionEnd(excId, nowSec, closeExcursion = false)
+                recordActiveExcursionSampleAndPersistIfDue(excId, nowSec)
             }
             val alertActions = alertEvaluator.evaluateSample(nowSec, latestCo2Ppm, latestPm25Ugm3, latestBatteryPct)
             dispatchAlertNotifications(alertActions)
@@ -1918,6 +2036,7 @@ class AqlCollectorService : Service() {
     ) {
         val hadActiveExcursion = activeExcursionId != null
         if (transition.startedNewExcursion && activeExcursionId == null) {
+            resetActiveExcursionEndTracking()
             val startSec = transition.startedExcursionStartEpochSec ?: nowEpochSec
             val fmt = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US).withZone(ZoneId.systemDefault())
             val title = getString(R.string.trip_default_title, fmt.format(Instant.ofEpochSecond(startSec)))
@@ -1929,7 +2048,13 @@ class AqlCollectorService : Service() {
             )
             if (nowEpochSec > startSec) {
                 metadataDb.updateOngoingExcursionEnd(exc.id, nowEpochSec, closeExcursion = false)
+                lastPersistedExcursionEndEpochSec = nowEpochSec
+                activeExcursionLatestSampleEpochSec = nowEpochSec
+            } else {
+                lastPersistedExcursionEndEpochSec = startSec
+                activeExcursionLatestSampleEpochSec = startSec
             }
+            lastPersistedExcursionEndId = exc.id
             activeExcursionId = exc.id
             pendingBlipCleanupAfterEpochSec = null
             // If the monitor was already awake at Home under 0509_ONLY for >= 10 minutes before stepping out
@@ -1955,6 +2080,7 @@ class AqlCollectorService : Service() {
             pendingBlipCleanupAfterEpochSec =
                 nowEpochSec + MetadataDatabase.MICRO_EXCURSION_COALESCE_GAP_SEC + 1L
             activeExcursionId = null
+            resetActiveExcursionEndTracking()
             if (hadActiveExcursion && transition.closedAutoTripDueToRestrictedWifi) {
                 postRestrictedWifiTripInterruptedNotification()
             }
@@ -3049,6 +3175,7 @@ class AqlCollectorService : Service() {
                 override fun onAvailable(network: Network) {
                     mainHandler.post {
                         if (wifiNetworkCallback !== this) return@post
+                        cachedWifiContext = null
                         activeWifiNetworks.putIfAbsent(
                             network,
                             WifiNetworkIdentity(ssid = null, bssid = null, isIdentityRedacted = true)
@@ -3080,20 +3207,23 @@ class AqlCollectorService : Service() {
         }
     }
 
-    private fun isActiveNetworkWifiTransport(): Boolean = runCatching {
-        val cm = connectivityManager ?: return false
-        val activeNet = cm.activeNetwork ?: return false
-        cm.getNetworkCapabilities(activeNet)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }.getOrDefault(false)
+    private fun getActiveWifiCapabilities(): NetworkCapabilities? = runCatching {
+        val cm = connectivityManager ?: return null
+        val activeNet = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(activeNet) ?: return null
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) caps else null
+    }.getOrNull()
+
+    private fun isActiveNetworkWifiTransport(): Boolean = getActiveWifiCapabilities() != null
 
     @Suppress("DEPRECATION")
-    private fun readFallbackWifiIdentity(hasWifiTransport: Boolean): WifiNetworkIdentity? {
+    private fun readFallbackWifiIdentity(
+        hasWifiTransport: Boolean,
+        activeWifiCaps: NetworkCapabilities? = null
+    ): WifiNetworkIdentity? {
         if (!hasWifiTransport && activeWifiNetworks.isEmpty()) return null
         val cmIdentity = runCatching {
-            val cm = connectivityManager ?: return@runCatching null
-            val activeNet = cm.activeNetwork ?: return@runCatching null
-            val caps = cm.getNetworkCapabilities(activeNet) ?: return@runCatching null
-            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@runCatching null
+            val caps = activeWifiCaps ?: getActiveWifiCapabilities() ?: return@runCatching null
             val wifiInfo = caps.transportInfo as? WifiInfo ?: return@runCatching null
             parseWifiIdentity(wifiInfo.ssid, wifiInfo.bssid)
         }.getOrNull()
@@ -3113,8 +3243,14 @@ class AqlCollectorService : Service() {
             (hasLocationForegroundCapability || hasBackgroundLocationPermission(this) || boundClientCount > 0)
 
     private fun resolveCurrentWifiContext(): ResolvedWifiContext {
-        val hasActiveWifiTransport = isActiveNetworkWifiTransport()
-        val fallback = readFallbackWifiIdentity(hasActiveWifiTransport)
+        val activeWifiCaps = getActiveWifiCapabilities()
+        val hasActiveWifiTransport = activeWifiCaps != null
+        val hasResolvedCallbackNetwork = activeWifiNetworks.values.any { it.ssid != null || it.bssid != null }
+        val fallback = if (hasResolvedCallbackNetwork) {
+            null
+        } else {
+            readFallbackWifiIdentity(hasActiveWifiTransport, activeWifiCaps)
+        }
         val ctx = resolveWifiContext(
             activeNetworks = activeWifiNetworks.values,
             fallbackIdentity = fallback,
@@ -3123,6 +3259,8 @@ class AqlCollectorService : Service() {
         )
         rawWifiSsid = ctx.ssid
         currentWifiBssid = ctx.bssid
+        cachedWifiContext = ctx
+        lastWifiContextResolvedElapsedMs = SystemClock.elapsedRealtime()
         return ctx
     }
 
@@ -3130,6 +3268,7 @@ class AqlCollectorService : Service() {
         val cb = wifiNetworkCallback
         wifiNetworkCallback = null
         activeWifiNetworks.clear()
+        cachedWifiContext = null
         if (cb == null) return
         try {
             connectivityManager?.unregisterNetworkCallback(cb)
@@ -3168,6 +3307,7 @@ class AqlCollectorService : Service() {
     }
 
     private fun startForegroundWithCurrentType(startReason: String = "activity"): Boolean {
+        val prevLocationCap = hasLocationForegroundCapability
         val key = buildStatusNotificationKey()
         val notification = buildStatusNotification(key)
         val shouldIncludeLocation = shouldRequestLocationForegroundServiceType(
@@ -3179,6 +3319,9 @@ class AqlCollectorService : Service() {
         )
         if (!shouldIncludeLocation) {
             hasLocationForegroundCapability = false
+            if (prevLocationCap != hasLocationForegroundCapability) {
+                cachedWifiContext = null
+            }
             if (hasFineLocationPermission(this) && lastLoggedLocationFgsFallbackReason != startReason) {
                 lastLoggedLocationFgsFallbackReason = startReason
                 hwLogger.logEvent(
@@ -3219,12 +3362,18 @@ class AqlCollectorService : Service() {
         try {
             startForeground(NOTIFICATION_ID_FOREGROUND, notification, fgsType)
             hasLocationForegroundCapability = true
+            if (prevLocationCap != hasLocationForegroundCapability) {
+                cachedWifiContext = null
+            }
             lastLoggedLocationFgsFallbackReason = null
             lastPostedStatusNotificationKey = key
             return true
         } catch (firstErr: Exception) {
             // Fallback if location permission or background location capability is not yet available
             hasLocationForegroundCapability = false
+            if (prevLocationCap != hasLocationForegroundCapability) {
+                cachedWifiContext = null
+            }
             if (lastLoggedLocationFgsFallbackReason != startReason) {
                 lastLoggedLocationFgsFallbackReason = startReason
                 hwLogger.logEvent(
@@ -3262,7 +3411,9 @@ class AqlCollectorService : Service() {
     private fun updateOngoingForegroundNotification(force: Boolean = false) {
         if (isSleepingForAbsentCompanion || isUserStopping) return
         val key = buildStatusNotificationKey()
-        if (!force && key == lastPostedStatusNotificationKey) return
+        if (!shouldPostStatusNotificationUpdate(lastPostedStatusNotificationKey, key, isScreenInteractive(), force)) {
+            return
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID_FOREGROUND, buildStatusNotification(key))
         lastPostedStatusNotificationKey = key
@@ -3396,16 +3547,27 @@ class AqlCollectorService : Service() {
     }
 
     private fun dispatchAlertNotifications(actions: List<AlertEvaluator.AlertAction>) {
+        if (actions.isEmpty()) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val interactive = isScreenInteractive()
         for (act in actions) {
             when (act.directive) {
                 AlertEvaluator.NotificationDirective.NO_CHANGE -> Unit
                 AlertEvaluator.NotificationDirective.CANCEL_IN_PLACE -> {
+                    lastSilentAlertUpdateElapsedMs.remove(act.metric)
                     nm.cancel(act.metric.notificationId)
                 }
                 AlertEvaluator.NotificationDirective.TRIGGER_NEW_OR_ESCALATE,
                 AlertEvaluator.NotificationDirective.UPDATE_IN_PLACE_SILENT -> {
                     val onlyAlertOnce = (act.directive == AlertEvaluator.NotificationDirective.UPDATE_IN_PLACE_SILENT)
+                    if (onlyAlertOnce) {
+                        val msSinceLastSilent = lastSilentAlertUpdateElapsedMs[act.metric]?.let { nowElapsedMs - it }
+                            ?: Long.MAX_VALUE
+                        if (!shouldPostSilentAlertUpdate(interactive, msSinceLastSilent)) {
+                            continue
+                        }
+                    }
                     val dismissIntent = PendingIntent.getBroadcast(
                         this,
                         act.metric.notificationId,
@@ -3463,6 +3625,7 @@ class AqlCollectorService : Service() {
                         .setPriority(NotificationCompat.PRIORITY_HIGH)
                         .build()
                     nm.notify(act.metric.notificationId, notif)
+                    lastSilentAlertUpdateElapsedMs[act.metric] = nowElapsedMs
                 }
             }
         }
@@ -3870,6 +4033,9 @@ class AqlCollectorService : Service() {
                 isManual = false
             )
             metadataDb.updateOngoingExcursionEnd(exc.id, nowBucketSec, closeExcursion = false)
+            lastPersistedExcursionEndId = exc.id
+            lastPersistedExcursionEndEpochSec = nowBucketSec
+            activeExcursionLatestSampleEpochSec = nowBucketSec
             activeExcursionId = exc.id
             manualKnownPlaceOverrideId = 0
             demoReplayForceOutsidePlace = true
@@ -4040,6 +4206,7 @@ class AqlCollectorService : Service() {
     }
 
     private fun notifyListeners() {
+        if (listeners.isEmpty()) return
         val snap = buildSnapshot()
         for (l in listeners) {
             l(snap)
@@ -4078,6 +4245,63 @@ class AqlCollectorService : Service() {
         const val MIN_SCAN_MODE_SWITCH_INTERVAL_MS = 10_000L
         const val IDLE_HARDWARE_SCAN_REFRESH_MS = 15 * 60_000L
         const val COMPANION_WAKE_BOOST_WINDOW_MS = 30_000L
+        const val ONGOING_EXCURSION_END_PERSIST_INTERVAL_SEC = 30L
+        const val ONGOING_EXCURSION_END_PERSIST_FOREGROUND_INTERVAL_SEC = 15L
+        const val WIFI_CONTEXT_FALLBACK_POLL_INTERVAL_MS = 30_000L
+        const val WIFI_CONTEXT_TRANSIENT_RETRY_INTERVAL_MS = 5_000L
+        const val SILENT_ALERT_UPDATE_MIN_INTERVAL_MS = 10_000L
+
+        fun shouldPersistOngoingExcursionEnd(
+            excursionId: Long,
+            latestSampleEpochSec: Long,
+            lastPersistedExcursionId: Long?,
+            lastPersistedEpochSec: Long,
+            hasBoundUiClients: Boolean,
+            force: Boolean = false
+        ): Boolean {
+            if (force || lastPersistedExcursionId != excursionId) return true
+            if (latestSampleEpochSec <= lastPersistedEpochSec) return false
+            val minIntervalSec = if (hasBoundUiClients) {
+                ONGOING_EXCURSION_END_PERSIST_FOREGROUND_INTERVAL_SEC
+            } else {
+                ONGOING_EXCURSION_END_PERSIST_INTERVAL_SEC
+            }
+            return (latestSampleEpochSec - lastPersistedEpochSec) >= minIntervalSec
+        }
+
+        fun shouldRefreshWifiContextOnPacket(
+            hasCachedContext: Boolean,
+            hasRegisteredCallback: Boolean,
+            cachedAccessState: ExcursionStateMachine.WifiIdentityAccessState?,
+            msSinceLastResolve: Long
+        ): Boolean {
+            if (!hasCachedContext || !hasRegisteredCallback) return true
+            val maxAgeMs = if (cachedAccessState == ExcursionStateMachine.WifiIdentityAccessState.TRANSIENT_UNKNOWN) {
+                WIFI_CONTEXT_TRANSIENT_RETRY_INTERVAL_MS
+            } else {
+                WIFI_CONTEXT_FALLBACK_POLL_INTERVAL_MS
+            }
+            return msSinceLastResolve >= maxAgeMs
+        }
+
+        fun shouldPostStatusNotificationUpdate(
+            previousKey: StatusNotificationKey?,
+            newKey: StatusNotificationKey,
+            isScreenInteractive: Boolean,
+            force: Boolean = false
+        ): Boolean {
+            if (force || previousKey == null) return true
+            if (newKey == previousKey) return false
+            val hasStructuralChange = previousKey.title != newKey.title ||
+                previousKey.hasActiveExcursion != newKey.hasActiveExcursion ||
+                previousKey.showRequestBackgroundLocationAction != newKey.showRequestBackgroundLocationAction
+            return hasStructuralChange || isScreenInteractive
+        }
+
+        fun shouldPostSilentAlertUpdate(
+            isScreenInteractive: Boolean,
+            msSinceLastSilentUpdate: Long
+        ): Boolean = isScreenInteractive && msSinceLastSilentUpdate >= SILENT_ALERT_UPDATE_MIN_INTERVAL_MS
 
         @Volatile
         var instance: AqlCollectorService? = null
