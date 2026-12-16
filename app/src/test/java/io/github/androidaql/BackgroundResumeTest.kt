@@ -1273,4 +1273,86 @@ class BackgroundResumeTest {
             )
         )
     }
+
+    @Test
+    fun chooseBleScanReportDelayMsAndBatchTimestampReconstructionEnforceGates() {
+        fun delayFor(
+            isOffloadedBatchingSupported: Boolean = true,
+            strictFdcdFilterEnabled: Boolean = true,
+            collectorState: CollectorState = CollectorState.STATIONARY_KNOWN_AP,
+            hasActiveGattOrOta: Boolean = false,
+            needsActiveUnprovisionedGattDiscovery: Boolean = false,
+            isRecentCompanionWake: Boolean = false,
+            isExternalPowerConnected: Boolean = false,
+            batteryScanProfile: AqlCollectorService.BatteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED,
+            hasBoundUiClients: Boolean = false,
+            msSinceLastUiUnbind: Long = 20_000L,
+            isConfirmedPassiveBroadcast: Boolean = true
+        ): Long = AqlCollectorService.chooseBleScanReportDelayMs(
+            isOffloadedBatchingSupported = isOffloadedBatchingSupported,
+            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
+            collectorState = collectorState,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isExternalPowerConnected = isExternalPowerConnected,
+            batteryScanProfile = batteryScanProfile,
+            hasBoundUiClients = hasBoundUiClients,
+            msSinceLastUiUnbind = msSinceLastUiUnbind,
+            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
+        )
+
+        // Enabled for both BALANCED and BATTERY_SAVER when backgrounded & passive
+        assertEquals(
+            AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS,
+            delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED)
+        )
+        assertEquals(
+            AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS,
+            delayFor(
+                collectorState = CollectorState.FIELD_EXCURSION_ACTIVE,
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER
+            )
+        )
+
+        // Disabled under any disqualifying condition
+        assertEquals(0L, delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.MAX_SAMPLES))
+        assertEquals(0L, delayFor(isOffloadedBatchingSupported = false))
+        assertEquals(0L, delayFor(strictFdcdFilterEnabled = false))
+        assertEquals(0L, delayFor(hasActiveGattOrOta = true))
+        assertEquals(0L, delayFor(needsActiveUnprovisionedGattDiscovery = true))
+        assertEquals(0L, delayFor(isRecentCompanionWake = true))
+        assertEquals(0L, delayFor(isExternalPowerConnected = true))
+        assertEquals(0L, delayFor(hasBoundUiClients = true))
+        assertEquals(0L, delayFor(msSinceLastUiUnbind = 14_999L))
+        assertEquals(0L, delayFor(collectorState = CollectorState.IDLE_OUT_OF_RANGE))
+        assertEquals(0L, delayFor(isConfirmedPassiveBroadcast = false))
+
+        // Timestamp reconstruction from elapsedRealtimeNanos
+        assertEquals(
+            993_000L,
+            AqlCollectorService.reconstructBatchPacketWallTimeMs(
+                batchReceivedWallMs = 1_000_000L,
+                nowElapsedNanos = 50_000_000_000L,
+                resultTimestampNanos = 43_000_000_000L
+            )
+        )
+        // Clamps future timestamps to batchReceivedWallMs and stale > 60s timestamps to -60s
+        assertEquals(
+            1_000_000L,
+            AqlCollectorService.reconstructBatchPacketWallTimeMs(
+                batchReceivedWallMs = 1_000_000L,
+                nowElapsedNanos = 50_000_000_000L,
+                resultTimestampNanos = 52_000_000_000L
+            )
+        )
+        assertEquals(
+            940_000L,
+            AqlCollectorService.reconstructBatchPacketWallTimeMs(
+                batchReceivedWallMs = 1_000_000L,
+                nowElapsedNanos = 120_000_000_000L,
+                resultTimestampNanos = 10_000_000_000L
+            )
+        )
+    }
 }

@@ -283,6 +283,7 @@ class AqlCollectorService : Service() {
     private var isScanning = false
     private var activeScanMode: Int = -1
     private var activeIncludeFe95Filter: Boolean = true
+    private var activeScanReportDelayMs: Long = 0L
     private var lastScanStartMs: Long = 0L
     @Volatile private var lastAnyScanResultMs: Long = 0L
     var strictFdcdFilterEnabled: Boolean = true
@@ -1580,12 +1581,50 @@ class AqlCollectorService : Service() {
         )
     }
 
+    private fun computeDesiredBleScanReportDelayMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
+            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
+        val sampled = lastSampledFrame
+        val needsActiveUnprovisionedGattDiscovery =
+            devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE &&
+                sampled != null &&
+                !sampled.isProvisionedNormalMode &&
+                !sampled.isBtHomeV2 &&
+                !hasCompletedInitialGattDiscovery
+        val isRecentCompanionWake =
+            lastCompanionAppearedMs > 0L && (nowMs - lastCompanionAppearedMs) < COMPANION_WAKE_BOOST_WINDOW_MS
+        val msSinceLastUiUnbind = if (lastUiUnbindMs > 0L) {
+            (nowMs - lastUiUnbindMs).coerceAtLeast(0L)
+        } else {
+            BLE_BATCH_POST_UNBIND_GRACE_MS
+        }
+        return chooseBleScanReportDelayMs(
+            isOffloadedBatchingSupported = bluetoothAdapter?.isOffloadedScanBatchingSupported == true,
+            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
+            collectorState = stateMachine.currentState,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isExternalPowerConnected = isExternalPowerConnected,
+            batteryScanProfile = batteryScanProfile,
+            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
+            msSinceLastUiUnbind = msSinceLastUiUnbind,
+            isConfirmedPassiveBroadcast = isPassiveBroadcastConfirmed
+        )
+    }
+
     private fun syncBleScanModeIfNeeded(force: Boolean = false) {
         if (!isScanning || isSleepingForAbsentCompanion) return
         val nowMs = System.currentTimeMillis()
         val desiredMode = computeDesiredBleScanMode(nowMs)
         val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
-        if (desiredMode == activeScanMode && desiredIncludeFe95 == activeIncludeFe95Filter) return
+        val desiredReportDelayMs = computeDesiredBleScanReportDelayMs(nowMs)
+        if (desiredMode == activeScanMode &&
+            desiredIncludeFe95 == activeIncludeFe95Filter &&
+            desiredReportDelayMs == activeScanReportDelayMs
+        ) {
+            return
+        }
         if (!force && (nowMs - lastScanStartMs) < MIN_SCAN_MODE_SWITCH_INTERVAL_MS) return
         hwLogger.logEvent(
             "BLE_SCAN_MODE_CHANGED",
@@ -1594,6 +1633,8 @@ class AqlCollectorService : Service() {
                 "to_mode" to desiredMode,
                 "from_fe95" to activeIncludeFe95Filter,
                 "to_fe95" to desiredIncludeFe95,
+                "from_report_delay_ms" to activeScanReportDelayMs,
+                "to_report_delay_ms" to desiredReportDelayMs,
                 "state" to stateMachine.currentState.name,
                 "external_power" to isExternalPowerConnected,
                 "battery_scan_profile" to batteryScanProfile.id
@@ -1630,16 +1671,19 @@ class AqlCollectorService : Service() {
             // during active monitoring, LOW_LATENCY on external power / broad discovery / active GATT).
             val desiredMode = computeDesiredBleScanMode()
             val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
+            val desiredReportDelayMs = computeDesiredBleScanReportDelayMs()
             val settings = ScanSettings.Builder()
                 .setScanMode(desiredMode)
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                .setReportDelay(desiredReportDelayMs)
                 .build()
             val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters(desiredIncludeFe95) else emptyList()
             scanner.startScan(filters, settings, bleScanCallback)
             isScanning = true
             activeScanMode = desiredMode
             activeIncludeFe95Filter = desiredIncludeFe95
+            activeScanReportDelayMs = desiredReportDelayMs
             lastScanStartMs = System.currentTimeMillis()
             lastAnyScanResultMs = lastScanStartMs
             hwLogger.logEvent(
@@ -1649,6 +1693,7 @@ class AqlCollectorService : Service() {
                     "hardware_filter_count" to filters.size,
                     "include_fe95_filter" to desiredIncludeFe95,
                     "scan_mode" to desiredMode,
+                    "report_delay_ms" to desiredReportDelayMs,
                     "external_power" to isExternalPowerConnected,
                     "battery_scan_profile" to batteryScanProfile.id
                 )
@@ -1656,10 +1701,12 @@ class AqlCollectorService : Service() {
         } catch (se: SecurityException) {
             isScanning = false
             activeScanMode = -1
+            activeScanReportDelayMs = 0L
             hwLogger.logEvent("BLE_SCAN_SECURITY_ERROR", mapOf("error" to se.message))
         } catch (e: Exception) {
             isScanning = false
             activeScanMode = -1
+            activeScanReportDelayMs = 0L
             hwLogger.logEvent("BLE_SCAN_ERROR", mapOf("error" to e.message))
         }
     }
@@ -1671,19 +1718,43 @@ class AqlCollectorService : Service() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
                 PackageManager.PERMISSION_GRANTED
             ) {
+                if (activeScanReportDelayMs > 0L) {
+                    runCatching { bleScanner?.flushPendingScanResults(bleScanCallback) }
+                }
                 bleScanner?.stopScan(bleScanCallback)
             }
         } catch (_: Exception) {
         } finally {
             isScanning = false
             activeScanMode = -1
+            activeScanReportDelayMs = 0L
         }
+    }
+
+    private fun extractServiceDataPayloads(record: android.bluetooth.le.ScanRecord): Pair<ByteArray?, ByteArray?> {
+        val fdcdUuid = ParcelUuid.fromString(QingpingBleParser.QINGPING_SERVICE_UUID_STRING)
+        val serviceData = record.getServiceData(fdcdUuid)
+            ?: record.serviceData?.entries?.firstOrNull {
+                it.key.uuid.toString().lowercase(Locale.US).startsWith("0000fdcd")
+            }?.value
+
+        val btHomeUuid = ParcelUuid.fromString(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING)
+        val btHomeServiceData = if (serviceData == null) {
+            record.getServiceData(btHomeUuid)
+                ?: record.serviceData?.entries?.firstOrNull {
+                    it.key.uuid.toString().lowercase(Locale.US).startsWith("0000fcd2")
+                }?.value
+        } else {
+            null
+        }
+        return serviceData to btHomeServiceData
     }
 
     private val bleScanCallback = object : ScanCallback() {
         override fun onScanFailed(errorCode: Int) {
             isScanning = false
             activeScanMode = -1
+            activeScanReportDelayMs = 0L
             hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
             // SCAN_FAILED_ALREADY_STARTED = 1: unconditionally clear any stale registration before retrying
             mainHandler.postDelayed({
@@ -1696,23 +1767,48 @@ class AqlCollectorService : Service() {
 
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            lastAnyScanResultMs = System.currentTimeMillis()
-            val record = result.scanRecord ?: return
-            val fdcdUuid = ParcelUuid.fromString(QingpingBleParser.QINGPING_SERVICE_UUID_STRING)
-            val serviceData = record.getServiceData(fdcdUuid)
-                ?: record.serviceData?.entries?.firstOrNull {
-                    it.key.uuid.toString().lowercase(Locale.US).startsWith("0000fdcd")
-                }?.value
+            val nowMs = System.currentTimeMillis()
+            lastAnyScanResultMs = nowMs
+            processScanResult(result, packetTimestampMs = nowMs)
+        }
 
-            val btHomeUuid = ParcelUuid.fromString(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING)
-            val btHomeServiceData = if (serviceData == null) {
-                record.getServiceData(btHomeUuid)
-                    ?: record.serviceData?.entries?.firstOrNull {
-                        it.key.uuid.toString().lowercase(Locale.US).startsWith("0000fcd2")
-                    }?.value
-            } else {
-                null
+        @SuppressLint("MissingPermission")
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            if (results.isEmpty()) return
+            val batchNowMs = System.currentTimeMillis()
+            lastAnyScanResultMs = batchNowMs
+            val nowElapsedNanos = SystemClock.elapsedRealtimeNanos()
+            val sorted = results.sortedBy { it.timestampNanos }
+            val lastEmittedKeyByMac = HashMap<String, Pair<ByteArray, Long>>()
+            for (result in sorted) {
+                val packetWallMs = reconstructBatchPacketWallTimeMs(
+                    batchReceivedWallMs = batchNowMs,
+                    nowElapsedNanos = nowElapsedNanos,
+                    resultTimestampNanos = result.timestampNanos
+                )
+                val record = result.scanRecord ?: continue
+                val (fdcdData, btHomeData) = extractServiceDataPayloads(record)
+                val payloadBytes = fdcdData ?: btHomeData
+                if (payloadBytes != null) {
+                    val mac = result.device?.address ?: "unknown"
+                    val prev = lastEmittedKeyByMac[mac]
+                    if (prev != null &&
+                        prev.first.contentEquals(payloadBytes) &&
+                        (packetWallMs - prev.second) < BLE_BATCH_DEDUP_WINDOW_MS
+                    ) {
+                        continue
+                    }
+                    lastEmittedKeyByMac[mac] = payloadBytes to packetWallMs
+                }
+                processScanResult(result, packetTimestampMs = packetWallMs)
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun processScanResult(result: ScanResult, packetTimestampMs: Long) {
+        val record = result.scanRecord ?: return
+        val (serviceData, btHomeServiceData) = extractServiceDataPayloads(record)
 
             val devName = record.deviceName ?: result.device?.name ?: ""
             val mac = result.device?.address ?: "unknown"
@@ -1808,13 +1904,13 @@ class AqlCollectorService : Service() {
             lastSeenBleDevice = result.device
             val nowMs = System.currentTimeMillis()
             val decoded = if (serviceData != null) {
-                QingpingBleParser.parseServiceData(serviceData, timestampMs = nowMs, rssiDbm = result.rssi)
+                QingpingBleParser.parseServiceData(serviceData, timestampMs = packetTimestampMs, rssiDbm = result.rssi)
             } else {
                 QingpingBleParser.parseBtHomeV2ServiceData(
                     btHomeServiceData!!,
                     deviceAddress = mac,
                     deviceName = devName,
-                    timestampMs = nowMs,
+                    timestampMs = packetTimestampMs,
                     rssiDbm = result.rssi
                 )
             }
@@ -1834,7 +1930,7 @@ class AqlCollectorService : Service() {
             }
 
             if (!decoded.isShutdownZeroFrame) {
-                lastMonitorHeardMs = nowMs
+                lastMonitorHeardMs = packetTimestampMs
                 lastRealBleHeardMs = nowMs
                 val gattTarget = resolveConnectableQingpingDevice()
                 val retryMs = devConfig.retryCooldownSec * 1000L
@@ -1864,7 +1960,6 @@ class AqlCollectorService : Service() {
                     isSyntheticDemo = false
                 )
             }
-        }
     }
 
     private fun handleDecodedFrame(
@@ -1913,7 +2008,8 @@ class AqlCollectorService : Service() {
             lastWindowReset1101Ms = decoded.timestampMs
         }
 
-        if (deltaMs >= 10_000L) {
+        val gapThresholdMs = maxOf(10_000L, activeScanReportDelayMs + 5_000L)
+        if (deltaMs >= gapThresholdMs) {
             hwLogger.logEvent(
                 "BLE_TELEMETRY_GAP",
                 mapOf(
@@ -4308,6 +4404,9 @@ class AqlCollectorService : Service() {
         const val WIFI_CONTEXT_FALLBACK_POLL_INTERVAL_MS = 30_000L
         const val WIFI_CONTEXT_TRANSIENT_RETRY_INTERVAL_MS = 5_000L
         const val SILENT_ALERT_UPDATE_MIN_INTERVAL_MS = 10_000L
+        const val BACKGROUND_BLE_BATCH_REPORT_DELAY_MS = 10_000L
+        const val BLE_BATCH_POST_UNBIND_GRACE_MS = 15_000L
+        const val BLE_BATCH_DEDUP_WINDOW_MS = 1_000L
 
         fun shouldPersistOngoingExcursionEnd(
             excursionId: Long,
@@ -4627,6 +4726,43 @@ class AqlCollectorService : Service() {
             if (hasActiveGattOrOta) return true
             if (collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) return true
             return keepAliveStrategy != KeepAlivePayloadStrategy.NONE_PASSIVE && !isConfirmedPassiveBroadcast
+        }
+
+        fun chooseBleScanReportDelayMs(
+            isOffloadedBatchingSupported: Boolean,
+            strictFdcdFilterEnabled: Boolean,
+            collectorState: ExcursionStateMachine.CollectorState,
+            hasActiveGattOrOta: Boolean,
+            needsActiveUnprovisionedGattDiscovery: Boolean,
+            isRecentCompanionWake: Boolean,
+            isExternalPowerConnected: Boolean,
+            batteryScanProfile: BatteryScanProfile,
+            hasBoundUiClients: Boolean,
+            msSinceLastUiUnbind: Long,
+            isConfirmedPassiveBroadcast: Boolean
+        ): Long {
+            val eligible = isOffloadedBatchingSupported &&
+                strictFdcdFilterEnabled &&
+                !hasActiveGattOrOta &&
+                !needsActiveUnprovisionedGattDiscovery &&
+                !isRecentCompanionWake &&
+                !isExternalPowerConnected &&
+                batteryScanProfile != BatteryScanProfile.MAX_SAMPLES &&
+                !hasBoundUiClients &&
+                msSinceLastUiUnbind >= BLE_BATCH_POST_UNBIND_GRACE_MS &&
+                collectorState != ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE &&
+                isConfirmedPassiveBroadcast
+            return if (eligible) BACKGROUND_BLE_BATCH_REPORT_DELAY_MS else 0L
+        }
+
+        fun reconstructBatchPacketWallTimeMs(
+            batchReceivedWallMs: Long,
+            nowElapsedNanos: Long,
+            resultTimestampNanos: Long,
+            maxAgeMs: Long = 60_000L
+        ): Long {
+            val ageMs = ((nowElapsedNanos - resultTimestampNanos) / 1_000_000L).coerceIn(0L, maxAgeMs)
+            return batchReceivedWallMs - ageMs
         }
 
         fun shouldRestartBleScan(
