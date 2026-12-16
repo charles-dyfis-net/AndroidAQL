@@ -52,7 +52,27 @@ object CompanionDeviceHelper {
     fun getManager(context: Context): CompanionDeviceManager? =
         context.getSystemService(CompanionDeviceManager::class.java)
 
-    fun buildAssociationRequest(targetBleAddress: String? = null): AssociationRequest {
+    fun associationFilterServiceUuidStrings(includeTestBeacons: Boolean = false): List<String> =
+        if (includeTestBeacons) {
+            listOf(
+                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+                AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING,
+                QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
+            )
+        } else {
+            listOf(
+                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+                AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING
+            )
+        }
+
+    fun buildAssociationRequest(
+        targetBleAddress: String? = null,
+        includeTestBeacons: Boolean = false
+    ): AssociationRequest {
         val builder = AssociationRequest.Builder()
         val normalizedMac = normalizeBluetoothMac(targetBleAddress)
         if (normalizedMac != null) {
@@ -68,11 +88,7 @@ object CompanionDeviceHelper {
             return builder.build()
         }
 
-        val serviceUuids = listOf(
-            QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-            QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
-            AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING
-        )
+        val serviceUuids = associationFilterServiceUuidStrings(includeTestBeacons)
         for (uuidString in serviceUuids) {
             val scanFilter = ScanFilter.Builder()
                 .setServiceData(ParcelUuid.fromString(uuidString), ByteArray(0))

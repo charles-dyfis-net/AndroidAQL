@@ -1509,4 +1509,28 @@ class BackgroundResumeTest {
             )
         )
     }
+
+    @Test
+    fun testBeaconUuidsAreIncludedOnlyInDebugBuilds() {
+        assertFalse(AqlCollectorService.shouldAcceptTestBeacons(isDebugBuild = false))
+        assertTrue(AqlCollectorService.shouldAcceptTestBeacons(isDebugBuild = true))
+
+        val prodScanUuids = AqlCollectorService.telemetryScanServiceUuidStrings(allowTestBeacons = false)
+        assertTrue(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.QINGPING_SERVICE_UUID_STRING))
+        assertTrue(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING))
+        assertFalse(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
+        assertFalse(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+
+        val debugScanUuids = AqlCollectorService.telemetryScanServiceUuidStrings(allowTestBeacons = true)
+        assertTrue(debugScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
+        assertTrue(debugScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+
+        val prodAssocUuids = CompanionDeviceHelper.associationFilterServiceUuidStrings(includeTestBeacons = false)
+        assertFalse(prodAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
+        assertFalse(prodAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+
+        val debugAssocUuids = CompanionDeviceHelper.associationFilterServiceUuidStrings(includeTestBeacons = true)
+        assertTrue(debugAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
+        assertTrue(debugAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+    }
 }

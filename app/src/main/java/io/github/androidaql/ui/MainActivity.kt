@@ -3290,7 +3290,10 @@ class MainActivity : AppCompatActivity() {
         val targetMac = CompanionDeviceHelper.normalizeBluetoothMac(preferredBleAddress)
             ?: collectorService?.getRecentActiveLinkableMonitor()?.bleAddress
         val usedSingleDevice = CompanionDeviceHelper.shouldUseSingleDeviceRequest(targetMac)
-        val request = CompanionDeviceHelper.buildAssociationRequest(targetMac)
+        val request = CompanionDeviceHelper.buildAssociationRequest(
+            targetBleAddress = targetMac,
+            includeTestBeacons = AqlCollectorService.isDebugBuild(this)
+        )
         try {
             cdm.associate(
                 request,

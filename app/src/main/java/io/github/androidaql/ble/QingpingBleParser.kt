@@ -25,6 +25,44 @@ object QingpingBleParser {
     const val BTHOME_V2_SERVICE_UUID_STRING = "0000fcd2-0000-1000-8000-00805f9b34fb"
     const val PRODUCT_ID_BTHOME_V2 = 0xB2
 
+    /** Test-only BLE Service Data UUIDs recognized solely in debuggable (non-production) builds. */
+    const val TEST_QINGPING_SERVICE_UUID_16 = 0xA050
+    const val TEST_QINGPING_SERVICE_UUID_STRING = "0000a050-0000-1000-8000-00805f9b34fb"
+    const val TEST_BTHOME_V2_SERVICE_UUID_16 = 0xA051
+    const val TEST_BTHOME_V2_SERVICE_UUID_STRING = "0000a051-0000-1000-8000-00805f9b34fb"
+
+    data class SelectedTelemetryServiceData(
+        val qingpingServiceData: ByteArray? = null,
+        val btHomeV2ServiceData: ByteArray? = null,
+        val isTestBeacon: Boolean = false
+    )
+
+    fun selectTelemetryServiceData(
+        serviceDataByUuid: Map<String, ByteArray>,
+        allowTestBeacons: Boolean
+    ): SelectedTelemetryServiceData? {
+        if (serviceDataByUuid.isEmpty()) return null
+        val lowerMap = LinkedHashMap<String, ByteArray>(serviceDataByUuid.size)
+        for ((k, v) in serviceDataByUuid) {
+            lowerMap[k.lowercase(Locale.US)] = v
+        }
+        lowerMap.entries.firstOrNull { it.key.startsWith("0000fdcd") }?.let {
+            return SelectedTelemetryServiceData(qingpingServiceData = it.value, isTestBeacon = false)
+        }
+        lowerMap.entries.firstOrNull { it.key.startsWith("0000fcd2") }?.let {
+            return SelectedTelemetryServiceData(btHomeV2ServiceData = it.value, isTestBeacon = false)
+        }
+        if (allowTestBeacons) {
+            lowerMap.entries.firstOrNull { it.key.startsWith("0000a050") }?.let {
+                return SelectedTelemetryServiceData(qingpingServiceData = it.value, isTestBeacon = true)
+            }
+            lowerMap.entries.firstOrNull { it.key.startsWith("0000a051") }?.let {
+                return SelectedTelemetryServiceData(btHomeV2ServiceData = it.value, isTestBeacon = true)
+            }
+        }
+        return null
+    }
+
     /** Qingping proprietary 128-bit GATT service and characteristics for active keep-alive / RF-privacy modes. */
     const val QINGPING_GATT_SERVICE_UUID = "22210000-554a-4546-5542-46534450464d"
     const val QINGPING_GATT_WRITE_CHAR_UUID = "22210001-554a-4546-5542-46534450464d"

@@ -2716,4 +2716,62 @@ class AqlCoreEngineTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testSelectTelemetryServiceDataGatesTestBeaconsToDebugBuilds() {
+        val qingpingPayload = QingpingBleParser.fromHexString("88 24 BA AB 12 34 2D 58 01 04 E1 00 B0 01 12 04 0C 00 13 00 13 02 79 04")
+        val btHomePayload = QingpingBleParser.fromHexString("40 00 2A 01 5E 02 CA 08 03 E0 10 0D 0C 00 0E 13 00 12 79 04")
+
+        // Production UUIDs are always accepted (with isTestBeacon == false)
+        for (allowTest in listOf(false, true)) {
+            val prodQp = QingpingBleParser.selectTelemetryServiceData(
+                mapOf(QingpingBleParser.QINGPING_SERVICE_UUID_STRING to qingpingPayload),
+                allowTestBeacons = allowTest
+            )
+            assertNotNull(prodQp)
+            assertFalse(prodQp!!.isTestBeacon)
+            assertEquals(1145, QingpingBleParser.parseServiceData(prodQp.qingpingServiceData!!)?.co2Ppm)
+
+            val prodBt = QingpingBleParser.selectTelemetryServiceData(
+                mapOf(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING to btHomePayload),
+                allowTestBeacons = allowTest
+            )
+            assertNotNull(prodBt)
+            assertFalse(prodBt!!.isTestBeacon)
+            assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(prodBt.btHomeV2ServiceData!!)?.co2Ppm)
+        }
+
+        // Test UUIDs (0xA050 / 0xA051) are rejected when allowTestBeacons == false
+        assertNull(
+            QingpingBleParser.selectTelemetryServiceData(
+                mapOf(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING.uppercase() to qingpingPayload),
+                allowTestBeacons = false
+            )
+        )
+        assertNull(
+            QingpingBleParser.selectTelemetryServiceData(
+                mapOf(QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING to btHomePayload),
+                allowTestBeacons = false
+            )
+        )
+
+        // Test UUIDs decode properly with isTestBeacon == true when allowTestBeacons == true
+        val testQp = QingpingBleParser.selectTelemetryServiceData(
+            mapOf(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING.uppercase() to qingpingPayload),
+            allowTestBeacons = true
+        )
+        assertNotNull(testQp)
+        assertTrue(testQp!!.isTestBeacon)
+        assertNull(testQp.btHomeV2ServiceData)
+        assertEquals(1145, QingpingBleParser.parseServiceData(testQp.qingpingServiceData!!)?.co2Ppm)
+
+        val testBt = QingpingBleParser.selectTelemetryServiceData(
+            mapOf(QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING to btHomePayload),
+            allowTestBeacons = true
+        )
+        assertNotNull(testBt)
+        assertTrue(testBt!!.isTestBeacon)
+        assertNull(testBt.qingpingServiceData)
+        assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(testBt.btHomeV2ServiceData!!)?.co2Ppm)
+    }
 }
