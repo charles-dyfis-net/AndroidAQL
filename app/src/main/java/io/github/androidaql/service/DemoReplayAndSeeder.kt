@@ -37,7 +37,7 @@ internal class DemoReplayAndSeeder(
         fun detachActiveExcursionIfMatching(excursionId: Long)
         fun setActiveExcursionFromReplay(excursionId: Long, nowBucketSec: Long)
         fun setFakeWifiSsidOverride(ssid: String?)
-        fun setManualKnownPlaceOverride(knownPlaceId: Int)
+        fun setManualKnownPlaceOverride(knownPlaceId: Int, refreshWifi: Boolean = false)
         fun setRawWifiSsidIfBlank(ssid: String)
         fun reseedRollingTrackerFromRing(nowSec: Long)
         fun refreshEffectiveSpeed()
@@ -322,7 +322,7 @@ internal class DemoReplayAndSeeder(
             ?: metadataDb.createKnownPlaceWithWifi("Home", "ChicagoHome-5G", "AA:BB:CC:11:22:33")
         callbacks.setRawWifiSsidIfBlank("ChicagoHome-5G")
         callbacks.setFakeWifiSsidOverride("ChicagoHome-5G")
-        callbacks.setManualKnownPlaceOverride(homePlace.id)
+        callbacks.setManualKnownPlaceOverride(homePlace.id, refreshWifi = true)
 
         val nowMs = System.currentTimeMillis()
         val nowSec = (nowMs / 1000L / 15L) * 15L
@@ -391,7 +391,7 @@ internal class DemoReplayAndSeeder(
                 ?: places.firstOrNull()
                 ?: metadataDb.createKnownPlaceWithWifi("Home", "ChicagoHome-5G", "AA:BB:CC:11:22:33")
             callbacks.setFakeWifiSsidOverride("ChicagoHome-5G")
-            callbacks.setManualKnownPlaceOverride(homePlace.id)
+            callbacks.setManualKnownPlaceOverride(homePlace.id, refreshWifi = true)
             homePlace.id
         }
         val existingDates = if (preserveExistingUserState) {
