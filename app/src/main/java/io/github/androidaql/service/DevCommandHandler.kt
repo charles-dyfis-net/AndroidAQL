@@ -178,17 +178,7 @@ internal class DevCommandHandler(
         val gattScript = intent.getStringExtra("gatt_script")?.trim()?.takeIf { it.isNotEmpty() }
         if (gattScript != null) {
             callbacks.queueOneShotGattScript(gattScript)
-            val sanitizedScript = gattScript.split(';').joinToString(";") { part ->
-                val trimmed = part.trim()
-                if (trimmed.startsWith("b_wifi:", ignoreCase = true)) {
-                    val afterPrefix = trimmed.substring(7)
-                    val colonIdx = afterPrefix.indexOf(':')
-                    val ssidPart = if (colonIdx >= 0) afterPrefix.substring(0, colonIdx) else afterPrefix
-                    "b_wifi:$ssidPart:<redacted>"
-                } else {
-                    part
-                }
-            }
+            val sanitizedScript = QingpingGattProtocol.sanitizeGattScript(gattScript)
             hwLogger.logEvent(
                 "DEV_GATT_SCRIPT_QUEUED",
                 mapOf(

@@ -4,19 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Service
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattDescriptor
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.BluetoothLeScanner
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -29,7 +16,6 @@ import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.annotation.StringRes
@@ -57,7 +43,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
 import java.util.Locale
-import java.util.UUID
 
 /**
  * Foreground Service managing:
@@ -261,6 +246,8 @@ class AqlCollectorService : Service() {
     private lateinit var wifiContextResolver: WifiContextResolver
     private lateinit var movementCollector: MovementCollector
     private lateinit var notificationManager: ServiceNotificationManager
+    private lateinit var bleScanController: BleScanController
+    private lateinit var gattSessionController: GattSessionController
 
     val stateMachine = ExcursionStateMachine()
     val alertEvaluator = AlertEvaluator()
@@ -270,16 +257,8 @@ class AqlCollectorService : Service() {
     private var lastFinalizedLocalDate: LocalDate? = null
     private val frameAssembler = QingpingFrameAssembler()
 
-    private var bluetoothAdapter: BluetoothAdapter? = null
-    private var bleScanner: BluetoothLeScanner? = null
-    private var isScanning = false
-    private var activeScanMode: Int = -1
-    private var activeIncludeFe95Filter: Boolean = true
-    private var activeScanReportDelayMs: Long = 0L
-    private var lastScanStartMs: Long = 0L
-    @Volatile private var lastAnyScanResultMs: Long = 0L
-    var strictFdcdFilterEnabled: Boolean = true
-        private set
+    val strictFdcdFilterEnabled: Boolean
+        get() = if (::bleScanController.isInitialized) bleScanController.strictFdcdFilterEnabled else true
 
     private var boundClientCount: Int = 0
     private var lastUiUnbindMs: Long = 0L
@@ -299,7 +278,6 @@ class AqlCollectorService : Service() {
     private var isExternalPowerConnected: Boolean = false
     private var isPowerReceiverRegistered: Boolean = false
     private var isScreenOnReceiverRegistered: Boolean = false
-    private var acceptTestBeacons: Boolean = false
     private var batteryScanProfile: BatteryScanProfile = BatteryScanProfile.BALANCED
 
     private val powerConnectionReceiver = object : BroadcastReceiver() {
@@ -311,7 +289,7 @@ class AqlCollectorService : Service() {
             }
             if (isExternalPowerConnected != plugged) {
                 isExternalPowerConnected = plugged
-                syncBleScanModeIfNeeded()
+                bleScanController.syncBleScanModeIfNeeded()
             }
         }
     }
@@ -323,28 +301,8 @@ class AqlCollectorService : Service() {
         }
     }
 
-    private var activeGatt: BluetoothGatt? = null
-    private var isGattProbeInFlight: Boolean = false
-    @Volatile private var pendingOneShotGattScript: String? = null
-    @Volatile private var pendingWifiCredentials: Pair<String, String>? = null
-    @Volatile private var pendingOtaUrl: String? = null
-    @Volatile private var isOtaUpgradeInFlight: Boolean = false
-    private var otaInactivityTimeoutRunnable: Runnable? = null
-    private var gattStatusText: String = "Disconnected (Passive Mode)"
-    private val gattServicesLog = mutableListOf<String>()
-    private var lastPeriodicGattPokeMs: Long = 0L
-    private var lastSeenBleDevice: BluetoothDevice? = null
-    private var lastFdcdBleDevice: BluetoothDevice? = null
-    private var lastConnectableQingpingDevice: BluetoothDevice? = null
-    private var hasCompletedInitialGattDiscovery: Boolean = false
-    private var lastAutoGattAttemptMs: Long = 0L
-
     var devConfig: DevKeepAliveConfig = DevKeepAliveConfig()
         private set
-    private var gattSessionSeq: Int = 0
-    private var lastWindowReset1101Ms: Long = 0L
-    private var lastMonitorHeardMs: Long = 0L
-    private var lastFe95FrameCntByMac = HashMap<String, Int>()
     private var lastLoggedFdcdRawHex: String = ""
     private var lastLoggedFdcdTsMs: Long = 0L
     private var skippedFdcdRepeatCount: Int = 0
@@ -371,7 +329,6 @@ class AqlCollectorService : Service() {
     private var latestBatteryPct: Int = 255
 
     private val rawFrameHistory = ArrayDeque<String>(40)
-    private val lastNonFdcdLogMsByMac = HashMap<String, Long>()
     private val listeners = mutableSetOf<(LiveTelemetrySnapshot) -> Unit>()
     private val userStopListeners = mutableSetOf<() -> Unit>()
     private var demoSeederInstance: DemoReplayAndSeeder? = null
@@ -518,16 +475,15 @@ class AqlCollectorService : Service() {
                 }
 
                 override fun queueOtaUpgrade(url: String) {
-                    pendingOtaUrl = url
-                    isOtaUpgradeInFlight = true
+                    gattSessionController.queueOtaUpgrade(url)
                 }
 
                 override fun queueWifiCredentials(ssid: String, password: String) {
-                    pendingWifiCredentials = ssid to password
+                    gattSessionController.queueWifiCredentials(ssid, password)
                 }
 
                 override fun queueOneShotGattScript(script: String) {
-                    pendingOneShotGattScript = script
+                    gattSessionController.queueOneShotGattScript(script)
                 }
 
                 override fun triggerImmediateKeepAlivePoke(reason: String) {
@@ -559,7 +515,7 @@ class AqlCollectorService : Service() {
                 }
 
                 override fun setGattStatusText(status: String) {
-                    gattStatusText = status
+                    gattSessionController.setGattStatusText(status)
                 }
 
                 override fun notifyListeners() {
@@ -584,10 +540,10 @@ class AqlCollectorService : Service() {
             if (maybeSleepForAbsentCompanion(nowMs)) {
                 return
             }
-            syncBleScanModeIfNeeded()
+            bleScanController.syncBleScanModeIfNeeded()
             movementCollector.syncGpsRequestParamsIfNeeded()
             movementCollector.syncStepSensorBatchLatencyIfNeeded()
-            restartScanIfStalled()
+            bleScanController.restartScanIfStalled()
             notificationManager.updateOngoingForegroundNotification()
             notifyListeners()
             isWatchdogScheduled = true
@@ -597,8 +553,7 @@ class AqlCollectorService : Service() {
 
     private fun computeNextWatchdogDelayForCurrentState(nowMs: Long = System.currentTimeMillis()): Long {
         val hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty()
-        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
-            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
+        val hasActiveGattOrOta = gattSessionController.hasActiveGattOrPendingOps()
         val isRecentCompanionWake =
             lastCompanionAppearedMs > 0L && (nowMs - lastCompanionAppearedMs) < COMPANION_WAKE_BOOST_WINDOW_MS
         val isPendingPostUnbindTransition = !hasBoundUiClients &&
@@ -629,70 +584,10 @@ class AqlCollectorService : Service() {
         }
     }
 
-    /**
-     * Guards against the OS silently demoting or starving our scan (see note in [startBleScan]):
-     * - Broad (unfiltered) discovery mode: proactively restart every 4 min.
-     * - Idle out-of-range hardware-filtered mode: defer restarts to 15 min so we don't churn BLE every 2 min.
-     * - Active monitoring/excursion: if no scan result arrives for 60s, restart (at most every 2 min).
-     */
-    private fun restartScanIfStalled() {
-        val nowMs = System.currentTimeMillis()
-        val sinceStart = nowMs - lastScanStartMs
-        val sinceResult = nowMs - lastAnyScanResultMs
-        val restartReason = shouldRestartBleScan(
-            isScanning = isScanning,
-            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
-            collectorState = stateMachine.currentState,
-            msSinceStart = sinceStart,
-            msSinceAnyResult = sinceResult
-        ) ?: return
-
-        hwLogger.logEvent(
-            "BLE_SCAN_RESTART",
-            mapOf(
-                "reason" to restartReason,
-                "scan_mode" to activeScanMode,
-                "ms_since_start" to sinceStart,
-                "ms_since_any_result" to sinceResult
-            )
-        )
-        stopBleScan()
-        startBleScan()
-    }
-
-    /**
-     * OR'ed hardware scan filters matching CGDN1 (0xFDCD / optional 0xFE95), BTHome v2 (0xFCD2),
-     * and (in debuggable builds only) test beacon UUIDs (0xA050 / 0xA051).
-     */
-    private fun buildQingpingScanFilters(includeFe95: Boolean = computeDesiredIncludeFe95Filter()): List<ScanFilter> {
-        val filters = mutableListOf<ScanFilter>()
-        for (uuidString in telemetryScanServiceUuidStrings(acceptTestBeacons)) {
-            filters.add(
-                ScanFilter.Builder()
-                    .setServiceData(ParcelUuid.fromString(uuidString), ByteArray(0))
-                    .build()
-            )
-        }
-        filters.add(ScanFilter.Builder().setDeviceName(QINGPING_AIR_MONITOR_LITE_NAME).build())
-        if (includeFe95) {
-            // :BC connectable MiBeacon + GATT server — 16-bit Service Data 0xFE95
-            filters.add(
-                ScanFilter.Builder()
-                    .setServiceData(ParcelUuid.fromString(XIAOMI_MIBEACON_SERVICE_UUID_STRING), ByteArray(0))
-                    .build()
-            )
-        }
-        // Belt-and-braces: exact-address filters for any CGDN1 MACs already seen this session.
-        listOfNotNull(lastSeenBleDevice?.address, lastConnectableQingpingDevice?.address)
-            .distinct()
-            .forEach { addr -> filters.add(ScanFilter.Builder().setDeviceAddress(addr).build()) }
-        return filters
-    }
-
     override fun onCreate() {
         super.onCreate()
         instance = this
-        acceptTestBeacons = shouldAcceptTestBeacons(isDebugBuild(this))
+        val acceptTestBeacons = shouldAcceptTestBeacons(isDebugBuild(this))
         val nowMs = System.currentTimeMillis()
         serviceStartedAtMs = nowMs
         idleOutOfRangeSinceMs = nowMs
@@ -714,10 +609,119 @@ class AqlCollectorService : Service() {
             mapOf("sdk_int" to android.os.Build.VERSION.SDK_INT) + devConfig.toLogMap()
         )
 
-        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        bluetoothAdapter = btManager?.adapter
-        bleScanner = bluetoothAdapter?.bluetoothLeScanner
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        bleScanController = BleScanController(
+            context = this,
+            mainHandler = mainHandler,
+            acceptTestBeacons = acceptTestBeacons,
+            callbacks = object : BleScanController.Callbacks {
+                override val hwLogger: HardwareDiagnosticLogger
+                    get() = this@AqlCollectorService.hwLogger
+                override val stateMachine: ExcursionStateMachine
+                    get() = this@AqlCollectorService.stateMachine
+                override val devConfig: DevKeepAliveConfig
+                    get() = this@AqlCollectorService.devConfig
+
+                override fun isSleepingForAbsentCompanion(): Boolean = isSleepingForAbsentCompanion
+
+                override fun isExternalPowerConnected(): Boolean = isExternalPowerConnected
+
+                override fun getBatteryScanProfile(): BatteryScanProfile = batteryScanProfile
+
+                override fun hasBoundUiClients(): Boolean =
+                    boundClientCount > 0 || listeners.isNotEmpty()
+
+                override fun getLastUiUnbindMs(): Long = lastUiUnbindMs
+
+                override fun getLastCompanionAppearedMs(): Long = lastCompanionAppearedMs
+
+                override fun isDeveloperModeEnabled(): Boolean = hotUiPrefsCache.developerModeEnabled
+
+                override fun isConfirmedPassiveBroadcast(): Boolean = isPassiveBroadcastConfirmed
+
+                override fun hasActiveGattSession(): Boolean =
+                    gattSessionController.hasActiveGattSession()
+
+                override fun hasActiveGattOrPendingOps(): Boolean =
+                    gattSessionController.hasActiveGattOrPendingOps()
+
+                override fun needsActiveUnprovisionedGattDiscovery(): Boolean =
+                    gattSessionController.needsActiveUnprovisionedGattDiscovery()
+
+                override fun onRealBleHeard(nowMs: Long) {
+                    lastRealBleHeardMs = nowMs
+                }
+
+                override fun onNonFdcdQingpingHeard(device: android.bluetooth.BluetoothDevice, nowMs: Long) {
+                    gattSessionController.onNonFdcdQingpingHeard(device, nowMs)
+                }
+
+                override fun onFdcdUnprovisionedHeard(
+                    device: android.bluetooth.BluetoothDevice?,
+                    packetTimestampMs: Long,
+                    nowMs: Long
+                ) {
+                    gattSessionController.onFdcdUnprovisionedHeard(device, packetTimestampMs, nowMs)
+                }
+
+                override fun onDecodedFrameFromScan(
+                    decoded: QingpingBleParser.DecodedQingpingFrame,
+                    overTheAirBleAddress: String?,
+                    advertisedDeviceName: String?
+                ) {
+                    handleDecodedFrame(
+                        decoded = decoded,
+                        overTheAirBleAddress = overTheAirBleAddress,
+                        advertisedDeviceName = advertisedDeviceName,
+                        isSyntheticDemo = false
+                    )
+                }
+
+                override fun appendRawFrameLog(entry: String) {
+                    this@AqlCollectorService.appendRawFrameLog(entry)
+                }
+
+                override fun notifyListeners() {
+                    this@AqlCollectorService.notifyListeners()
+                }
+            }
+        )
+        gattSessionController = GattSessionController(
+            context = this,
+            mainHandler = mainHandler,
+            callbacks = object : GattSessionController.Callbacks {
+                override val devConfig: DevKeepAliveConfig
+                    get() = this@AqlCollectorService.devConfig
+                override val hwLogger: HardwareDiagnosticLogger
+                    get() = this@AqlCollectorService.hwLogger
+
+                override fun getLastSampledFrame(): QingpingBleParser.DecodedQingpingFrame? = lastSampledFrame
+
+                override fun resolveConnectableQingpingDevice(): android.bluetooth.BluetoothDevice? =
+                    bleScanController.resolveConnectableQingpingDevice()
+
+                override fun getLastSeenBleDevice(): android.bluetooth.BluetoothDevice? =
+                    bleScanController.lastSeenBleDevice
+
+                override fun isSleepingForAbsentCompanion(): Boolean = isSleepingForAbsentCompanion
+
+                override fun stopBleScan() {
+                    bleScanController.stopBleScan()
+                }
+
+                override fun startBleScan() {
+                    bleScanController.startBleScan()
+                }
+
+                override fun appendRawFrameLog(entry: String) {
+                    this@AqlCollectorService.appendRawFrameLog(entry)
+                }
+
+                override fun notifyListeners() {
+                    this@AqlCollectorService.notifyListeners()
+                }
+            }
+        )
 
         wifiContextResolver = WifiContextResolver(
             context = this,
@@ -965,7 +969,7 @@ class AqlCollectorService : Service() {
             updated.toLogMap() + mapOf("reason" to reason)
         )
         appendRawFrameLog("DEV CFG [epoch=${updated.configEpoch}]: strategy=${updated.strategy.id} int=${updated.intervalSec}s dedup=${updated.deduplicateFdcdTrace}")
-        syncBleScanModeIfNeeded(force = true)
+        bleScanController.syncBleScanModeIfNeeded(force = true)
         notifyListeners()
     }
 
@@ -983,40 +987,8 @@ class AqlCollectorService : Service() {
         notifyListeners()
     }
 
-    @SuppressLint("MissingPermission")
     fun triggerImmediateKeepAlivePoke(reason: String = "manual_poke") {
-        if (isOtaUpgradeInFlight && reason != "adb_ota_upgrade") {
-            hwLogger.logEvent(
-                "DEV_GATT_POKE_SUPPRESSED",
-                mapOf("cfg_epoch" to devConfig.configEpoch, "reason" to reason)
-            )
-            return
-        }
-        val dev = resolveConnectableQingpingDevice() ?: lastSeenBleDevice
-        if (dev == null) {
-            if (reason == "adb_ota_upgrade") {
-                isOtaUpgradeInFlight = false
-                pendingOtaUrl = null
-                hwLogger.logEvent(
-                    "DEV_OTA_REFUSED",
-                    mapOf("cfg_epoch" to devConfig.configEpoch, "reason" to "no_ble_device_seen")
-                )
-            }
-            gattStatusText = "No CGDN1 BLE device seen yet to poke GATT"
-            notifyListeners()
-            return
-        }
-        hwLogger.logEvent(
-            "DEV_MANUAL_POKE",
-            mapOf(
-                "cfg_epoch" to devConfig.configEpoch,
-                "strategy" to devConfig.strategy.id,
-                "mac" to dev.address,
-                "reason" to reason
-            )
-        )
-        val shouldDisconnect = reason != "adb_ota_upgrade"
-        connectGattInternal(dev, disconnectAfterDiscovery = shouldDisconnect)
+        gattSessionController.triggerImmediateKeepAlivePoke(reason)
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -1056,7 +1028,7 @@ class AqlCollectorService : Service() {
         rescheduleWatchdogSoon()
         if (hasBluetoothScanPermission(this)) {
             startBleScan()
-            syncBleScanModeIfNeeded(force = true)
+            bleScanController.syncBleScanModeIfNeeded(force = true)
         }
     }
 
@@ -1103,8 +1075,12 @@ class AqlCollectorService : Service() {
         }
         unregisterPowerConnectionReceiver()
         unregisterScreenOnReceiver()
-        stopBleScan()
-        disconnectGatt()
+        if (::bleScanController.isInitialized) {
+            bleScanController.stopBleScan()
+        }
+        if (::gattSessionController.isInitialized) {
+            gattSessionController.disconnectGatt()
+        }
         if (::movementCollector.isInitialized) {
             movementCollector.stopAll()
         }
@@ -1203,19 +1179,11 @@ class AqlCollectorService : Service() {
             ensureWatchdogScheduled()
             if (hasBluetoothScanPermission(this)) {
                 startBleScan()
-                syncBleScanModeIfNeeded()
+                bleScanController.syncBleScanModeIfNeeded()
             }
         } else {
             companionDisappearedAtMs = nowMs
         }
-    }
-
-    private fun isInUnprovisionedGattKeepAliveWindow(nowMs: Long): Boolean {
-        if (devConfig.strategy == KeepAlivePayloadStrategy.NONE_PASSIVE) return false
-        val frame = lastSampledFrame ?: return false
-        if (frame.isProvisionedNormalMode || frame.isBtHomeV2) return false
-        val lastHeardMs = maxOf(frame.timestampMs, lastMonitorHeardMs)
-        return lastHeardMs > 0L && (nowMs - lastHeardMs) <= 11 * 60 * 1000L
     }
 
     private fun maybeSleepForAbsentCompanion(nowMs: Long): Boolean {
@@ -1227,9 +1195,9 @@ class AqlCollectorService : Service() {
             hasPendingBlipCleanup = pendingBlipCleanupAfterEpochSec != null,
             hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
             isDemoStreamRunning = isDemoStreamRunning,
-            isOtaUpgradeInFlight = isOtaUpgradeInFlight,
-            hasActiveGattSession = activeGatt != null || isGattProbeInFlight,
-            isInUnprovisionedGattKeepAliveWindow = isInUnprovisionedGattKeepAliveWindow(nowMs),
+            isOtaUpgradeInFlight = gattSessionController.isOtaUpgradeInFlight,
+            hasActiveGattSession = gattSessionController.hasActiveGattSession(),
+            isInUnprovisionedGattKeepAliveWindow = gattSessionController.isInUnprovisionedGattKeepAliveWindow(nowMs),
             isManualExcursionOverride = stateMachine.isManualExcursionOverride,
             nowMs = nowMs,
             idleOutOfRangeSinceMs = idleOutOfRangeSinceMs,
@@ -1350,8 +1318,8 @@ class AqlCollectorService : Service() {
             stopDemoStream()
         }
         mainHandler.removeCallbacks(watchdogRunnable)
-        stopBleScan()
-        disconnectGatt()
+        bleScanController.stopBleScan()
+        gattSessionController.disconnectGatt()
         movementCollector.stopAll()
         notificationManager.cancelManualTripStopSuggestionNotification()
         cancelResumeRequiredNotification(this)
@@ -1373,14 +1341,7 @@ class AqlCollectorService : Service() {
     }
 
     fun setStrictFdcdScanFilter(strict: Boolean) {
-        if (strictFdcdFilterEnabled != strict) {
-            strictFdcdFilterEnabled = strict
-            if (isScanning) {
-                stopBleScan()
-                startBleScan()
-            }
-            notifyListeners()
-        }
+        bleScanController.setStrictFdcdScanFilter(strict)
     }
 
     fun setManualKnownPlaceOverride(knownPlaceId: Int) {
@@ -1457,7 +1418,7 @@ class AqlCollectorService : Service() {
     fun setBatteryScanProfile(profile: BatteryScanProfile) {
         ServicePreferences.setBatteryScanProfile(this, profile)
         batteryScanProfile = profile
-        syncBleScanModeIfNeeded(force = true)
+        bleScanController.syncBleScanModeIfNeeded(force = true)
         notifyListeners()
     }
 
@@ -1530,449 +1491,20 @@ class AqlCollectorService : Service() {
         alertEvaluator.onUserDismissedNotification(metric)
     }
 
-    @SuppressLint("MissingPermission")
     fun triggerManualGattInspection() {
-        val dev = resolveConnectableQingpingDevice() ?: lastSeenBleDevice
-        if (dev == null) {
-            gattStatusText = "No CGDN1 BLE device seen yet to connect GATT"
-            notifyListeners()
-            return
-        }
-        connectGattInternal(dev, disconnectAfterDiscovery = false)
+        gattSessionController.triggerManualGattInspection()
     }
 
-    /**
-     * Resolves the connectable `:BC` BluetoothDevice for GATT operations.
-     * Note: While the 6-byte device ID embedded inside the `0xFDCD` payload is the base Wi-Fi MAC (`:BA`),
-     * the actual BLE radio address (`result.device.address`) for both `0xFDCD` and `0xFE95` advertisements
-     * is already `:BC` (`MAC + 2`). Never add +2 to `result.device.address`, or `:BC` becomes `:BE`.
-     */
-    private fun resolveConnectableQingpingDevice(): BluetoothDevice? {
-        lastConnectableQingpingDevice?.let { return it }
-        lastFdcdBleDevice?.let {
-            lastConnectableQingpingDevice = it
-            return it
-        }
-        return lastSeenBleDevice
+    fun disconnectGatt(clearOtaFlag: Boolean = true) {
+        gattSessionController.disconnectGatt(clearOtaFlag)
     }
 
-    private fun getOrCreateAuthToken(): ByteArray =
-        ServicePreferences.getOrCreateAuthToken(this)
-
-    private fun computeDesiredBleScanMode(nowMs: Long = System.currentTimeMillis()): Int {
-        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null
-        val sampled = lastSampledFrame
-        val needsActiveUnprovisionedGattDiscovery =
-            devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE &&
-                sampled != null &&
-                !sampled.isProvisionedNormalMode &&
-                !sampled.isBtHomeV2 &&
-                !hasCompletedInitialGattDiscovery
-        val isRecentCompanionWake =
-            lastCompanionAppearedMs > 0L && (nowMs - lastCompanionAppearedMs) < COMPANION_WAKE_BOOST_WINDOW_MS
-        return chooseBleScanMode(
-            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
-            collectorState = stateMachine.currentState,
-            hasActiveGattOrOta = hasActiveGattOrOta,
-            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
-            isRecentCompanionWake = isRecentCompanionWake,
-            isExternalPowerConnected = isExternalPowerConnected,
-            batteryScanProfile = batteryScanProfile,
-            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty()
-        )
-    }
-
-    private fun computeDesiredIncludeFe95Filter(): Boolean {
-        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
-            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
-        return shouldIncludeFe95ScanFilter(
-            hasActiveGattOrOta = hasActiveGattOrOta,
-            collectorState = stateMachine.currentState,
-            keepAliveStrategy = devConfig.strategy,
-            isConfirmedPassiveBroadcast = isPassiveBroadcastConfirmed
-        )
-    }
-
-    private fun computeDesiredBleScanReportDelayMs(nowMs: Long = System.currentTimeMillis()): Long {
-        val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null ||
-            pendingOtaUrl != null || pendingWifiCredentials != null || pendingOneShotGattScript != null
-        val sampled = lastSampledFrame
-        val needsActiveUnprovisionedGattDiscovery =
-            devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE &&
-                sampled != null &&
-                !sampled.isProvisionedNormalMode &&
-                !sampled.isBtHomeV2 &&
-                !hasCompletedInitialGattDiscovery
-        val isRecentCompanionWake =
-            lastCompanionAppearedMs > 0L && (nowMs - lastCompanionAppearedMs) < COMPANION_WAKE_BOOST_WINDOW_MS
-        val msSinceLastUiUnbind = if (lastUiUnbindMs > 0L) {
-            (nowMs - lastUiUnbindMs).coerceAtLeast(0L)
-        } else {
-            BLE_BATCH_POST_UNBIND_GRACE_MS
-        }
-        return chooseBleScanReportDelayMs(
-            isOffloadedBatchingSupported = bluetoothAdapter?.isOffloadedScanBatchingSupported == true,
-            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
-            collectorState = stateMachine.currentState,
-            hasActiveGattOrOta = hasActiveGattOrOta,
-            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
-            isRecentCompanionWake = isRecentCompanionWake,
-            isExternalPowerConnected = isExternalPowerConnected,
-            batteryScanProfile = batteryScanProfile,
-            hasBoundUiClients = boundClientCount > 0 || listeners.isNotEmpty(),
-            msSinceLastUiUnbind = msSinceLastUiUnbind,
-            isConfirmedPassiveBroadcast = isPassiveBroadcastConfirmed
-        )
-    }
-
-    private fun syncBleScanModeIfNeeded(force: Boolean = false) {
-        if (!isScanning || isSleepingForAbsentCompanion) return
-        val nowMs = System.currentTimeMillis()
-        val desiredMode = computeDesiredBleScanMode(nowMs)
-        val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
-        val desiredReportDelayMs = computeDesiredBleScanReportDelayMs(nowMs)
-        if (desiredMode == activeScanMode &&
-            desiredIncludeFe95 == activeIncludeFe95Filter &&
-            desiredReportDelayMs == activeScanReportDelayMs
-        ) {
-            return
-        }
-        if (!force && (nowMs - lastScanStartMs) < MIN_SCAN_MODE_SWITCH_INTERVAL_MS) return
-        hwLogger.logEvent(
-            "BLE_SCAN_MODE_CHANGED",
-            mapOf(
-                "from_mode" to activeScanMode,
-                "to_mode" to desiredMode,
-                "from_fe95" to activeIncludeFe95Filter,
-                "to_fe95" to desiredIncludeFe95,
-                "from_report_delay_ms" to activeScanReportDelayMs,
-                "to_report_delay_ms" to desiredReportDelayMs,
-                "state" to stateMachine.currentState.name,
-                "external_power" to isExternalPowerConnected,
-                "battery_scan_profile" to batteryScanProfile.id
-            )
-        )
-        stopBleScan()
-        startBleScan()
-    }
-
-    @SuppressLint("MissingPermission")
     fun startBleScan() {
-        if (isSleepingForAbsentCompanion) return
-        if (!hasBluetoothScanPermission(this)) {
-            hwLogger.logEvent("BLE_SCAN_PERMISSION_DEFERRED", emptyMap())
-            return
-        }
-        val scanner = bleScanner ?: run {
-            bluetoothAdapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-            bluetoothAdapter?.bluetoothLeScanner?.also { bleScanner = it }
-        }
-        if (scanner == null) {
-            hwLogger.logEvent("BLE_SCAN_UNAVAILABLE", mapOf("adapter_enabled" to (bluetoothAdapter?.isEnabled == true)))
-            return
-        }
-
-        if (isScanning) return
-        try {
-            // Empirically (Pixel 6a, Android 17): an *unfiltered* scan is silently demoted by the OS
-            // ("BtScan.ScanManager: regularScanTimeout ... Moving unfiltered scan to opportunistic scan"),
-            // after which the app receives no results unless some other app happens to be scanning.
-            // Unfiltered scans also receive nothing while the screen is off. So in normal (strict) mode we
-            // always pass OR'ed hardware filters for the CGDN1's advertisement shapes, and adapt the scan
-            // duty cycle by collector state & power source (LOW_POWER when idle, BALANCED on battery
-            // during active monitoring, LOW_LATENCY on external power / broad discovery / active GATT).
-            val desiredMode = computeDesiredBleScanMode()
-            val desiredIncludeFe95 = computeDesiredIncludeFe95Filter()
-            val desiredReportDelayMs = computeDesiredBleScanReportDelayMs()
-            val settings = ScanSettings.Builder()
-                .setScanMode(desiredMode)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                .setReportDelay(desiredReportDelayMs)
-                .build()
-            val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters(desiredIncludeFe95) else emptyList()
-            scanner.startScan(filters, settings, bleScanCallback)
-            isScanning = true
-            activeScanMode = desiredMode
-            activeIncludeFe95Filter = desiredIncludeFe95
-            activeScanReportDelayMs = desiredReportDelayMs
-            lastScanStartMs = System.currentTimeMillis()
-            lastAnyScanResultMs = lastScanStartMs
-            hwLogger.logEvent(
-                "BLE_SCAN_STARTED",
-                mapOf(
-                    "strict_software_filter" to strictFdcdFilterEnabled,
-                    "hardware_filter_count" to filters.size,
-                    "include_fe95_filter" to desiredIncludeFe95,
-                    "scan_mode" to desiredMode,
-                    "report_delay_ms" to desiredReportDelayMs,
-                    "external_power" to isExternalPowerConnected,
-                    "battery_scan_profile" to batteryScanProfile.id
-                )
-            )
-        } catch (se: SecurityException) {
-            isScanning = false
-            activeScanMode = -1
-            activeScanReportDelayMs = 0L
-            hwLogger.logEvent("BLE_SCAN_SECURITY_ERROR", mapOf("error" to se.message))
-        } catch (e: Exception) {
-            isScanning = false
-            activeScanMode = -1
-            activeScanReportDelayMs = 0L
-            hwLogger.logEvent("BLE_SCAN_ERROR", mapOf("error" to e.message))
-        }
+        bleScanController.startBleScan()
     }
 
-    @SuppressLint("MissingPermission")
     fun stopBleScan(force: Boolean = false) {
-        if (!isScanning && !force) return
-        try {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                if (activeScanReportDelayMs > 0L) {
-                    runCatching { bleScanner?.flushPendingScanResults(bleScanCallback) }
-                }
-                bleScanner?.stopScan(bleScanCallback)
-            }
-        } catch (_: Exception) {
-        } finally {
-            isScanning = false
-            activeScanMode = -1
-            activeScanReportDelayMs = 0L
-        }
-    }
-
-    private fun extractServiceDataPayloads(record: android.bluetooth.le.ScanRecord): Pair<ByteArray?, ByteArray?> {
-        val rawServiceData = record.serviceData ?: return null to null
-        if (rawServiceData.isEmpty()) return null to null
-        val serviceDataByUuid = HashMap<String, ByteArray>(rawServiceData.size)
-        for ((parcelUuid, payload) in rawServiceData) {
-            if (payload != null) {
-                serviceDataByUuid[parcelUuid.uuid.toString()] = payload
-            }
-        }
-        val selected = QingpingBleParser.selectTelemetryServiceData(
-            serviceDataByUuid = serviceDataByUuid,
-            allowTestBeacons = acceptTestBeacons
-        ) ?: return null to null
-        return selected.qingpingServiceData to selected.btHomeV2ServiceData
-    }
-
-    private val bleScanCallback = object : ScanCallback() {
-        override fun onScanFailed(errorCode: Int) {
-            isScanning = false
-            activeScanMode = -1
-            activeScanReportDelayMs = 0L
-            hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
-            // SCAN_FAILED_ALREADY_STARTED = 1: unconditionally clear any stale registration before retrying
-            mainHandler.postDelayed({
-                stopBleScan(force = true)
-                if (!isSleepingForAbsentCompanion) {
-                    startBleScan()
-                }
-            }, 1_500L)
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val nowMs = System.currentTimeMillis()
-            lastAnyScanResultMs = nowMs
-            processScanResult(result, packetTimestampMs = nowMs)
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun onBatchScanResults(results: MutableList<ScanResult>) {
-            if (results.isEmpty()) return
-            val batchNowMs = System.currentTimeMillis()
-            lastAnyScanResultMs = batchNowMs
-            val nowElapsedNanos = SystemClock.elapsedRealtimeNanos()
-            val sorted = results.sortedBy { it.timestampNanos }
-            val lastEmittedKeyByMac = HashMap<String, Pair<ByteArray, Long>>()
-            for (result in sorted) {
-                val packetWallMs = reconstructBatchPacketWallTimeMs(
-                    batchReceivedWallMs = batchNowMs,
-                    nowElapsedNanos = nowElapsedNanos,
-                    resultTimestampNanos = result.timestampNanos
-                )
-                val record = result.scanRecord ?: continue
-                val (fdcdData, btHomeData) = extractServiceDataPayloads(record)
-                val payloadBytes = fdcdData ?: btHomeData
-                if (payloadBytes != null) {
-                    val mac = result.device?.address ?: "unknown"
-                    val prev = lastEmittedKeyByMac[mac]
-                    if (prev != null &&
-                        prev.first.contentEquals(payloadBytes) &&
-                        (packetWallMs - prev.second) < BLE_BATCH_DEDUP_WINDOW_MS
-                    ) {
-                        continue
-                    }
-                    lastEmittedKeyByMac[mac] = payloadBytes to packetWallMs
-                }
-                processScanResult(result, packetTimestampMs = packetWallMs)
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun processScanResult(result: ScanResult, packetTimestampMs: Long) {
-        val record = result.scanRecord ?: return
-        val (serviceData, btHomeServiceData) = extractServiceDataPayloads(record)
-
-            val devName = record.deviceName ?: result.device?.name ?: ""
-            val mac = result.device?.address ?: "unknown"
-            if (serviceData == null && btHomeServiceData == null) {
-                val nowMs = System.currentTimeMillis()
-                val lastLoggedMs = lastNonFdcdLogMsByMac[mac] ?: 0L
-                val fe95Entry = record.serviceData?.entries?.firstOrNull {
-                    it.key.uuid.toString().lowercase(Locale.US).startsWith("0000fe95")
-                }
-                val hasFe95ServiceData = fe95Entry != null
-                val fe95Header = QingpingBleParser.parseFe95Header(fe95Entry?.value)
-                val isQingpingNamed = hasFe95ServiceData ||
-                    devName.contains("Qingping", ignoreCase = true) ||
-                    devName.contains("ClearGrass", ignoreCase = true) ||
-                    devName.contains("Air Monitor", ignoreCase = true) ||
-                    devName.contains("CGDN1", ignoreCase = true)
-
-                if (fe95Header != null) {
-                    val prevCnt = lastFe95FrameCntByMac[mac]
-                    lastFe95FrameCntByMac[mac] = fe95Header.frameCounter
-                    // Exclude normal 8-bit uint8 wrap-around (246..255 -> 0..3)
-                    if (prevCnt != null && prevCnt in 5..245 && fe95Header.frameCounter <= 3) {
-                        hwLogger.logEvent(
-                            "BLE_FE95_FRAME_CNT_RESET",
-                            mapOf(
-                                "cfg_epoch" to devConfig.configEpoch,
-                                "mac" to mac,
-                                "prev_cnt" to prevCnt,
-                                "new_cnt" to fe95Header.frameCounter,
-                                "fe95_ctrl" to fe95Header.frameCtrlHex
-                            )
-                        )
-                    }
-                }
-
-                if (isQingpingNamed) {
-                    lastConnectableQingpingDevice = result.device
-                    lastSeenBleDevice = result.device
-                    lastMonitorHeardMs = nowMs
-                    lastRealBleHeardMs = nowMs
-                    val intervalMs = devConfig.intervalSec * 1000L
-                    val retryMs = devConfig.retryCooldownSec * 1000L
-                    val periodicDue = hasCompletedInitialGattDiscovery &&
-                        devConfig.triggerOnFe95Adv &&
-                        (nowMs - lastPeriodicGattPokeMs) >= intervalMs
-                    if (!isOtaUpgradeInFlight &&
-                        devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE &&
-                        lastSampledFrame?.isProvisionedNormalMode != true &&
-                        (!hasCompletedInitialGattDiscovery || periodicDue) &&
-                        activeGatt == null &&
-                        (nowMs - lastAutoGattAttemptMs) >= retryMs
-                    ) {
-                        lastAutoGattAttemptMs = nowMs
-                        mainHandler.post {
-                            connectGattInternal(result.device, disconnectAfterDiscovery = true)
-                        }
-                    }
-                }
-
-                // Always log named Qingping/ClearGrass devices once per 15s, or log every unique MAC once per 15s during bring-up
-                if (nowMs - lastLoggedMs >= 15_000L) {
-                    lastNonFdcdLogMsByMac[mac] = nowMs
-                    val isDevMode = hotUiPrefsCache.developerModeEnabled
-                    val shouldAppendUiLog = !strictFdcdFilterEnabled || isQingpingNamed
-                    if (isDevMode || shouldAppendUiLog) {
-                        val rawBytes = record.bytes ?: ByteArray(0)
-                        val rawHex = QingpingBleParser.toHexString(rawBytes)
-                        val serviceDataKeys = record.serviceData?.keys?.joinToString(",") { it.uuid.toString() } ?: ""
-                        if (isDevMode) {
-                            val serviceUuids = record.serviceUuids?.joinToString(",") { it.uuid.toString() } ?: ""
-                            val eventMap = LinkedHashMap<String, Any?>()
-                            eventMap["mac"] = mac
-                            eventMap["device_name"] = devName
-                            eventMap["rssi_dbm"] = result.rssi
-                            if (fe95Header != null) {
-                                eventMap["fe95_cnt"] = fe95Header.frameCounter
-                                eventMap["fe95_ctrl"] = fe95Header.frameCtrlHex
-                            }
-                            eventMap["service_uuids"] = serviceUuids
-                            eventMap["service_data_uuids"] = serviceDataKeys
-                            eventMap["raw_hex"] = rawHex
-                            hwLogger.logEvent("BLE_ADV_NON_FDCD", eventMap)
-                        }
-                        if (shouldAppendUiLog && (isDevMode || boundClientCount > 0 || listeners.isNotEmpty())) {
-                            mainHandler.post {
-                                val cntTag = fe95Header?.let { " cnt=${it.frameCounter}" } ?: ""
-                                appendRawFrameLog("NON-FDCD [$devName / $mac$cntTag] RSSI=${result.rssi} sd=[$serviceDataKeys]: $rawHex")
-                                notifyListeners()
-                            }
-                        }
-                    }
-                }
-                return
-            }
-
-            lastFdcdBleDevice = result.device
-            lastSeenBleDevice = result.device
-            val nowMs = System.currentTimeMillis()
-            val decoded = if (serviceData != null) {
-                QingpingBleParser.parseServiceData(serviceData, timestampMs = packetTimestampMs, rssiDbm = result.rssi)
-            } else {
-                QingpingBleParser.parseBtHomeV2ServiceData(
-                    btHomeServiceData!!,
-                    deviceAddress = mac,
-                    deviceName = devName,
-                    timestampMs = packetTimestampMs,
-                    rssiDbm = result.rssi
-                )
-            }
-            if (decoded == null) {
-                if (hotUiPrefsCache.developerModeEnabled) {
-                    val rawUnparsed = serviceData ?: btHomeServiceData ?: ByteArray(0)
-                    hwLogger.logEvent(
-                        "BLE_ADV_FDCD_UNPARSED",
-                        mapOf(
-                            "mac" to result.device.address,
-                            "rssi_dbm" to result.rssi,
-                            "raw_hex" to QingpingBleParser.toHexString(rawUnparsed)
-                        )
-                    )
-                }
-                return
-            }
-
-            if (!decoded.isShutdownZeroFrame) {
-                lastMonitorHeardMs = packetTimestampMs
-                lastRealBleHeardMs = nowMs
-                val gattTarget = resolveConnectableQingpingDevice()
-                val retryMs = devConfig.retryCooldownSec * 1000L
-                if (!isOtaUpgradeInFlight &&
-                    !decoded.isBtHomeV2 &&
-                    !decoded.isProvisionedNormalMode &&
-                    devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE &&
-                    !hasCompletedInitialGattDiscovery &&
-                    activeGatt == null &&
-                    gattTarget != null &&
-                    (nowMs - lastAutoGattAttemptMs) >= retryMs
-                ) {
-                    lastAutoGattAttemptMs = nowMs
-                    mainHandler.post {
-                        connectGattInternal(gattTarget, disconnectAfterDiscovery = true)
-                    }
-                }
-            }
-
-            val otaBleAddress = result.device?.address
-            val advertisedName = devName.takeIf { it.isNotBlank() }
-            mainHandler.post {
-                handleDecodedFrame(
-                    decoded = decoded,
-                    overTheAirBleAddress = otaBleAddress,
-                    advertisedDeviceName = advertisedName,
-                    isSyntheticDemo = false
-                )
-            }
+        bleScanController.stopBleScan(force)
     }
 
     private fun handleDecodedFrame(
@@ -1985,8 +1517,7 @@ class AqlCollectorService : Service() {
         if (decoded.isShutdownZeroFrame) {
             isPassiveBroadcastConfirmed = false
             prevDecodedFrameCtrl = decoded.frameControl
-            hasCompletedInitialGattDiscovery = false
-            lastMonitorHeardMs = 0L
+            gattSessionController.onShutdownZeroFrame()
             if (!isSyntheticDemo) {
                 lastRealBleHeardMs = 0L
             }
@@ -2003,7 +1534,7 @@ class AqlCollectorService : Service() {
                     "raw_hex" to decoded.rawHex
                 )
             )
-            syncBleScanModeIfNeeded()
+            bleScanController.syncBleScanModeIfNeeded()
             notifyListeners()
             return
         }
@@ -2014,14 +1545,11 @@ class AqlCollectorService : Service() {
         if (!decoded.isWarmupZeroCo2) {
             lastSampledFrame = decoded
         }
-        lastMonitorHeardMs = decoded.timestampMs
         lastInterPacketDeltaMs = assembled.interPacketDeltaMs
         val deltaMs = assembled.interPacketDeltaMs ?: -1L
-        if (lastWindowReset1101Ms == 0L || deltaMs >= 60_000L) {
-            lastWindowReset1101Ms = decoded.timestampMs
-        }
+        gattSessionController.onMonitorFrameAssembled(decoded.timestampMs, deltaMs)
 
-        val gapThresholdMs = maxOf(10_000L, activeScanReportDelayMs + 5_000L)
+        val gapThresholdMs = maxOf(10_000L, bleScanController.activeScanReportDelayMs + 5_000L)
         if (deltaMs >= gapThresholdMs) {
             hwLogger.logEvent(
                 "BLE_TELEMETRY_GAP",
@@ -2212,17 +1740,7 @@ class AqlCollectorService : Service() {
             lastPersistedExcursionEndId = exc.id
             activeExcursionId = exc.id
             pendingBlipCleanupAfterEpochSec = null
-            // If the monitor was already awake at Home under 0509_ONLY for >= 10 minutes before stepping out
-            // in Always 24m Reset mode, arm a 11 01 window reset so the trip starts with a fresh 30m timer.
-            val nowMs = System.currentTimeMillis()
-            if (devConfig.strategy == KeepAlivePayloadStrategy.TIME_SYNC_0509_PLUS_24M_1101 &&
-                lastSampledFrame?.isProvisionedNormalMode != true &&
-                lastWindowReset1101Ms > 0L &&
-                (nowMs - lastWindowReset1101Ms) >= 10L * 60_000L
-            ) {
-                lastWindowReset1101Ms = nowMs - 24L * 60_000L
-                lastPeriodicGattPokeMs = 0L
-            }
+            gattSessionController.onExcursionStarted(System.currentTimeMillis())
         } else if (transition.closedExcursion && activeExcursionId != null) {
             val closeEndSec = transition.closedExcursionEndEpochSec ?: nowEpochSec
             metadataDb.updateOngoingExcursionEnd(
@@ -2269,880 +1787,9 @@ class AqlCollectorService : Service() {
             idleOutOfRangeSinceMs = null
         }
 
-        // After a real signal gap (>90s since last GATT poke), re-arm initial GATT discovery so that
-        // when the CGDN1 is woken again (touchbar → Wi-Fi icon) we connect within its ~60s window.
-        if ((transition.currentState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE ||
-                transition.currentState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED) &&
-            activeGatt == null &&
-            (System.currentTimeMillis() - lastPeriodicGattPokeMs) > 90_000L
-        ) {
-            hasCompletedInitialGattDiscovery = false
-        }
-
-        manageGattMode(transition.effectiveBleMode)
-        syncBleScanModeIfNeeded()
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun manageGattMode(effectiveMode: BleCollectionMode) {
-        if (isOtaUpgradeInFlight) {
-            return
-        }
-        val nowMs = System.currentTimeMillis()
-        val dev = resolveConnectableQingpingDevice()
-        val lastHeardMs = maxOf(lastSampledFrame?.timestampMs ?: 0L, lastMonitorHeardMs)
-        // Keep trying for 11 minutes after the last advertisement so that if the 30-minute (1,797s)
-        // 0x0A broadcast ceiling pauses advertisements while the 10-minute (609.8s) post-GATT timer
-        // is still ticking on the ESP32, the 5s watchdog still initiates scheduled GATT pokes.
-        val monitorRecentlyHeard = lastHeardMs > 0L && (nowMs - lastHeardMs) <= 11 * 60 * 1000L
-        val intervalMs = devConfig.intervalSec * 1000L
-        val retryMs = devConfig.retryCooldownSec * 1000L
-
-        val isPassiveBroadcastActive = lastSampledFrame?.isBtHomeV2 == true ||
-            lastSampledFrame?.isProvisionedNormalMode == true
-        if (devConfig.strategy == KeepAlivePayloadStrategy.NONE_PASSIVE || isPassiveBroadcastActive) {
-            if (activeGatt != null && !isGattProbeInFlight) {
-                disconnectGatt()
-                gattStatusText = when {
-                    lastSampledFrame?.isBtHomeV2 == true -> "Passive (BTHome v2 Broadcast Active)"
-                    lastSampledFrame?.isProvisionedNormalMode == true -> "Passive (Provisioned 0x88 Broadcast Active)"
-                    else -> "Disconnected (Dev Strategy: NONE_PASSIVE)"
-                }
-            } else if (activeGatt == null && lastSampledFrame?.isProvisionedNormalMode == true &&
-                devConfig.strategy != KeepAlivePayloadStrategy.NONE_PASSIVE
-            ) {
-                gattStatusText = "Passive (Provisioned 0x88 Broadcast Active)"
-            }
-            return
-        }
-
-        // Periodic connect-write-disconnect keep-alive (runs both in STATIONARY_KNOWN_AP and
-        // IDLE_OUT_OF_RANGE as long as monitorRecentlyHeard is within the 11-minute post-GATT window).
-        if (dev != null &&
-            monitorRecentlyHeard &&
-            (nowMs - lastPeriodicGattPokeMs) >= intervalMs &&
-            (nowMs - lastAutoGattAttemptMs) >= retryMs &&
-            activeGatt == null
-        ) {
-            lastAutoGattAttemptMs = nowMs
-            connectGattInternal(dev, disconnectAfterDiscovery = true)
-        }
-    }
-
-    private fun cancelOtaWatchdog() {
-        otaInactivityTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        otaInactivityTimeoutRunnable = null
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun connectGattInternal(
-        device: BluetoothDevice,
-        disconnectAfterDiscovery: Boolean,
-        connectAttempt: Int = 1,
-        maxConnectAttempts: Int = 5,
-        explicitOtaUrl: String? = null,
-        explicitWifiCreds: Pair<String, String>? = null
-    ) {
-        val sessionOtaUrl = explicitOtaUrl ?: pendingOtaUrl.also { pendingOtaUrl = null }
-        val isOtaSession = sessionOtaUrl != null
-        val sessionWifiCreds = explicitWifiCreds ?: if (isOtaSession) {
-            null
-        } else {
-            pendingWifiCredentials.also { pendingWifiCredentials = null }
-        }
-        val isWifiSession = sessionWifiCreds != null
-        disconnectGatt(clearOtaFlag = !isOtaSession)
-        stopBleScan()
-        if (isOtaSession) {
-            isOtaUpgradeInFlight = true
-        }
-        val shouldAutoDisconnect = disconnectAfterDiscovery && !isOtaSession
-        val sessionId = ++gattSessionSeq
-        val sessionStartMs = System.currentTimeMillis()
-        val sessionCfg = devConfig
-        var connectedOk = false
-        var disconnectHandled = false
-        var servicesCount = 0
-        var summaryLogged = false
-        var otaFwChar: BluetoothGattCharacteristic? = null
-        val writesSent = mutableListOf<String>()
-        val notifiesRcvd = mutableListOf<String>()
-        val readsRcvd = mutableListOf<String>()
-
-        fun emitSessionSummary(disconnectStatus: Int) {
-            if (summaryLogged) return
-            summaryLogged = true
-            hwLogger.logEvent(
-                "GATT_SESSION_SUMMARY",
-                mapOf(
-                    "session_id" to sessionId,
-                    "cfg_epoch" to sessionCfg.configEpoch,
-                    "strategy" to sessionCfg.strategy.id,
-                    "is_ota" to isOtaSession,
-                    "mac" to device.address,
-                    "duration_ms" to (System.currentTimeMillis() - sessionStartMs),
-                    "connected_ok" to connectedOk,
-                    "services_cnt" to servicesCount,
-                    "disconnect_status" to disconnectStatus,
-                    "writes" to writesSent.joinToString(","),
-                    "notifies" to notifiesRcvd.joinToString(","),
-                    "reads_cnt" to readsRcvd.size
-                )
-            )
-        }
-
-        fun armOtaWatchdog(gatt: BluetoothGatt, timeoutMs: Long = 60_000L) {
-            cancelOtaWatchdog()
-            val runnable = Runnable {
-                if (activeGatt !== gatt || !isOtaUpgradeInFlight) return@Runnable
-                hwLogger.logEvent(
-                    "DEV_OTA_STATUS",
-                    mapOf(
-                        "session_id" to sessionId,
-                        "cfg_epoch" to sessionCfg.configEpoch,
-                        "state" to "timeout",
-                        "timeout_ms" to timeoutMs
-                    )
-                )
-                isOtaUpgradeInFlight = false
-                gattStatusText = "OTA #$sessionId timed out after ${timeoutMs / 1000L}s without 000E reply"
-                appendRawFrameLog(gattStatusText)
-                emitSessionSummary(0)
-                disconnectGatt(clearOtaFlag = true)
-                notifyListeners()
-            }
-            otaInactivityTimeoutRunnable = runnable
-            mainHandler.postDelayed(runnable, timeoutMs)
-        }
-
-        isGattProbeInFlight = true
-        lastAutoGattAttemptMs = sessionStartMs
-        gattStatusText = if (isOtaSession) {
-            "Connecting OTA #$sessionId to ${device.address}..."
-        } else {
-            "Connecting GATT #$sessionId (${sessionCfg.strategy.id}) to ${device.address}..."
-        }
-        notifyListeners()
-
-        activeGatt = device.connectGatt(
-            this,
-            false,
-            object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                    hwLogger.logEvent(
-                        "GATT_CONNECTION_STATE",
-                        mapOf(
-                            "session_id" to sessionId,
-                            "cfg_epoch" to sessionCfg.configEpoch,
-                            "mac" to device.address,
-                            "status" to status,
-                            "new_state" to newState
-                        )
-                    )
-                    mainHandler.post {
-                        if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            connectedOk = true
-                            gattStatusText = if (isOtaSession) {
-                                "Connected OTA #$sessionId (${device.address}) — Discovering services..."
-                            } else {
-                                "Connected GATT #$sessionId (${device.address}) — Discovering services..."
-                            }
-                            gatt.discoverServices()
-                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            if (disconnectHandled) return@post
-                            disconnectHandled = true
-                            cancelOtaWatchdog()
-                            val isExplicitSession = isOtaSession || isWifiSession || pendingOneShotGattScript != null
-                            if (!connectedOk && isExplicitSession && connectAttempt < maxConnectAttempts) {
-                                emitSessionSummary(status)
-                                isGattProbeInFlight = false
-                                if (activeGatt === gatt) {
-                                    activeGatt?.close()
-                                    activeGatt = null
-                                } else {
-                                    gatt.close()
-                                }
-                                gattStatusText = "BLE connect status=$status (attempt $connectAttempt/$maxConnectAttempts); retrying in 1.5s..."
-                                appendRawFrameLog(gattStatusText)
-                                notifyListeners()
-                                mainHandler.postDelayed({
-                                    connectGattInternal(
-                                        device = device,
-                                        disconnectAfterDiscovery = disconnectAfterDiscovery,
-                                        connectAttempt = connectAttempt + 1,
-                                        maxConnectAttempts = maxConnectAttempts,
-                                        explicitOtaUrl = sessionOtaUrl,
-                                        explicitWifiCreds = sessionWifiCreds
-                                    )
-                                }, 1_500L)
-                                return@post
-                            }
-                            if (isOtaSession) {
-                                if (isOtaUpgradeInFlight) {
-                                    hwLogger.logEvent(
-                                        "DEV_OTA_STATUS",
-                                        mapOf(
-                                            "session_id" to sessionId,
-                                            "cfg_epoch" to sessionCfg.configEpoch,
-                                            "state" to "disconnected",
-                                            "status" to status
-                                        )
-                                    )
-                                }
-                                isOtaUpgradeInFlight = false
-                            }
-                            emitSessionSummary(status)
-                            gattStatusText = "GATT #$sessionId Disconnected (status=$status, strategy=${sessionCfg.strategy.id})"
-                            isGattProbeInFlight = false
-                            if (activeGatt === gatt) {
-                                activeGatt?.close()
-                                activeGatt = null
-                            } else {
-                                gatt.close()
-                            }
-                            if (!isSleepingForAbsentCompanion) {
-                                startBleScan()
-                            }
-                        }
-                        notifyListeners()
-                    }
-                }
-
-                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                    val summary = mutableListOf<String>()
-                    val gattOpsQueue = ArrayDeque<() -> Unit>()
-                    servicesCount = gatt.services.size
-
-                    for (svc in gatt.services) {
-                        val isQingpingCustom = svc.uuid.toString().equals(QingpingBleParser.QINGPING_GATT_SERVICE_UUID, ignoreCase = true)
-                        val tag = if (isQingpingCustom) " [QINGPING CUSTOM]" else ""
-                        summary.add("Service: ${svc.uuid}$tag")
-                        for (ch in svc.characteristics) {
-                            val descStr = ch.descriptors.joinToString(",") { it.uuid.toString() }
-                            summary.add("  └─ Char: ${ch.uuid} (props=0x${Integer.toHexString(ch.properties)}, descs=[$descStr])")
-                        }
-                    }
-
-                    fun findFwRevisionChar(): BluetoothGattCharacteristic? =
-                        gatt.services
-                            .asSequence()
-                            .flatMap { it.characteristics.asSequence() }
-                            .firstOrNull {
-                                it.uuid.toString().startsWith("00002a26", ignoreCase = true) &&
-                                    (it.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0
-                            }
-
-                    fun queueCharRead(ch: BluetoothGattCharacteristic?) {
-                        if (ch == null) return
-                        gattOpsQueue.add {
-                            try {
-                                gatt.readCharacteristic(ch)
-                            } catch (_: Exception) {
-                            }
-                        }
-                    }
-
-                    if (!hasCompletedInitialGattDiscovery &&
-                        !isOtaSession &&
-                        !isWifiSession
-                    ) {
-                        for (svc in gatt.services) {
-                            val isQingpingCustom = svc.uuid.toString().equals(QingpingBleParser.QINGPING_GATT_SERVICE_UUID, ignoreCase = true)
-                            if (!isQingpingCustom) {
-                                for (ch in svc.characteristics) {
-                                    if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
-                                        queueCharRead(ch)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val qingpingSvc = gatt.services.firstOrNull {
-                        it.uuid.toString().equals(QingpingBleParser.QINGPING_GATT_SERVICE_UUID, ignoreCase = true)
-                    }
-                    val oneShotScript = pendingOneShotGattScript.also {
-                        if (!isOtaSession && !isWifiSession) {
-                            pendingOneShotGattScript = null
-                        }
-                    }
-
-                    fun findCustomChar(vararg prefixes: String): BluetoothGattCharacteristic? {
-                        val svc = qingpingSvc ?: return null
-                        return svc.characteristics.firstOrNull { ch ->
-                            val u = ch.uuid.toString().lowercase(Locale.US)
-                            prefixes.any { p -> u.startsWith(p) }
-                        }
-                    }
-
-                    fun resolveWriteType(ch: BluetoothGattCharacteristic): Int {
-                        return if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                        } else {
-                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                        }
-                    }
-
-                    fun queueCccdEnable(ch: BluetoothGattCharacteristic?) {
-                        if (ch == null) return
-                        gattOpsQueue.add {
-                            try {
-                                gatt.setCharacteristicNotification(ch, true)
-                                val cccd = ch.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-                                if (cccd != null) {
-                                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                                }
-                            } catch (_: Exception) {
-                            }
-                        }
-                    }
-
-                    fun queueCharWrite(
-                        ch: BluetoothGattCharacteristic?,
-                        payload: ByteArray,
-                        stepLabel: String,
-                        summaryLabel: String = QingpingBleParser.toHexString(payload),
-                        redactPayload: Boolean = false,
-                        onAfterWrite: (() -> Unit)? = null
-                    ) {
-                        if (ch == null) return
-                        val writeType = resolveWriteType(ch)
-                        gattOpsQueue.add {
-                            try {
-                                val loggedHex = if (redactPayload) "<redacted>" else QingpingBleParser.toHexString(payload)
-                                val rc = gatt.writeCharacteristic(ch, payload, writeType)
-                                writesSent.add(summaryLabel)
-                                hwLogger.logEvent(
-                                    "GATT_CHAR_WRITE",
-                                    mapOf(
-                                        "session_id" to sessionId,
-                                        "mac" to device.address,
-                                        "char_uuid" to ch.uuid.toString(),
-                                        "step" to stepLabel,
-                                        "payload_hex" to loggedHex,
-                                        "rc" to rc
-                                    )
-                                )
-                                onAfterWrite?.invoke()
-                            } catch (_: Exception) {
-                            }
-                        }
-                    }
-
-                    fun queuePairBChunks(
-                        writeCharB: BluetoothGattCharacteristic?,
-                        chunks: List<ByteArray>,
-                        stepPrefix: String,
-                        summaryPrefix: String,
-                        redactPayload: Boolean = false,
-                        onLastChunkWritten: (() -> Unit)? = null
-                    ) {
-                        chunks.forEachIndexed { idx, chunk ->
-                            val isLast = (idx == chunks.lastIndex)
-                            val chunkSummary = if (redactPayload) {
-                                "$summaryPrefix[$idx]:<redacted>"
-                            } else {
-                                "$summaryPrefix[$idx]:${QingpingBleParser.toHexString(chunk)}"
-                            }
-                            queueCharWrite(
-                                writeCharB,
-                                chunk,
-                                "${stepPrefix}_c$idx",
-                                chunkSummary,
-                                redactPayload = redactPayload,
-                                onAfterWrite = if (isLast) onLastChunkWritten else null
-                            )
-                        }
-                    }
-
-                    fun buildEpochTimeSyncCmd(): ByteArray {
-                        val epochSec = (System.currentTimeMillis() / 1000L).toInt()
-                        return byteArrayOf(
-                            0x05.toByte(),
-                            0x09.toByte(),
-                            (epochSec and 0xFF).toByte(),
-                            ((epochSec ushr 8) and 0xFF).toByte(),
-                            ((epochSec ushr 16) and 0xFF).toByte(),
-                            ((epochSec ushr 24) and 0xFF).toByte()
-                        )
-                    }
-
-                    fun buildAuthCmd(subCmd: Int, token: ByteArray): ByteArray = ByteArray(18).apply {
-                        this[0] = 0x11.toByte()
-                        this[1] = (subCmd and 0xFF).toByte()
-                        System.arraycopy(token, 0, this, 2, 16)
-                    }
-
-                    var setupError = false
-                    try {
-                        val writeCharA = findCustomChar("00000001", "22210001")
-                        val notifyCharA = findCustomChar("00000002", "22210002")
-                        val writeCharB = findCustomChar("0000000d", "0000000f")
-                        val notifyCharB = findCustomChar("0000000e", "00000010")
-                        val writeCharC = findCustomChar("00000017")
-                        val notifyCharC = findCustomChar("00000018")
-                        otaFwChar = findFwRevisionChar()
-
-                        if (isOtaSession) {
-                            // Pair A 11 02 (without 11 01) unlocks Pair B on a provisioned monitor without knocking 0x88 -> 0x0A.
-                            check(qingpingSvc != null && writeCharB != null) {
-                                "Missing Pair B write characteristic (000D) for OTA"
-                            }
-                            val authToken = getOrCreateAuthToken()
-                            queueCharRead(otaFwChar)
-                            queueCccdEnable(notifyCharA)
-                            queueCccdEnable(notifyCharB)
-                            if (writeCharA != null) {
-                                queueCharWrite(writeCharA, buildAuthCmd(0x02, authToken), "ota_a_1102", "a:1102")
-                                repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            }
-                            queueCharWrite(writeCharB, byteArrayOf(0x01, 0x08), "ota_b_0108", "b:0108")
-                            repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            val otaChunks = QingpingBleParser.encodePairBOtaUpgradeChunks(sessionOtaUrl!!)
-                            queuePairBChunks(writeCharB, otaChunks, "ota_b_cmd3", "b_ota") {
-                                gattStatusText = "OTA #$sessionId URL sent (${otaChunks.size} chunks); awaiting 000E replies (60s timeout for flash erase)..."
-                                appendRawFrameLog(gattStatusText)
-                                armOtaWatchdog(gatt, 60_000L)
-                                notifyListeners()
-                            }
-                        } else if (sessionWifiCreds != null) {
-                            check(qingpingSvc != null && writeCharA != null && writeCharB != null) {
-                                "Missing Pair A/Pair B characteristics for Wi-Fi configuration"
-                            }
-                            val authToken = getOrCreateAuthToken()
-                            queueCccdEnable(notifyCharA)
-                            queueCccdEnable(notifyCharB)
-                            queueCharWrite(writeCharA, buildAuthCmd(0x01, authToken), "wifi_a_1101", "a:1101") {
-                                lastWindowReset1101Ms = System.currentTimeMillis()
-                            }
-                            repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            queueCharWrite(writeCharA, buildAuthCmd(0x02, authToken), "wifi_a_1102", "a:1102")
-                            repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            queueCharWrite(writeCharA, buildEpochTimeSyncCmd(), "wifi_a_0509", "a:0509")
-                            repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            queueCharWrite(writeCharB, byteArrayOf(0x01, 0x08), "wifi_b_0108", "b:0108")
-                            repeat(2) { gattOpsQueue.add { /* wait tick */ } }
-                            queueCharWrite(writeCharB, byteArrayOf(0x01, 0x07), "wifi_b_0107", "b:0107")
-                            repeat(25) { gattOpsQueue.add { /* await AP scan (~8s) */ } }
-                            val wifiChunks = QingpingBleParser.encodePairBWifiCredentialsChunks(
-                                sessionWifiCreds.first,
-                                sessionWifiCreds.second
-                            )
-                            queuePairBChunks(
-                                writeCharB,
-                                wifiChunks,
-                                "wifi_b_creds",
-                                "b_wifi",
-                                redactPayload = true
-                            )
-                            repeat(62) { gattOpsQueue.add { /* await Wi-Fi assoc (~20s) */ } }
-                            val histStdBytes = QingpingBleParser.fromHexString(
-                                QingpingBleParser.QINGPING_PAIR_B_STANDARD_HISTORY_TYPE_HEX
-                            )
-                            queueCharWrite(
-                                writeCharB,
-                                histStdBytes,
-                                "wifi_b_hist_std",
-                                "b_hist_std:${QingpingBleParser.QINGPING_PAIR_B_STANDARD_HISTORY_TYPE_HEX}"
-                            )
-                            repeat(3) { gattOpsQueue.add { /* wait tick */ } }
-                            val mqttChunks = QingpingBleParser.encodePairBMqttServerChunks(
-                                QingpingBleParser.QINGPING_OFFLINE_PROVISION_MQTT_SPEC
-                            )
-                            queuePairBChunks(writeCharB, mqttChunks, "wifi_b_mqtt", "b_mqtt")
-                            repeat(12) { gattOpsQueue.add { /* await 0x88 commit (~3.8s) */ } }
-                        } else if (qingpingSvc != null && oneShotScript != null) {
-                            val steps = oneShotScript.split(';').map { it.trim() }.filter { it.isNotEmpty() }
-                            val usesPairB = steps.any {
-                                it.startsWith("b:", ignoreCase = true) ||
-                                    it.startsWith("b_ltv:", ignoreCase = true) ||
-                                    it.startsWith("b_wifi:", ignoreCase = true) ||
-                                    it.startsWith("b_mqtt:", ignoreCase = true) ||
-                                    it.startsWith("b_ota:", ignoreCase = true) ||
-                                    it.equals("b_hist_std", ignoreCase = true)
-                            }
-                            val usesPairC = steps.any { it.startsWith("c:", ignoreCase = true) }
-                            queueCccdEnable(notifyCharA)
-                            if (usesPairB) queueCccdEnable(notifyCharB)
-                            if (usesPairC) queueCccdEnable(notifyCharC)
-
-                            val authToken = getOrCreateAuthToken()
-                            for (rawStep in steps) {
-                                val stepLower = rawStep.lowercase(Locale.US)
-                                when {
-                                    stepLower == "a:1101" -> {
-                                        queueCharWrite(writeCharA, buildAuthCmd(0x01, authToken), "script_a_1101", "a:1101") {
-                                            lastWindowReset1101Ms = System.currentTimeMillis()
-                                        }
-                                    }
-                                    stepLower == "a:1102" -> {
-                                        queueCharWrite(writeCharA, buildAuthCmd(0x02, authToken), "script_a_1102", "a:1102")
-                                    }
-                                    stepLower == "a:0509" -> {
-                                        queueCharWrite(writeCharA, buildEpochTimeSyncCmd(), "script_a_0509", "a:0509")
-                                    }
-                                    stepLower.startsWith("a:") -> {
-                                        val bytes = QingpingBleParser.fromHexString(rawStep.substring(2).trim())
-                                        queueCharWrite(writeCharA, bytes, "script_a_hex", "a:${QingpingBleParser.toHexString(bytes)}")
-                                    }
-                                    stepLower.startsWith("b:") -> {
-                                        val bytes = QingpingBleParser.fromHexString(rawStep.substring(2).trim())
-                                        queueCharWrite(writeCharB, bytes, "script_b_hex", "b:${QingpingBleParser.toHexString(bytes)}")
-                                    }
-                                    stepLower.startsWith("c:") -> {
-                                        val bytes = QingpingBleParser.fromHexString(rawStep.substring(2).trim())
-                                        queueCharWrite(writeCharC, bytes, "script_c_hex", "c:${QingpingBleParser.toHexString(bytes)}")
-                                    }
-                                    stepLower.startsWith("b_ltv:") -> {
-                                        val rest = rawStep.substring(6)
-                                        val colonIdx = rest.indexOf(':')
-                                        if (colonIdx > 0) {
-                                            val typeInt = rest.substring(0, colonIdx).trim().toIntOrNull()
-                                            val asciiPayload = rest.substring(colonIdx + 1)
-                                            if (typeInt != null) {
-                                                val chunks = QingpingBleParser.encodeGattLtvChunks(
-                                                    type = typeInt,
-                                                    payload = asciiPayload.toByteArray(Charsets.UTF_8)
-                                                )
-                                                queuePairBChunks(writeCharB, chunks, "script_b_ltv_${typeInt}", "b_ltv:$typeInt")
-                                            }
-                                        }
-                                    }
-                                    stepLower.startsWith("b_wifi:") -> {
-                                        val rest = rawStep.substring(7)
-                                        val colonIdx = rest.indexOf(':')
-                                        if (colonIdx >= 0) {
-                                            val chunks = QingpingBleParser.encodePairBWifiCredentialsChunks(
-                                                rest.substring(0, colonIdx),
-                                                rest.substring(colonIdx + 1)
-                                            )
-                                            queuePairBChunks(writeCharB, chunks, "script_b_wifi", "b_wifi", redactPayload = true)
-                                        }
-                                    }
-                                    stepLower == "b_hist_std" -> {
-                                        val bytes = QingpingBleParser.fromHexString(
-                                            QingpingBleParser.QINGPING_PAIR_B_STANDARD_HISTORY_TYPE_HEX
-                                        )
-                                        queueCharWrite(
-                                            writeCharB,
-                                            bytes,
-                                            "script_b_hist_std",
-                                            "b_hist_std:${QingpingBleParser.QINGPING_PAIR_B_STANDARD_HISTORY_TYPE_HEX}"
-                                        )
-                                    }
-                                    stepLower.startsWith("b_mqtt:") -> {
-                                        val chunks = QingpingBleParser.encodePairBMqttServerChunks(rawStep.substring(7))
-                                        queuePairBChunks(writeCharB, chunks, "script_b_mqtt", "b_mqtt")
-                                    }
-                                    stepLower.startsWith("b_ota:") -> {
-                                        val otaUrl = rawStep.substring(6).trim()
-                                        if (otaUrl.isNotEmpty()) {
-                                            val chunks = QingpingBleParser.encodePairBOtaUpgradeChunks(otaUrl)
-                                            queuePairBChunks(writeCharB, chunks, "script_b_ota", "b_ota")
-                                        }
-                                    }
-                                    stepLower.startsWith("wait:") -> {
-                                        val waitMs = rawStep.substring(5).trim().toLongOrNull() ?: 320L
-                                        val ticks = (waitMs / 320L).coerceAtLeast(1L).toInt()
-                                        repeat(ticks) {
-                                            gattOpsQueue.add { /* script wait tick */ }
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (qingpingSvc != null && sessionCfg.strategy == KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP) {
-                            if (lastSampledFrame?.isProvisionedNormalMode != true && writeCharA != null) {
-                                val authToken = getOrCreateAuthToken()
-                                queueCccdEnable(notifyCharA)
-                                queueCccdEnable(notifyCharB)
-                                queueCharWrite(writeCharA, buildAuthCmd(0x01, authToken), "auto_offline_1101", "1101") {
-                                    lastWindowReset1101Ms = System.currentTimeMillis()
-                                }
-                                queueCharWrite(writeCharA, buildAuthCmd(0x02, authToken), "auto_offline_1102", "1102")
-                                queueCharWrite(writeCharA, buildEpochTimeSyncCmd(), "auto_offline_0509")
-                                if (writeCharB != null) {
-                                    queueCharWrite(writeCharB, byteArrayOf(0x01, 0x08), "auto_offline_b_0108", "b:0108")
-                                    val mqttChunks = QingpingBleParser.encodePairBMqttServerChunks(
-                                        QingpingBleParser.QINGPING_OFFLINE_PROVISION_MQTT_SPEC
-                                    )
-                                    queuePairBChunks(writeCharB, mqttChunks, "auto_offline_b_mqtt", "b_mqtt")
-                                    // Wait ~3.8s (+800ms drain tail = ~4.6s) for 04 FF 02 00 00 ACK & 0x8A->0x88 transition
-                                    repeat(12) {
-                                        gattOpsQueue.add { /* await 0x88 transition tick */ }
-                                    }
-                                }
-                            }
-                        } else if (qingpingSvc != null) {
-                            val allow24m1101 = sessionCfg.strategy == KeepAlivePayloadStrategy.TIME_SYNC_0509_PLUS_24M_1101
-                            val due24m1101 = allow24m1101 &&
-                                lastWindowReset1101Ms > 0L &&
-                                (System.currentTimeMillis() - lastWindowReset1101Ms) >= 24L * 60_000L
-                            val shouldSend1101 = due24m1101
-                            val shouldSend1102 = shouldSend1101
-                            val shouldSend0509 = shouldSend1101 ||
-                                sessionCfg.strategy == KeepAlivePayloadStrategy.TIME_SYNC_0509 ||
-                                sessionCfg.strategy == KeepAlivePayloadStrategy.TIME_SYNC_0509_PLUS_24M_1101
-                            if ((shouldSend1101 || shouldSend1102 || shouldSend0509) && writeCharA != null) {
-                                queueCccdEnable(notifyCharA)
-                                val authToken = getOrCreateAuthToken()
-                                if (shouldSend1101) {
-                                    queueCharWrite(writeCharA, buildAuthCmd(0x01, authToken), "periodic_24m_bond_1101", "1101") {
-                                        lastWindowReset1101Ms = System.currentTimeMillis()
-                                    }
-                                }
-                                if (shouldSend1102) {
-                                    queueCharWrite(writeCharA, buildAuthCmd(0x02, authToken), "auth_confirm_1102", "1102")
-                                }
-                                if (shouldSend0509) {
-                                    queueCharWrite(writeCharA, buildEpochTimeSyncCmd(), "rtc_time_sync_0509")
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        setupError = true
-                        val errMsg = e.message ?: e.javaClass.simpleName
-                        hwLogger.logEvent(
-                            "DEV_GATT_SCRIPT_ERROR",
-                            mapOf(
-                                "session_id" to sessionId,
-                                "cfg_epoch" to sessionCfg.configEpoch,
-                                "is_ota" to isOtaSession,
-                                "error" to errMsg
-                            )
-                        )
-                        if (isOtaSession) {
-                            hwLogger.logEvent(
-                                "DEV_OTA_STATUS",
-                                mapOf(
-                                    "session_id" to sessionId,
-                                    "cfg_epoch" to sessionCfg.configEpoch,
-                                    "state" to "error",
-                                    "error" to errMsg
-                                )
-                            )
-                            isOtaUpgradeInFlight = false
-                        }
-                        mainHandler.post {
-                            gattStatusText = "GATT #$sessionId setup error: $errMsg"
-                            appendRawFrameLog(gattStatusText)
-                            emitSessionSummary(status)
-                            disconnectGatt(clearOtaFlag = true)
-                            notifyListeners()
-                        }
-                    }
-
-                    hwLogger.logEvent(
-                        "GATT_SERVICES_DISCOVERED",
-                        mapOf(
-                            "session_id" to sessionId,
-                            "cfg_epoch" to sessionCfg.configEpoch,
-                            "mac" to device.address,
-                            "status" to status,
-                            "services_count" to gatt.services.size
-                        )
-                    )
-                    if (setupError) {
-                        return
-                    }
-                    if (status == BluetoothGatt.GATT_SUCCESS && gatt.services.isNotEmpty()) {
-                        hasCompletedInitialGattDiscovery = true
-                        lastPeriodicGattPokeMs = System.currentTimeMillis()
-                    }
-
-                    val drainRunnable = object : Runnable {
-                        override fun run() {
-                            if (activeGatt !== gatt) return
-                            val nextOp = gattOpsQueue.pollFirst()
-                            if (nextOp != null) {
-                                nextOp.invoke()
-                                mainHandler.postDelayed(this, 320L)
-                            } else if (shouldAutoDisconnect) {
-                                mainHandler.postDelayed({
-                                    if (activeGatt === gatt) {
-                                        lastPeriodicGattPokeMs = System.currentTimeMillis()
-                                        isGattProbeInFlight = false
-                                        emitSessionSummary(0)
-                                        gattStatusText = "GATT #$sessionId Keep-Alive Complete (${sessionCfg.strategy.id})"
-                                        disconnectGatt()
-                                        notifyListeners()
-                                    }
-                                }, 800L)
-                            } else {
-                                lastPeriodicGattPokeMs = System.currentTimeMillis()
-                                if (!isOtaSession) {
-                                    isGattProbeInFlight = false
-                                    gattStatusText = "GATT #$sessionId Held Open (${sessionCfg.strategy.id})"
-                                }
-                                notifyListeners()
-                            }
-                        }
-                    }
-
-                    mainHandler.post {
-                        if (!isSleepingForAbsentCompanion) {
-                            startBleScan()
-                        }
-                        gattServicesLog.clear()
-                        gattServicesLog.addAll(summary)
-                        gattStatusText = if (isOtaSession) {
-                            "OTA #$sessionId: queuing ${gattOpsQueue.size} ops..."
-                        } else {
-                            "GATT #$sessionId (${sessionCfg.strategy.id}): running ${gattOpsQueue.size} ops..."
-                        }
-                        notifyListeners()
-                        mainHandler.postDelayed(drainRunnable, 150L)
-                    }
-                }
-
-                override fun onCharacteristicRead(
-                    gatt: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    value: ByteArray,
-                    status: Int
-                ) {
-                    val hex = QingpingBleParser.toHexString(value)
-                    val ascii = value.map { b ->
-                        val c = b.toInt() and 0xFF
-                        if (c in 32..126) c.toChar() else '.'
-                    }.joinToString("")
-                    readsRcvd.add("${characteristic.uuid.toString().take(8)}:$ascii")
-                    hwLogger.logEvent(
-                        "GATT_CHAR_READ",
-                        mapOf(
-                            "session_id" to sessionId,
-                            "mac" to device.address,
-                            "char_uuid" to characteristic.uuid.toString(),
-                            "status" to status,
-                            "raw_hex" to hex,
-                            "ascii" to ascii
-                        )
-                    )
-                    mainHandler.post {
-                        appendRawFrameLog("GATT READ [${characteristic.uuid.toString().take(8)}]: $hex ($ascii)")
-                        notifyListeners()
-                    }
-                }
-
-                override fun onCharacteristicChanged(
-                    gatt: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    value: ByteArray
-                ) {
-                    val hex = QingpingBleParser.toHexString(value)
-                    val charPrefix = characteristic.uuid.toString().substring(4, 8).lowercase(Locale.US)
-                    notifiesRcvd.add("$charPrefix:$hex")
-                    hwLogger.logEvent(
-                        "GATT_CHAR_NOTIFY",
-                        mapOf(
-                            "session_id" to sessionId,
-                            "mac" to device.address,
-                            "char_uuid" to characteristic.uuid.toString(),
-                            "raw_hex" to hex
-                        )
-                    )
-                    val wifiAssocConnected = if (charPrefix == "000e" &&
-                        value.size >= 3 &&
-                        (value[0].toInt() and 0xFF) == 0x02 &&
-                        (value[1].toInt() and 0xFF) == 0x01
-                    ) {
-                        (value[2].toInt() and 0xFF) == 0x01
-                    } else {
-                        null
-                    }
-                    val otaStatus = if (isOtaSession && charPrefix == "000e") {
-                        QingpingBleParser.parsePairBOtaNotify(value)
-                    } else {
-                        null
-                    }
-                    mainHandler.post {
-                        appendRawFrameLog("GATT NOTIFY [${characteristic.uuid.toString().take(8)}]: $hex")
-                        if (wifiAssocConnected != null && activeGatt === gatt) {
-                            hwLogger.logEvent(
-                                "DEV_WIFI_CONFIG_STATUS",
-                                mapOf(
-                                    "session_id" to sessionId,
-                                    "cfg_epoch" to sessionCfg.configEpoch,
-                                    "connected" to wifiAssocConnected,
-                                    "raw_hex" to hex
-                                )
-                            )
-                            gattStatusText = if (wifiAssocConnected) {
-                                "Wi-Fi config #$sessionId: associated & DHCP OK ($hex)"
-                            } else {
-                                "Wi-Fi config #$sessionId: association failed ($hex)"
-                            }
-                        }
-                        if (otaStatus != null && activeGatt === gatt) {
-                            val rejectDetail = if (otaStatus.state == "rejected") {
-                                QingpingBleParser.describePairBOtaRejectCode(otaStatus.rawValue)
-                            } else {
-                                null
-                            }
-                            val statusFields = LinkedHashMap<String, Any?>()
-                            statusFields["session_id"] = sessionId
-                            statusFields["cfg_epoch"] = sessionCfg.configEpoch
-                            statusFields["state"] = otaStatus.state
-                            statusFields["raw_val"] = otaStatus.rawValue
-                            statusFields["progress_pct"] = otaStatus.progressPct
-                            statusFields["raw_hex"] = hex
-                            if (rejectDetail != null) {
-                                statusFields["error_detail"] = rejectDetail
-                            }
-                            hwLogger.logEvent("DEV_OTA_STATUS", statusFields)
-                            when (otaStatus.state) {
-                                "progress" -> {
-                                    armOtaWatchdog(gatt, 60_000L)
-                                    gattStatusText = "OTA #$sessionId in progress: ${otaStatus.progressPct}%"
-                                }
-                                "rejected" -> {
-                                    cancelOtaWatchdog()
-                                    isOtaUpgradeInFlight = false
-                                    gattStatusText = "OTA #$sessionId rejected: $rejectDetail"
-                                    emitSessionSummary(0)
-                                    disconnectGatt(clearOtaFlag = true)
-                                }
-                                "complete" -> {
-                                    cancelOtaWatchdog()
-                                    isOtaUpgradeInFlight = false
-                                    gattStatusText = "OTA #$sessionId complete (${otaStatus.progressPct}%); reading FW / awaiting reboot"
-                                    otaFwChar?.let { ch ->
-                                        try {
-                                            gatt.readCharacteristic(ch)
-                                        } catch (_: Exception) {
-                                        }
-                                    }
-                                    mainHandler.postDelayed({
-                                        if (activeGatt === gatt) {
-                                            emitSessionSummary(0)
-                                            disconnectGatt(clearOtaFlag = true)
-                                            notifyListeners()
-                                        }
-                                    }, 2_000L)
-                                }
-                            }
-                        }
-                        notifyListeners()
-                    }
-                }
-            },
-            BluetoothDevice.TRANSPORT_LE
-        )
-    }
-
-    @SuppressLint("MissingPermission")
-    fun disconnectGatt(clearOtaFlag: Boolean = true) {
-        cancelOtaWatchdog()
-        if (clearOtaFlag) {
-            isOtaUpgradeInFlight = false
-        }
-        try {
-            activeGatt?.disconnect()
-            activeGatt?.close()
-        } catch (_: Exception) {
-        } finally {
-            isGattProbeInFlight = false
-            activeGatt = null
-        }
+        gattSessionController.onSignalGapCheck(transition.currentState, System.currentTimeMillis())
+        gattSessionController.manageGattMode(transition.effectiveBleMode)
+        bleScanController.syncBleScanModeIfNeeded()
     }
 
     fun refreshStepSensorRegistration() {
@@ -3382,8 +2029,8 @@ class AqlCollectorService : Service() {
             currentSpeedMps = movementCollector.latestSpeedMps,
             currentSpeedSource = movementCollector.latestSpeedSource,
             currentGpsAccuracyM = movementCollector.latestGpsAccuracyM,
-            gattConnectionStatus = gattStatusText,
-            gattDiscoveredServicesLog = gattServicesLog.toList(),
+            gattConnectionStatus = gattSessionController.gattStatusText,
+            gattDiscoveredServicesLog = gattSessionController.getGattDiscoveredServicesSnapshot(),
             recentRawFramesLog = rawFrameHistory.toList(),
             isPendingWifiLossDebounce = stateMachine.isPendingWifiLossDebounce,
             hasLocationForegroundCapability = hasLocationForegroundCapability,
@@ -3694,37 +2341,28 @@ class AqlCollectorService : Service() {
             isExternalPowerConnected: Boolean = false,
             batteryScanProfile: BatteryScanProfile = BatteryScanProfile.BALANCED,
             hasBoundUiClients: Boolean = false
-        ): Int {
-            if (!strictFdcdFilterEnabled || hasActiveGattOrOta || needsActiveUnprovisionedGattDiscovery) {
-                return ScanSettings.SCAN_MODE_LOW_LATENCY
-            }
-            if (collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE &&
-                !isRecentCompanionWake
-            ) {
-                return ScanSettings.SCAN_MODE_LOW_POWER
-            }
-            if (isExternalPowerConnected || batteryScanProfile == BatteryScanProfile.MAX_SAMPLES) {
-                return ScanSettings.SCAN_MODE_LOW_LATENCY
-            }
-            if (batteryScanProfile == BatteryScanProfile.BATTERY_SAVER &&
-                collectorState == ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP &&
-                !hasBoundUiClients
-            ) {
-                return ScanSettings.SCAN_MODE_LOW_POWER
-            }
-            return ScanSettings.SCAN_MODE_BALANCED
-        }
+        ): Int = BleScanController.chooseBleScanMode(
+            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
+            collectorState = collectorState,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isExternalPowerConnected = isExternalPowerConnected,
+            batteryScanProfile = batteryScanProfile,
+            hasBoundUiClients = hasBoundUiClients
+        )
 
         fun shouldIncludeFe95ScanFilter(
             hasActiveGattOrOta: Boolean,
             collectorState: ExcursionStateMachine.CollectorState,
             keepAliveStrategy: KeepAlivePayloadStrategy,
             isConfirmedPassiveBroadcast: Boolean
-        ): Boolean {
-            if (hasActiveGattOrOta) return true
-            if (collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) return true
-            return keepAliveStrategy != KeepAlivePayloadStrategy.NONE_PASSIVE && !isConfirmedPassiveBroadcast
-        }
+        ): Boolean = BleScanController.shouldIncludeFe95ScanFilter(
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            collectorState = collectorState,
+            keepAliveStrategy = keepAliveStrategy,
+            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
+        )
 
         fun chooseBleScanReportDelayMs(
             isOffloadedBatchingSupported: Boolean,
@@ -3738,30 +2376,31 @@ class AqlCollectorService : Service() {
             hasBoundUiClients: Boolean,
             msSinceLastUiUnbind: Long,
             isConfirmedPassiveBroadcast: Boolean
-        ): Long {
-            val eligible = isOffloadedBatchingSupported &&
-                strictFdcdFilterEnabled &&
-                !hasActiveGattOrOta &&
-                !needsActiveUnprovisionedGattDiscovery &&
-                !isRecentCompanionWake &&
-                !isExternalPowerConnected &&
-                batteryScanProfile != BatteryScanProfile.MAX_SAMPLES &&
-                !hasBoundUiClients &&
-                msSinceLastUiUnbind >= BLE_BATCH_POST_UNBIND_GRACE_MS &&
-                collectorState != ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE &&
-                isConfirmedPassiveBroadcast
-            return if (eligible) BACKGROUND_BLE_BATCH_REPORT_DELAY_MS else 0L
-        }
+        ): Long = BleScanController.chooseBleScanReportDelayMs(
+            isOffloadedBatchingSupported = isOffloadedBatchingSupported,
+            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
+            collectorState = collectorState,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            needsActiveUnprovisionedGattDiscovery = needsActiveUnprovisionedGattDiscovery,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isExternalPowerConnected = isExternalPowerConnected,
+            batteryScanProfile = batteryScanProfile,
+            hasBoundUiClients = hasBoundUiClients,
+            msSinceLastUiUnbind = msSinceLastUiUnbind,
+            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
+        )
 
         fun reconstructBatchPacketWallTimeMs(
             batchReceivedWallMs: Long,
             nowElapsedNanos: Long,
             resultTimestampNanos: Long,
             maxAgeMs: Long = 60_000L
-        ): Long {
-            val ageMs = ((nowElapsedNanos - resultTimestampNanos) / 1_000_000L).coerceIn(0L, maxAgeMs)
-            return batchReceivedWallMs - ageMs
-        }
+        ): Long = BleScanController.reconstructBatchPacketWallTimeMs(
+            batchReceivedWallMs = batchReceivedWallMs,
+            nowElapsedNanos = nowElapsedNanos,
+            resultTimestampNanos = resultTimestampNanos,
+            maxAgeMs = maxAgeMs
+        )
 
         fun shouldRestartBleScan(
             isScanning: Boolean,
@@ -3769,19 +2408,13 @@ class AqlCollectorService : Service() {
             collectorState: ExcursionStateMachine.CollectorState,
             msSinceStart: Long,
             msSinceAnyResult: Long
-        ): String? {
-            if (!isScanning) return null
-            if (!strictFdcdFilterEnabled && msSinceStart >= 4 * 60_000L) {
-                return "broad_refresh"
-            }
-            if (strictFdcdFilterEnabled && collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) {
-                return if (msSinceStart >= IDLE_HARDWARE_SCAN_REFRESH_MS) "idle_refresh" else null
-            }
-            if (msSinceAnyResult >= 60_000L && msSinceStart >= 120_000L) {
-                return "no_results"
-            }
-            return null
-        }
+        ): String? = BleScanController.shouldRestartBleScan(
+            isScanning = isScanning,
+            strictFdcdFilterEnabled = strictFdcdFilterEnabled,
+            collectorState = collectorState,
+            msSinceStart = msSinceStart,
+            msSinceAnyResult = msSinceAnyResult
+        )
 
         fun buildResumeNotificationCopy(reason: String): Pair<String, String> =
             ServiceNotificationManager.buildResumeNotificationCopy(reason)
@@ -3842,22 +2475,11 @@ class AqlCollectorService : Service() {
         fun isDebugBuild(context: Context): Boolean =
             (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
-        fun shouldAcceptTestBeacons(isDebugBuild: Boolean): Boolean = isDebugBuild
+        fun shouldAcceptTestBeacons(isDebugBuild: Boolean): Boolean =
+            BleScanController.shouldAcceptTestBeacons(isDebugBuild)
 
         fun telemetryScanServiceUuidStrings(allowTestBeacons: Boolean): List<String> =
-            if (allowTestBeacons) {
-                listOf(
-                    QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
-                    QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
-                )
-            } else {
-                listOf(
-                    QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING
-                )
-            }
+            BleScanController.telemetryScanServiceUuidStrings(allowTestBeacons)
 
         fun isDevCommandAuthorized(context: Context): Boolean =
             isDebugBuild(context) || isDeveloperModeEnabled(context)
