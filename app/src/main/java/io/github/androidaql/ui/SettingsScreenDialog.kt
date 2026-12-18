@@ -58,6 +58,7 @@ class SettingsScreenDialog(
         fun onEditAlertThresholdsRequested(onSaved: () -> Unit)
         fun onShowHelpRequested()
         fun onShareDiagnosticLogRequested()
+        fun onClearDailySummariesRequested() {}
         fun onShowPrivacyDisclosureRequested()
         fun onEnablePermissionsRequested()
         fun onRequestBackgroundLocationRequested()
@@ -979,6 +980,17 @@ class SettingsScreenDialog(
         card.addView(buildThinSeparator(COLOR_CARD_BORDER))
         card.addView(buildNavigationRow(context.getString(R.string.settings_share_diag_log_row)) {
             callbacks.onShareDiagnosticLogRequested()
+        })
+        card.addView(buildThinSeparator(COLOR_CARD_BORDER))
+        card.addView(buildNavigationRow(context.getString(R.string.settings_clear_daily_summaries_row)) {
+            AlertDialog.Builder(context)
+                .setTitle(R.string.settings_clear_daily_summaries_title)
+                .setMessage(R.string.settings_clear_daily_summaries_msg)
+                .setPositiveButton(R.string.settings_clear_daily_summaries_btn) { _, _ ->
+                    callbacks.onClearDailySummariesRequested()
+                }
+                .setNegativeButton(R.string.dialog_cancel, null)
+                .show()
         })
         card.addView(buildThinSeparator(COLOR_CARD_BORDER))
         card.addView(buildNavigationRow(context.getString(R.string.settings_privacy_disclosure_row)) {

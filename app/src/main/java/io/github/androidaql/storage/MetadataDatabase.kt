@@ -202,6 +202,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             "CREATE INDEX idx_timeline_note_ts ON timeline_note(timestamp_epoch_sec)"
         )
 
+        createDailySummaryTable(db)
+
         seedDefaultSegmentPresets(db)
     }
 
@@ -224,6 +226,42 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 "CREATE INDEX IF NOT EXISTS idx_timeline_note_ts ON timeline_note(timestamp_epoch_sec)"
             )
         }
+        if (oldVersion < 4) {
+            createDailySummaryTable(db)
+        }
+    }
+
+    private fun createDailySummaryTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS daily_summary (
+                device_id INTEGER NOT NULL,
+                local_date TEXT NOT NULL,
+                recorded_sec INTEGER NOT NULL,
+                slot_count INTEGER NOT NULL,
+                hist_version INTEGER NOT NULL DEFAULT 1,
+                co2_mean REAL NOT NULL,
+                co2_p50 INTEGER NOT NULL,
+                co2_p95 INTEGER NOT NULL,
+                co2_max INTEGER NOT NULL,
+                co2_peak_8h INTEGER NOT NULL,
+                pm25_mean REAL NOT NULL,
+                pm25_p50 REAL NOT NULL,
+                pm25_p95 REAL NOT NULL,
+                pm25_max INTEGER NOT NULL,
+                pm25_peak_8h REAL NOT NULL,
+                pm10_mean REAL NOT NULL,
+                pm10_max INTEGER NOT NULL,
+                temp_c_min REAL NOT NULL,
+                temp_c_mean REAL NOT NULL,
+                temp_c_max REAL NOT NULL,
+                humidity_mean REAL NOT NULL,
+                co2_hist_blob BLOB NOT NULL,
+                pm25_hist_blob BLOB NOT NULL,
+                PRIMARY KEY (device_id, local_date)
+            )
+            """.trimIndent()
+        )
     }
 
     private fun seedDefaultSegmentPresets(db: SQLiteDatabase) {
@@ -1216,9 +1254,159 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         }
     }
 
+    fun upsertDailySummary(summary: DailySummaryRecord) {
+        val cv = ContentValues().apply {
+            put("device_id", summary.deviceId)
+            put("local_date", summary.localDate)
+            put("recorded_sec", summary.recordedSec)
+            put("slot_count", summary.slotCount)
+            put("hist_version", summary.histVersion)
+            put("co2_mean", summary.co2Mean)
+            put("co2_p50", summary.co2P50)
+            put("co2_p95", summary.co2P95)
+            put("co2_max", summary.co2Max)
+            put("co2_peak_8h", summary.co2Peak8h)
+            put("pm25_mean", summary.pm25Mean)
+            put("pm25_p50", summary.pm25P50)
+            put("pm25_p95", summary.pm25P95)
+            put("pm25_max", summary.pm25Max)
+            put("pm25_peak_8h", summary.pm25Peak8h)
+            put("pm10_mean", summary.pm10Mean)
+            put("pm10_max", summary.pm10Max)
+            put("temp_c_min", summary.tempCMin)
+            put("temp_c_mean", summary.tempCMean)
+            put("temp_c_max", summary.tempCMax)
+            put("humidity_mean", summary.humidityMean)
+            put("co2_hist_blob", DailySummaryEngine.encodeHistogramBlob(summary.co2HistSlots, summary.histVersion))
+            put("pm25_hist_blob", DailySummaryEngine.encodeHistogramBlob(summary.pm25HistSlots, summary.histVersion))
+        }
+        writableDatabase.insertWithOnConflict("daily_summary", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getDailySummariesForMonth(deviceId: Long, yearMonthPrefix: String): Map<String, DailySummaryRecord> {
+        val cleanPrefix = yearMonthPrefix.trimEnd('-', '%')
+        return queryDailySummaries(
+            selection = "device_id = ? AND local_date LIKE ?",
+            selectionArgs = arrayOf(deviceId.toString(), "$cleanPrefix-%")
+        )
+    }
+
+    fun getDailySummariesInDateRange(
+        deviceId: Long,
+        startDateIso: String,
+        endDateIso: String
+    ): Map<String, DailySummaryRecord> = queryDailySummaries(
+        selection = "device_id = ? AND local_date >= ? AND local_date <= ?",
+        selectionArgs = arrayOf(deviceId.toString(), startDateIso, endDateIso)
+    )
+
+    private fun queryDailySummaries(
+        selection: String,
+        selectionArgs: Array<String>
+    ): Map<String, DailySummaryRecord> {
+        val out = LinkedHashMap<String, DailySummaryRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT device_id, local_date, recorded_sec, slot_count, hist_version,
+                   co2_mean, co2_p50, co2_p95, co2_max, co2_peak_8h,
+                   pm25_mean, pm25_p50, pm25_p95, pm25_max, pm25_peak_8h,
+                   pm10_mean, pm10_max, temp_c_min, temp_c_mean, temp_c_max, humidity_mean,
+                   co2_hist_blob, pm25_hist_blob
+            FROM daily_summary
+            WHERE $selection
+            ORDER BY local_date ASC
+            """.trimIndent(),
+            selectionArgs
+        ).use { c ->
+            while (c.moveToNext()) {
+                val co2Blob = c.getBlob(21)
+                val pm25Blob = c.getBlob(22)
+                val co2Decoded = DailySummaryEngine.decodeHistogramBlob(co2Blob)
+                val pm25Decoded = DailySummaryEngine.decodeHistogramBlob(pm25Blob)
+                val storedVersion = c.getInt(4)
+                val resolvedVersion = co2Decoded?.version ?: pm25Decoded?.version ?: storedVersion
+                val record = DailySummaryRecord(
+                    deviceId = c.getLong(0),
+                    localDate = c.getString(1),
+                    recordedSec = c.getLong(2),
+                    slotCount = c.getInt(3),
+                    histVersion = resolvedVersion,
+                    co2Mean = c.getFloat(5),
+                    co2P50 = c.getInt(6),
+                    co2P95 = c.getInt(7),
+                    co2Max = c.getInt(8),
+                    co2Peak8h = c.getInt(9),
+                    co2HistSlots = co2Decoded?.slotCounts ?: IntArray(0),
+                    pm25Mean = c.getFloat(10),
+                    pm25P50 = c.getFloat(11),
+                    pm25P95 = c.getFloat(12),
+                    pm25Max = c.getInt(13),
+                    pm25Peak8h = c.getFloat(14),
+                    pm25HistSlots = pm25Decoded?.slotCounts ?: IntArray(0),
+                    pm10Mean = c.getFloat(15),
+                    pm10Max = c.getInt(16),
+                    tempCMin = c.getFloat(17),
+                    tempCMean = c.getFloat(18),
+                    tempCMax = c.getFloat(19),
+                    humidityMean = c.getFloat(20)
+                )
+                out[record.localDate] = record
+            }
+        }
+        return out
+    }
+
+    fun getAvailableSummaryMonths(deviceId: Long): List<Pair<String, Int>> {
+        val out = mutableListOf<Pair<String, Int>>()
+        readableDatabase.rawQuery(
+            """
+            SELECT substr(local_date, 1, 7) AS ym, COUNT(*)
+            FROM daily_summary
+            WHERE device_id = ? AND slot_count > 0
+            GROUP BY ym
+            ORDER BY ym DESC
+            """.trimIndent(),
+            arrayOf(deviceId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(c.getString(0) to c.getInt(1))
+            }
+        }
+        return out
+    }
+
+    fun getFinalizedLocalDates(
+        deviceId: Long,
+        startDateIso: String,
+        endDateIso: String
+    ): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery(
+            """
+            SELECT local_date
+            FROM daily_summary
+            WHERE device_id = ? AND local_date >= ? AND local_date <= ?
+            """.trimIndent(),
+            arrayOf(deviceId.toString(), startDateIso, endDateIso)
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(c.getString(0))
+            }
+        }
+        return out
+    }
+
+    fun deleteAllDailySummaries(deviceId: Long? = null) {
+        if (deviceId == null) {
+            writableDatabase.delete("daily_summary", null, null)
+        } else {
+            writableDatabase.delete("daily_summary", "device_id = ?", arrayOf(deviceId.toString()))
+        }
+    }
+
     companion object {
         const val DB_NAME = "android_aql_metadata.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
         const val MICRO_EXCURSION_COALESCE_GAP_SEC = 90L
         const val AUTO_TRIP_MIN_DURATION_SEC = 180L
         const val AUTO_TRIP_MIN_RECORDED_SLOTS = 3

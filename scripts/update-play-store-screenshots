@@ -256,7 +256,8 @@ def capture_tablet(
             ("trips_edit_mode.png", "03_trips_edit_mode.png"),
             ("trips_segment_edit.png", "04_trips_segment_edit.png"),
             ("trips_landscape.png", "05_trips_landscape.png"),
-            ("settings.png", "06_settings.png"),
+            ("history_calendar.png", "06_history_calendar.png"),
+            ("settings.png", "07_settings.png"),
         ]
         if include_now_landscape:
             mapping.insert(1, ("now_dashboard_landscape.png", "01_now_dashboard_landscape.png"))
@@ -963,9 +964,17 @@ def render_play_assets_in_process(root: Path) -> None:
             "landscape",
         ),
         (
-            "06_settings.png",
+            "06_history_calendar.png",
+            "history_calendar.webp",
+            "06_history_calendar.png",
+            "Daily History & Exposure Histograms",
+            "Calendar coverage, 8h peaks, and custom threshold lines",
+            "portrait",
+        ),
+        (
+            "07_settings.png",
             "settings.webp",
-            "06_settings.png",
+            "07_settings.png",
             "100% Local & Battery-Friendly",
             "Saved Wi-Fi places, auto-resume, and custom alerts",
             "settings",

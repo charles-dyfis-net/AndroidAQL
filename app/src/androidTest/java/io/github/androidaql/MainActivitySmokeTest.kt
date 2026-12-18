@@ -112,6 +112,10 @@ class MainActivitySmokeTest {
                 assertNotNull("Expected 'Trips' tab button to be rendered", tripsBtn)
                 assertTrue("Expected 'Trips' tab button click to succeed", tripsBtn!!.performClick())
 
+                val historyBtn = findExactButton(decorView, "History")
+                assertNotNull("Expected 'History' tab button to be rendered", historyBtn)
+                assertTrue("Expected 'History' tab button click to succeed", historyBtn!!.performClick())
+
                 val nowBtn = findExactButton(decorView, "Now")
                 assertNotNull("Expected 'Now' tab button to be rendered", nowBtn)
                 assertTrue("Expected 'Now' tab button click to succeed", nowBtn!!.performClick())
@@ -139,6 +143,7 @@ class MainActivitySmokeTest {
                 assertDecorAndSystemBars(recreatedActivity)
                 assertNotNull(findExactButton(recreatedActivity.window.decorView, "Now"))
                 assertNotNull(findExactButton(recreatedActivity.window.decorView, "Trips"))
+                assertNotNull(findExactButton(recreatedActivity.window.decorView, "History"))
             }
         }
     }
@@ -376,6 +381,7 @@ class MainActivitySmokeTest {
         override fun onEditAlertThresholdsRequested(onSaved: () -> Unit) {}
         override fun onShowHelpRequested() {}
         override fun onShareDiagnosticLogRequested() {}
+        override fun onClearDailySummariesRequested() {}
         override fun onShowPrivacyDisclosureRequested() {}
         override fun onEnablePermissionsRequested() {}
         override fun onRequestBackgroundLocationRequested() {

@@ -6,6 +6,7 @@
     <string name="header_settings_btn">⚙️ Settings</string>
     <string name="nav_tab_now">Now</string>
     <string name="nav_tab_trips">Trips</string>
+    <string name="nav_tab_history">History</string>
     <string name="dev_nav_tab_hw_test">HW Test</string>
 
     <!-- Notifications & Channels -->
@@ -28,7 +29,8 @@
     <string name="notif_status_title_waiting_monitor">📡 Waiting for Qingping Monitor...</string>
     <string name="notif_status_co2_ppm">%1$d ppm</string>
     <string name="notif_status_co2_placeholder">— ppm</string>
-    <string name="notif_status_body_metrics">CO₂: %1$s • PM2.5: %2$d µg/m³ • %3$s / %4$.0f%%</string>
+    <string name="notif_status_body_metrics">CO₂ %1$s • PM2.5 %2$d µg/m³</string>
+    <string name="notif_status_subtext_env">%1$s • %2$.0f%% RH</string>
     <string name="notif_status_body_scanning">Looking for nearby air quality monitor...</string>
     <string name="notif_action_bookmark_trip">Bookmark Trip</string>
     <string name="notif_action_stop_service">Stop</string>
@@ -452,6 +454,11 @@
 
     <string name="settings_help_faq_row">Help, FAQ &amp; User Guides</string>
     <string name="settings_share_diag_log_row">Share Diagnostic Log</string>
+    <string name="settings_clear_daily_summaries_row">Clear Daily Summaries</string>
+    <string name="settings_clear_daily_summaries_title">Clear Daily Summaries?</string>
+    <string name="settings_clear_daily_summaries_msg">Removes saved daily environmental summaries and histograms.\n\nYour 14-day high-resolution ring buffer and pinned trips remain untouched.</string>
+    <string name="settings_clear_daily_summaries_btn">Clear</string>
+    <string name="toast_daily_summaries_cleared">Cleared daily summaries</string>
     <string name="settings_privacy_disclosure_row">Location, Activity &amp; Privacy Disclosure</string>
     <string name="settings_enable_permissions_row">Enable Location &amp; Step Tracking</string>
 
@@ -503,6 +510,47 @@
     <string name="toast_sim_stopped">Stopped simulated presence</string>
     <string name="toast_sim_started">Simulating presence at %1$s (GPS Off)</string>
     <string name="toast_keep_alive_mode">Keep-Alive mode: %1$s</string>
+
+    <!-- History Calendar & Daily Histograms -->
+    <string name="history_metric_pm25">PM2.5</string>
+    <string name="history_metric_co2">CO₂</string>
+    <string name="history_metric_alerts">Alerts</string>
+    <string name="history_stat_mean">Mean</string>
+    <string name="history_stat_p50">p50</string>
+    <string name="history_stat_p95">p95</string>
+    <string name="history_stat_max">Max</string>
+    <string name="history_month_avg_full">Month avg: PM2.5 %1$s · CO₂ %2$d</string>
+    <string name="history_month_logged_days">%1$d days logged</string>
+    <string name="history_month_avg_compact">Avg PM2.5 %1$s · CO₂ %2$d (%3$dd)</string>
+    <string name="history_month_no_data">No data logged this month</string>
+    <string name="history_month_picker_title">Select Month</string>
+    <string name="history_month_picker_today">Today</string>
+    <string name="history_month_picker_item">%1$s · %2$dd</string>
+    <string name="history_legend_good">Good</string>
+    <string name="history_legend_elevated">Elevated</string>
+    <string name="history_legend_high">High</string>
+    <string name="history_legend_alert">Alert</string>
+    <string name="history_legend_14d">14d timeline</string>
+    <string name="history_badge_15s_timeline">15s timeline ↗</string>
+    <string name="history_badge_15s_timeline_cd">Open %1$s 15-second timeline in Trips</string>
+    <string name="history_badge_summary_only">Summary (&gt;14d)</string>
+    <string name="history_badge_no_data">No data</string>
+    <string name="history_no_data_body">Monitor was off or out of Bluetooth range on this day.</string>
+    <string name="history_coverage_fmt">Coverage: %1$.1fh / %2$dh (%3$d%%)</string>
+    <string name="history_pm25_card_title">PM2.5 (µg/m³)</string>
+    <string name="history_co2_card_title">CO₂ (ppm)</string>
+    <string name="history_stat_label_mean">Mean: %1$s</string>
+    <string name="history_stat_label_p50">p50: %1$s</string>
+    <string name="history_stat_label_p95">p95: %1$s</string>
+    <string name="history_stat_label_max">Max: %1$d</string>
+    <string name="history_stat_label_peak8h">Max 8h avg: %1$s</string>
+    <string name="history_exceed_warn">&gt;%1$d: %2$s</string>
+    <string name="history_hist_pm25_title">PM2.5 Distribution</string>
+    <string name="history_hist_co2_title">CO₂ Distribution</string>
+    <string name="history_hist_unsupported_version">Histogram format v%1$d not supported</string>
+    <string name="history_no_histogram_data">No histogram bins recorded</string>
+    <string name="history_summary_retained_note">15s timeline expired after 14 days — daily summary &amp; histograms retained locally.</string>
+    <string name="history_trips_on_day_header">Trips on %1$s:</string>
 
     <!-- Hardware Test Tab (Developer Mode) -->
     <string name="dev_hw_header">CGDN1 Hardware Bring-Up &amp; Diagnostic Logger</string>

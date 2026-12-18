@@ -73,6 +73,7 @@ Both are optional for basic live BLE reading (`Not Now (Bluetooth Only)` works f
 * **Why steps are included alongside GPS:** Much of air-quality monitoring happens indoors where GPS is unavailable or noisy; step-cadence estimation keeps walking movement visible when GPS drops out.
 * **Automatic GPS-off via Saved Wi-Fi Places:** Android requires Location permission to read the name (SSID) of your connected Wi-Fi network. Once you save places like *Home* or *Office*, `AirSlice` automatically turns GPS and step polling off while connected there.
 * **No coordinates or step counts saved:** Raw latitude/longitude coordinates, unmatched Wi-Fi names, and cumulative step counts are immediately discarded and never saved to disk or sent anywhere.
+* **Daily summaries beyond 14 days:** High-resolution 15-second readings rotate out of the `.aqlring` buffer after 14 days (unless pinned as a trip), while compact daily environmental averages and distribution histograms remain stored locally on the **History** tab—with zero location, speed, Wi-Fi, or place metadata—and can be cleared anytime in **⚙️ Settings → Clear Daily Summaries**.
 
 See the **[Privacy Policy](PRIVACY_POLICY.md)** for full details.
 

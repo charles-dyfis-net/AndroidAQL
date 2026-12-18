@@ -395,7 +395,7 @@ def main() -> int:
 
             clear_demo_databases_and_files(adb, serial)
 
-            send_screenshot_preset(adb, serial, "demo_now_dashboard", wait_sec=4.5)
+            send_screenshot_preset(adb, serial, "demo_now_dashboard", wait_sec=6.0)
             p_now = screenshots_dir / f"now_dashboard.{ext}"
             capture_image(adb, serial, ffmpeg, tmp_dir, p_now, ext)
             captured_paths.append(p_now)
@@ -403,17 +403,17 @@ def main() -> int:
             if args.include_now_landscape:
                 run_cmd([*adb_base(adb, serial), "shell", "am", "force-stop", PACKAGE_ID])
                 set_rotation(adb, serial, "0", landscape_rot)
-                send_screenshot_preset(adb, serial, "demo_now_dashboard", wait_sec=3.5)
+                send_screenshot_preset(adb, serial, "demo_now_dashboard", wait_sec=4.5)
                 set_rotation(adb, serial, "0", landscape_rot)
-                time.sleep(2.0)
+                time.sleep(2.5)
                 p_now_land = screenshots_dir / f"now_dashboard_landscape.{ext}"
                 capture_image(adb, serial, ffmpeg, tmp_dir, p_now_land, ext)
                 captured_paths.append(p_now_land)
                 run_cmd([*adb_base(adb, serial), "shell", "am", "force-stop", PACKAGE_ID])
                 set_rotation(adb, serial, "0", portrait_rot)
-                time.sleep(1.0)
+                time.sleep(1.5)
 
-            send_screenshot_preset(adb, serial, "demo_settings", wait_sec=2.5)
+            send_screenshot_preset(adb, serial, "demo_settings", wait_sec=5.0)
             p_settings = screenshots_dir / f"settings.{ext}"
             if args.full_settings:
                 capture_full_settings(adb, serial, ffmpeg, tmp_dir, p_settings, ext)
@@ -423,7 +423,14 @@ def main() -> int:
 
             clear_demo_databases_and_files(adb, serial)
 
-            send_screenshot_preset(adb, serial, "seed_demo_view", wait_sec=4.5)
+            send_screenshot_preset(adb, serial, "demo_history_calendar", wait_sec=6.0)
+            p_hist = screenshots_dir / f"history_calendar.{ext}"
+            capture_image(adb, serial, ffmpeg, tmp_dir, p_hist, ext)
+            captured_paths.append(p_hist)
+
+            clear_demo_databases_and_files(adb, serial)
+
+            send_screenshot_preset(adb, serial, "seed_demo_view", wait_sec=6.0)
             p_view = screenshots_dir / f"trips_view_mode.{ext}"
             capture_image(adb, serial, ffmpeg, tmp_dir, p_view, ext)
             captured_paths.append(p_view)

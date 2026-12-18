@@ -54,7 +54,10 @@ import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.service.CompanionDeviceHelper
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.BleCollectionMode
+import io.github.androidaql.storage.DailySummaryEngine
+import io.github.androidaql.storage.DailySummaryRecord
 import io.github.androidaql.storage.ExcursionRecord
+import io.github.androidaql.storage.HistogramMetric
 import io.github.androidaql.storage.MetadataDatabase
 import io.github.androidaql.storage.MonitorDevice
 import io.github.androidaql.storage.SessionSliceRecord
@@ -65,11 +68,13 @@ import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -152,7 +157,41 @@ class MainActivity : AppCompatActivity() {
     private var slicesContainer: LinearLayout? = null
     private var renderedSliceCards: List<Pair<SessionSliceRecord, LinearLayout>> = emptyList()
 
-    // Tab 3: Hardware Bring-Up Views
+    // Tab 3: History Calendar & Daily Histograms Views
+    private var historyDisplayedMonth: YearMonth = YearMonth.now()
+    private var historySelectedDate: LocalDate = LocalDate.now()
+    private var historyMetric: HistoryMetric = HistoryMetric.PM25
+    private var historyStat: HistoryStat = HistoryStat.MEAN
+    private var historyEarliestMonth: YearMonth = YearMonth.now()
+    private var lastHistoryLiveRefreshMs: Long = 0L
+    private lateinit var historyPrevMonthBtn: TextView
+    private lateinit var historyNextMonthBtn: TextView
+    private lateinit var historyMonthTitleView: TextView
+    private lateinit var historyMonthSummaryView: TextView
+    private lateinit var historyMetricButtons: Map<HistoryMetric, TextView>
+    private lateinit var historyStatContainer: LinearLayout
+    private lateinit var historyStatButtons: Map<HistoryStat, TextView>
+    private lateinit var historyCalendarView: HistoryCalendarView
+    private lateinit var historyDetailDateView: TextView
+    private lateinit var historyDetailCoverageView: TextView
+    private lateinit var historyDetailBadgeView: TextView
+    private lateinit var historyEmptyDayView: TextView
+    private lateinit var historyDetailContentContainer: LinearLayout
+    private lateinit var historyPm25StatsHeader: TextView
+    private lateinit var historyPm25StatsGrid: TextView
+    private lateinit var historyPm25PeakView: TextView
+    private lateinit var historyPm25ExceedView: TextView
+    private lateinit var historyCo2StatsHeader: TextView
+    private lateinit var historyCo2StatsGrid: TextView
+    private lateinit var historyCo2PeakView: TextView
+    private lateinit var historyCo2ExceedView: TextView
+    private lateinit var historyPm25HistView: DailyHistogramView
+    private lateinit var historyCo2HistView: DailyHistogramView
+    private lateinit var historySummaryNoteView: TextView
+    private lateinit var historyTripsHeaderView: TextView
+    private lateinit var historyTripsContainer: LinearLayout
+
+    // Tab 4: Hardware Bring-Up Views
     private lateinit var hwPacketMetaView: TextView
     private lateinit var hwBleModeStatusView: TextView
     private lateinit var hwStrictFilterCheck: CheckBox
@@ -268,6 +307,12 @@ class MainActivity : AppCompatActivity() {
             ) {
                 refreshTripsTab()
             }
+            if (activeTabIndex == 2 && historySelectedDate == LocalDate.now()) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (nowElapsed - lastHistoryLiveRefreshMs >= 15_000L) {
+                    refreshHistoryTab()
+                }
+            }
         }
     }
 
@@ -292,6 +337,7 @@ class MainActivity : AppCompatActivity() {
             svc.addUserStopListener(serviceUserStopListener)
             refreshLiveRecentGraph()
             refreshTripsTab()
+            refreshHistoryTab()
             if (activeSettingsDialog?.let { !it.isBoundTo(svc) } == true) {
                 showSettingsModal()
             } else {
@@ -325,8 +371,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val uiPrefs = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+        historyMetric = HistoryMetric.fromPref(uiPrefs.getString("history_metric", null))
+        historyStat = HistoryStat.fromPref(uiPrefs.getString("history_stat", null))
+
         if (savedInstanceState != null) {
             activeTabIndex = savedInstanceState.getInt("activeTabIndex", 0)
+            savedInstanceState.getString("historyDisplayedMonth")?.let { raw ->
+                runCatching { YearMonth.parse(raw) }.getOrNull()?.let { historyDisplayedMonth = it }
+            }
+            savedInstanceState.getString("historySelectedDate")?.let { raw ->
+                runCatching { LocalDate.parse(raw) }.getOrNull()?.let { historySelectedDate = it }
+            }
             pendingScreenshotPreset = savedInstanceState.getString("pendingScreenshotPreset")
             val savedExc = savedInstanceState.getLong("selectedExcursionId", -1L)
             if (savedExc > 0L) selectedExcursionId = savedExc
@@ -467,6 +523,8 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("activeTabIndex", activeTabIndex)
+        outState.putString("historyDisplayedMonth", historyDisplayedMonth.toString())
+        outState.putString("historySelectedDate", historySelectedDate.toString())
         pendingScreenshotPreset?.let { outState.putString("pendingScreenshotPreset", it) }
         outState.putLong("selectedExcursionId", selectedExcursionId ?: -1L)
         outState.putLong("lastSeenLatestExcursionId", lastSeenLatestExcursionId ?: -1L)
@@ -793,11 +851,31 @@ class MainActivity : AppCompatActivity() {
                     )
                 }, 300L)
             }
+            "demo_history_calendar" -> {
+                setDeveloperModeEnabled(false)
+                setDemoDataEnabled(false)
+                TemperatureUnitFormatter.setPreference(this, TempUnitPreference.FAHRENHEIT)
+                svc.alertEvaluator.co2WarningThresholdPpm = 1000
+                svc.alertEvaluator.co2CriticalThresholdPpm = 2000
+                svc.alertEvaluator.pm25WarningThresholdUgm3 = 25
+                svc.alertEvaluator.pm25CriticalThresholdUgm3 = 55
+                val focusDate = svc.seedDemoHistoryCalendar()
+                historyMetric = HistoryMetric.PM25
+                historyStat = HistoryStat.MEAN
+                historyDisplayedMonth = YearMonth.from(focusDate)
+                historySelectedDate = focusDate
+                switchTab(2)
+                refreshHistoryTab()
+                (tabContainers.getOrNull(2) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
+            }
         }
     }
 
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun isPhoneLandscape(): Boolean =
+        isLandscape() && resources.configuration.smallestScreenWidthDp < 600
 
     private fun isDeveloperModeEnabled(): Boolean =
         AqlCollectorService.isDeveloperModeEnabled(this)
@@ -843,9 +921,9 @@ class MainActivity : AppCompatActivity() {
         if (::demoStreamBtn.isInitialized) {
             demoStreamBtn.visibility = if (demo) View.VISIBLE else View.GONE
         }
-        if (::tabButtons.isInitialized && tabButtons.size >= 3) {
-            tabButtons[2].visibility = if (dev) View.VISIBLE else View.GONE
-            if (!dev && activeTabIndex == 2) {
+        if (::tabButtons.isInitialized && tabButtons.size >= 4) {
+            tabButtons[3].visibility = if (dev) View.VISIBLE else View.GONE
+            if (!dev && activeTabIndex == 3) {
                 switchTab(0)
             }
         }
@@ -1011,14 +1089,15 @@ class MainActivity : AppCompatActivity() {
 
         val tab1 = buildLiveTab()
         val tab2 = buildTripsSlicerTab(landscape)
-        val tab3 = buildHardwareBringUpTab()
-        tabContainers = listOf(tab1, tab2, tab3)
+        val tab3 = buildHistoryTab(landscape)
+        val tab4 = buildHardwareBringUpTab()
+        tabContainers = listOf(tab1, tab2, tab3, tab4)
         for (v in tabContainers) {
             contentHolder.addView(v)
         }
         root.addView(contentHolder)
 
-        // Bottom Navigation Bar (3 Tabs: Now, Trips, HW Test)
+        // Bottom Navigation Bar (Now, Trips, History, plus HW Test in Developer Mode)
         bottomNavBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#0F172A"))
@@ -1027,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
         val tabTitles = listOf(
             getString(R.string.nav_tab_now),
             getString(R.string.nav_tab_trips),
+            getString(R.string.nav_tab_history),
             getString(R.string.dev_nav_tab_hw_test)
         )
         val btns = mutableListOf<Button>()
@@ -1034,12 +1114,24 @@ class MainActivity : AppCompatActivity() {
             val b = Button(this).apply {
                 text = label
                 isAllCaps = false
+                gravity = Gravity.CENTER
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(dp(4), 0, dp(4), 0)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
                     marginStart = dp(3)
                     marginEnd = dp(3)
                 }
-                setOnClickListener { switchTab(idx) }
+                setOnClickListener {
+                    if (idx == 2 && activeTabIndex == 2) {
+                        historyDisplayedMonth = YearMonth.now()
+                        historySelectedDate = LocalDate.now()
+                        refreshHistoryTab()
+                    } else {
+                        switchTab(idx)
+                    }
+                }
             }
             btns.add(b)
             bottomNavBar.addView(b)
@@ -1058,7 +1150,18 @@ class MainActivity : AppCompatActivity() {
         for ((i, container) in tabContainers.withIndex()) {
             container.visibility = if (i == activeTabIndex) View.VISIBLE else View.GONE
         }
+        val compactNav = isPhoneLandscape() && activeTabIndex == 2
+        val navHeightDp = if (compactNav) 36 else 38
+        if (::bottomNavBar.isInitialized) {
+            bottomNavBar.setPadding(dp(6), dp(if (compactNav) 2 else 4), dp(6), dp(if (compactNav) 3 else 6))
+        }
         for ((i, btn) in tabButtons.withIndex()) {
+            (btn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                if (lp.height != dp(navHeightDp)) {
+                    lp.height = dp(navHeightDp)
+                    btn.layoutParams = lp
+                }
+            }
             if (i == activeTabIndex) {
                 btn.setBackgroundColor(Color.parseColor("#0284C7"))
                 btn.setTextColor(Color.WHITE)
@@ -1067,11 +1170,13 @@ class MainActivity : AppCompatActivity() {
                 btn.setTextColor(Color.parseColor("#94A3B8"))
             }
         }
-        // In Landscape on the Trips tab, hide the top header bar so all 3 panes fit comfortably with zero scrolling
-        topHeaderBar.visibility = if (isLandscape() && activeTabIndex == 1) View.GONE else View.VISIBLE
+        // In Landscape on Trips, or Phone Landscape on History, hide top header to maximize workspace
+        val hideTopHeader = isLandscape() && (activeTabIndex == 1 || (activeTabIndex == 2 && isPhoneLandscape()))
+        topHeaderBar.visibility = if (hideTopHeader) View.GONE else View.VISIBLE
 
         if (activeTabIndex == 0) refreshLiveRecentGraph()
         if (activeTabIndex == 1) refreshTripsTab()
+        if (activeTabIndex == 2) refreshHistoryTab()
     }
 
     // =========================================================================
@@ -1943,7 +2048,914 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // TAB 3: HARDWARE BRING-UP & PERSISTENT DIAGNOSTIC LOGGING
+    // TAB 3: HISTORY CALENDAR & DAILY HISTOGRAMS
+    // =========================================================================
+    private fun buildHistoryTab(landscape: Boolean): View {
+        val phoneLandscape = isPhoneLandscape()
+
+        val calendarColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Month Header Row (< December 2026 > + Month Avg Badge)
+        val monthHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        historyPrevMonthBtn = TextView(this).apply {
+            text = "‹"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = roundedRect("#1E293B", dp(6), "#334155", dp(1))
+            setOnClickListener { historyCalendarView.animateMonthStep(-1) }
+        }
+        historyMonthTitleView = TextView(this).apply {
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (phoneLandscape) 13.5f else 15f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { showHistoryMonthPickerDialog() }
+        }
+        historyNextMonthBtn = TextView(this).apply {
+            text = "›"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = roundedRect("#1E293B", dp(6), "#334155", dp(1))
+            setOnClickListener { historyCalendarView.animateMonthStep(1) }
+        }
+        val monthNavGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(historyPrevMonthBtn)
+            addView(historyMonthTitleView)
+            addView(historyNextMonthBtn)
+        }
+        historyMonthSummaryView = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.END
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundedRect("#1E293B", dp(8), "#334155", dp(1))
+        }
+        monthHeaderRow.addView(monthNavGroup)
+        monthHeaderRow.addView(historyMonthSummaryView)
+        calendarColumn.addView(monthHeaderRow)
+
+        // Metric & Stat Filter Chips Row
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(if (phoneLandscape) 5 else 8)
+                bottomMargin = dp(if (phoneLandscape) 4 else 6)
+            }
+        }
+        val metricGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = roundedRect("#1E293B", dp(8), "#334155", dp(1))
+        }
+        val metricDefs = listOf(
+            HistoryMetric.PM25 to getString(R.string.history_metric_pm25),
+            HistoryMetric.CO2 to getString(R.string.history_metric_co2),
+            HistoryMetric.ALERTS to getString(R.string.history_metric_alerts)
+        )
+        val metricBtnMap = LinkedHashMap<HistoryMetric, TextView>()
+        for ((m, label) in metricDefs) {
+            val tv = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    historyMetric = m
+                    getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("history_metric", m.prefValue)
+                        .apply()
+                    refreshHistoryTab()
+                }
+            }
+            metricBtnMap[m] = tv
+            metricGroup.addView(tv)
+        }
+        historyMetricButtons = metricBtnMap
+
+        val filterSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        historyStatContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = roundedRect("#1E293B", dp(8), "#334155", dp(1))
+        }
+        val statDefs = listOf(
+            HistoryStat.MEAN to getString(R.string.history_stat_mean),
+            HistoryStat.P50 to getString(R.string.history_stat_p50),
+            HistoryStat.P95 to getString(R.string.history_stat_p95),
+            HistoryStat.MAX to getString(R.string.history_stat_max)
+        )
+        val statBtnMap = LinkedHashMap<HistoryStat, TextView>()
+        for ((st, label) in statDefs) {
+            val tv = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(7), dp(4), dp(7), dp(4))
+                setOnClickListener {
+                    if (historyMetric != HistoryMetric.ALERTS) {
+                        historyStat = st
+                        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("history_stat", st.prefValue)
+                            .apply()
+                        refreshHistoryTab()
+                    }
+                }
+            }
+            statBtnMap[st] = tv
+            historyStatContainer.addView(tv)
+        }
+        historyStatButtons = statBtnMap
+        filterRow.addView(metricGroup)
+        filterRow.addView(filterSpacer)
+        filterRow.addView(historyStatContainer)
+        calendarColumn.addView(filterRow)
+
+        historyCalendarView = HistoryCalendarView(this).apply {
+            compactMode = phoneLandscape
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            onDaySelected = { date ->
+                historySelectedDate = date
+                refreshHistoryTab()
+            }
+            onSwipeMonth = { delta ->
+                stepHistoryMonth(delta)
+            }
+        }
+        calendarColumn.addView(historyCalendarView)
+
+        // Legend Row
+        val legendRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        fun addLegendDot(hex: String, label: String, isCircle: Boolean = false) {
+            val dot = View(this).apply {
+                background = roundedRect(hex, dp(if (isCircle) 4 else 2))
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                    marginEnd = dp(3)
+                }
+            }
+            val tv = TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor("#94A3B8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+            }
+            legendRow.addView(dot)
+            legendRow.addView(tv)
+        }
+        addLegendDot("#10B981", getString(R.string.history_legend_good))
+        addLegendDot("#F59E0B", getString(R.string.history_legend_elevated))
+        addLegendDot("#F43F5E", getString(R.string.history_legend_high))
+        addLegendDot("#FBBF24", getString(R.string.history_legend_alert), isCircle = true)
+        val timelineLegendSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val timelineBar = View(this).apply {
+            background = roundedRect("#38BDF8", dp(2))
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(3)).apply {
+                marginEnd = dp(4)
+            }
+        }
+        val timelineLegend = TextView(this).apply {
+            text = getString(R.string.history_legend_14d)
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        }
+        legendRow.addView(timelineLegendSpacer)
+        legendRow.addView(timelineBar)
+        legendRow.addView(timelineLegend)
+        calendarColumn.addView(legendRow)
+
+        // Selected-Day Detail Card
+        val detailCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            background = roundedRect("#1E293B", dp(12), "#334155", dp(1))
+        }
+
+        // Single-row non-wrapping detail header
+        val detailHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val detailHeaderLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        historyDetailDateView = TextView(this).apply {
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        historyDetailCoverageView = TextView(this).apply {
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        detailHeaderLeft.addView(historyDetailDateView)
+        detailHeaderLeft.addView(historyDetailCoverageView)
+
+        historyDetailBadgeView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = dp(28)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            maxLines = 1
+        }
+        detailHeader.addView(detailHeaderLeft)
+        detailHeader.addView(historyDetailBadgeView)
+        detailCard.addView(detailHeader)
+
+        historyEmptyDayView = TextView(this).apply {
+            text = getString(R.string.history_no_data_body)
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        detailCard.addView(historyEmptyDayView)
+
+        historyDetailContentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+
+        // Symmetric PM2.5 & CO2 Stat Cards
+        val statCardsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun buildMetricStatCard(
+            titleText: String,
+            accentHex: String
+        ): Triple<LinearLayout, List<TextView>, TextView> {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(9), dp(8), dp(9), dp(8))
+                background = roundedRect("#0F172A", dp(8), "#263449", dp(1))
+            }
+            val hdr = TextView(this).apply {
+                text = titleText
+                setTextColor(Color.parseColor(accentHex))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(typeface, Typeface.BOLD)
+            }
+            val gridTv = TextView(this).apply {
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(3) }
+            }
+            val peakTv = TextView(this).apply {
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            }
+            val exceedTv = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            }
+            card.addView(hdr)
+            card.addView(gridTv)
+            card.addView(peakTv)
+            card.addView(exceedTv)
+            return Triple(card, listOf(hdr, gridTv, peakTv), exceedTv)
+        }
+
+        val (pmCard, pmViews, pmExceed) = buildMetricStatCard(
+            getString(R.string.history_pm25_card_title),
+            "#C084FC"
+        )
+        pmCard.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(4)
+        }
+        historyPm25StatsHeader = pmViews[0]
+        historyPm25StatsGrid = pmViews[1]
+        historyPm25PeakView = pmViews[2]
+        historyPm25ExceedView = pmExceed
+
+        val (co2Card, co2Views, co2Exceed) = buildMetricStatCard(
+            getString(R.string.history_co2_card_title),
+            "#38BDF8"
+        )
+        co2Card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(4)
+        }
+        historyCo2StatsHeader = co2Views[0]
+        historyCo2StatsGrid = co2Views[1]
+        historyCo2PeakView = co2Views[2]
+        historyCo2ExceedView = co2Exceed
+
+        statCardsRow.addView(pmCard)
+        statCardsRow.addView(co2Card)
+        historyDetailContentContainer.addView(statCardsRow)
+
+        historyPm25HistView = DailyHistogramView(this).apply {
+            metric = HistogramMetric.PM25
+            title = getString(R.string.history_hist_pm25_title)
+            unit = "µg/m³"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        historyCo2HistView = DailyHistogramView(this).apply {
+            metric = HistogramMetric.CO2
+            title = getString(R.string.history_hist_co2_title)
+            unit = "ppm"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        historyDetailContentContainer.addView(historyPm25HistView)
+        historyDetailContentContainer.addView(historyCo2HistView)
+
+        historySummaryNoteView = TextView(this).apply {
+            text = getString(R.string.history_summary_retained_note)
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedRect("#0F172A", dp(8), "#263449", dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        historyDetailContentContainer.addView(historySummaryNoteView)
+
+        detailCard.addView(historyDetailContentContainer)
+
+        historyTripsHeaderView = TextView(this).apply {
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        historyTripsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        detailCard.addView(historyTripsHeaderView)
+        detailCard.addView(historyTripsContainer)
+
+        if (landscape) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(if (phoneLandscape) 8 else 12), dp(if (phoneLandscape) 6 else 10), dp(if (phoneLandscape) 8 else 12), dp(if (phoneLandscape) 6 else 10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val leftScroll = ScrollView(this).apply {
+                isFillViewport = true
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    if (phoneLandscape) 0.52f else 0.50f
+                )
+                addView(calendarColumn)
+            }
+            val rightScroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    if (phoneLandscape) 0.48f else 0.50f
+                ).apply { marginStart = dp(10) }
+                addView(detailCard)
+            }
+            row.addView(leftScroll)
+            row.addView(rightScroll)
+            return row
+        }
+
+        val portraitScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val portraitCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(24))
+        }
+        portraitCol.addView(calendarColumn)
+        detailCard.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(12) }
+        portraitCol.addView(detailCard)
+        portraitScroll.addView(portraitCol)
+        return portraitScroll
+    }
+
+    private fun stepHistoryMonth(deltaMonths: Int) {
+        val currentMonth = YearMonth.now()
+        val candidate = historyDisplayedMonth.plusMonths(deltaMonths.toLong())
+        if (candidate.isAfter(currentMonth) || candidate.isBefore(historyEarliestMonth)) return
+        historyDisplayedMonth = candidate
+        val svc = collectorService
+        if (candidate == currentMonth) {
+            historySelectedDate = LocalDate.now()
+        } else if (svc != null) {
+            val monthSummaries = svc.metadataDb.getDailySummariesForMonth(1L, candidate.toString())
+            val latestLogged = monthSummaries.values
+                .filter { it.recordedSec > 0L }
+                .maxByOrNull { it.localDate }
+                ?.let { runCatching { LocalDate.parse(it.localDate) }.getOrNull() }
+            historySelectedDate = latestLogged ?: candidate.atDay(1)
+        } else {
+            historySelectedDate = candidate.atDay(1)
+        }
+        refreshHistoryTab()
+    }
+
+    private fun showHistoryMonthPickerDialog() {
+        val svc = collectorService ?: return
+        val currentMonth = YearMonth.now()
+        val countsByYm = svc.metadataDb.getAvailableSummaryMonths(1L).toMap().toMutableMap()
+        val today = LocalDate.now()
+        val (todayStart, todayEnd) = DailySummaryEngine.localDayEpochBounds(today)
+        val hasTodayRingData = svc.ringStore.queryRange(0, todayStart, todayEnd).isNotEmpty()
+        val currentYmKey = currentMonth.toString()
+        if (hasTodayRingData && !countsByYm.containsKey(currentYmKey)) {
+            countsByYm[currentYmKey] = 1
+        }
+        val months = countsByYm.keys
+            .mapNotNull { runCatching { YearMonth.parse(it) }.getOrNull() }
+            .ifEmpty { listOf(currentMonth) }
+            .distinct()
+            .sortedDescending()
+        val fmt = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
+        val labels = months.map { ym ->
+            val count = countsByYm[ym.toString()] ?: 0
+            getString(R.string.history_month_picker_item, ym.format(fmt), count)
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.history_month_picker_title)
+            .setItems(labels) { _, which ->
+                val picked = months[which]
+                historyDisplayedMonth = picked
+                if (picked == currentMonth) {
+                    historySelectedDate = today
+                } else {
+                    val monthSummaries = svc.metadataDb.getDailySummariesForMonth(1L, picked.toString())
+                    val latestLogged = monthSummaries.values
+                        .filter { it.recordedSec > 0L }
+                        .maxByOrNull { it.localDate }
+                        ?.let { runCatching { LocalDate.parse(it.localDate) }.getOrNull() }
+                    historySelectedDate = latestLogged ?: picked.atDay(1)
+                }
+                refreshHistoryTab()
+            }
+            .setNeutralButton(R.string.history_month_picker_today) { _, _ ->
+                historyDisplayedMonth = currentMonth
+                historySelectedDate = today
+                refreshHistoryTab()
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .show()
+    }
+
+    private fun refreshHistoryTab() {
+        if (!::historyCalendarView.isInitialized) return
+        val svc = collectorService ?: return
+        lastHistoryLiveRefreshMs = SystemClock.elapsedRealtime()
+        svc.ensureCompletedDaysFinalized()
+
+        val zoneId = ZoneId.systemDefault()
+        val today = LocalDate.now(zoneId)
+        val currentMonth = YearMonth.from(today)
+        val nowSec = System.currentTimeMillis() / 1000L
+
+        val availableMonths = svc.metadataDb.getAvailableSummaryMonths(1L)
+            .mapNotNull { runCatching { YearMonth.parse(it.first) }.getOrNull() }
+        historyEarliestMonth = (availableMonths.minOrNull() ?: currentMonth).let { minM ->
+            if (minM.isAfter(currentMonth)) currentMonth else minM
+        }
+        if (historyDisplayedMonth.isAfter(currentMonth)) historyDisplayedMonth = currentMonth
+        if (historyDisplayedMonth.isBefore(historyEarliestMonth)) historyDisplayedMonth = historyEarliestMonth
+
+        // Month header title & chevrons
+        val monthFmt = DateTimeFormatter.ofPattern(
+            if (isPhoneLandscape()) "MMM yyyy" else "MMMM yyyy",
+            Locale.getDefault()
+        )
+        historyMonthTitleView.text = historyDisplayedMonth.format(monthFmt)
+        val canGoPrev = historyDisplayedMonth.isAfter(historyEarliestMonth)
+        val canGoNext = historyDisplayedMonth.isBefore(currentMonth)
+        historyPrevMonthBtn.isEnabled = canGoPrev
+        historyPrevMonthBtn.alpha = if (canGoPrev) 1f else 0.35f
+        historyNextMonthBtn.isEnabled = canGoNext
+        historyNextMonthBtn.alpha = if (canGoNext) 1f else 0.35f
+
+        // Update filter chip styles
+        for ((m, tv) in historyMetricButtons) {
+            if (m == historyMetric) {
+                tv.background = roundedRect("#0284C7", dp(6))
+                tv.setTextColor(Color.WHITE)
+            } else {
+                tv.background = null
+                tv.setTextColor(Color.parseColor("#94A3B8"))
+            }
+        }
+        val statEnabled = historyMetric != HistoryMetric.ALERTS
+        historyStatContainer.alpha = if (statEnabled) 1f else 0.38f
+        for ((st, tv) in historyStatButtons) {
+            if (st == historyStat) {
+                tv.background = roundedRect("#334155", dp(6))
+                tv.setTextColor(Color.WHITE)
+            } else {
+                tv.background = null
+                tv.setTextColor(Color.parseColor("#94A3B8"))
+            }
+        }
+
+        // Load summaries for visible & adjacent calendar grids (and compute Today live from .aqlring)
+        val gridDates = HistoryCalendarView.buildCalendarGridDates(historyDisplayedMonth)
+        val prevGridDates = if (canGoPrev) {
+            HistoryCalendarView.buildCalendarGridDates(historyDisplayedMonth.minusMonths(1L))
+        } else {
+            emptyList()
+        }
+        val nextGridDates = if (canGoNext) {
+            HistoryCalendarView.buildCalendarGridDates(historyDisplayedMonth.plusMonths(1L))
+        } else {
+            emptyList()
+        }
+        val queryStartDate = prevGridDates.firstOrNull() ?: gridDates.first()
+        val queryEndDate = nextGridDates.lastOrNull() ?: gridDates.last()
+        val summaries = svc.metadataDb.getDailySummariesInDateRange(
+            deviceId = 1L,
+            startDateIso = queryStartDate.toString(),
+            endDateIso = queryEndDate.toString()
+        ).toMutableMap()
+
+        val (todayStart, todayEnd) = DailySummaryEngine.localDayEpochBounds(today, zoneId)
+        val todaySlots = svc.ringStore.queryRange(0, todayStart, minOf(todayEnd, nowSec))
+        val todaySummary = DailySummaryEngine.computeDailySummary(1L, today, todaySlots)
+        if (todaySummary != null) {
+            summaries[today.toString()] = todaySummary
+        }
+
+        val ringBounds = svc.ringStore.getPopulatedEpochBounds(0)
+        val retentionSec = svc.ringStore.getArchiveWindowSec(0)
+        val ringCutoffDate = today.minusDays(13L)
+
+        fun buildDayCells(dates: List<LocalDate>): List<HistoryDayCell> = dates.map { date ->
+            val (dStart, dEnd) = DailySummaryEngine.localDayEpochBounds(date, zoneId)
+            val isFuture = date.isAfter(today)
+            val inRing = !isFuture &&
+                !date.isBefore(ringCutoffDate) &&
+                ringBounds != null &&
+                dEnd >= maxOf(nowSec - retentionSec, ringBounds.first) &&
+                dStart <= ringBounds.second
+            HistoryDayCell(
+                date = date,
+                summary = if (isFuture) null else summaries[date.toString()],
+                dayLengthSec = DailySummaryEngine.localDayLengthSec(date, zoneId),
+                inRingWindow = inRing,
+                isToday = date == today,
+                isFuture = isFuture
+            )
+        }
+
+        val cells = buildDayCells(gridDates)
+        val ev = svc.alertEvaluator
+        historyCalendarView.compactMode = isPhoneLandscape()
+        historyCalendarView.metric = historyMetric
+        historyCalendarView.stat = historyStat
+        historyCalendarView.pm25Warn = ev.pm25WarningThresholdUgm3
+        historyCalendarView.pm25Crit = ev.pm25CriticalThresholdUgm3
+        historyCalendarView.co2Warn = ev.co2WarningThresholdPpm
+        historyCalendarView.co2Crit = ev.co2CriticalThresholdPpm
+        historyCalendarView.selectedDate = historySelectedDate
+        historyCalendarView.canSwipePrev = canGoPrev
+        historyCalendarView.canSwipeNext = canGoNext
+        historyCalendarView.prevCells = buildDayCells(prevGridDates)
+        historyCalendarView.nextCells = buildDayCells(nextGridDates)
+        historyCalendarView.cells = cells
+
+        // Month summary badge (only days belonging to displayedMonth with recordedSec > 0)
+        val monthKey = historyDisplayedMonth.toString()
+        val monthDays = cells.filter {
+            it.date.toString().startsWith(monthKey) && it.summary != null && it.summary.recordedSec > 0L
+        }
+        if (monthDays.isEmpty()) {
+            historyMonthSummaryView.text = getString(R.string.history_month_no_data)
+        } else {
+            val avgPm = monthDays.map { it.summary!!.pm25Mean }.average().toFloat()
+            val avgCo2 = monthDays.map { it.summary!!.co2Mean }.average().roundToInt()
+            val pmStr = String.format(Locale.US, "%.1f", avgPm)
+            historyMonthSummaryView.text = if (isPhoneLandscape()) {
+                getString(R.string.history_month_avg_compact, pmStr, avgCo2, monthDays.size)
+            } else {
+                getString(R.string.history_month_avg_full, pmStr, avgCo2) +
+                    "\n" +
+                    getString(R.string.history_month_logged_days, monthDays.size)
+            }
+        }
+
+        // Selected Day Detail Card
+        val selDate = historySelectedDate
+        val selSummary = summaries[selDate.toString()]
+            ?: svc.metadataDb.getDailySummariesInDateRange(1L, selDate.toString(), selDate.toString())[selDate.toString()]
+        val (selStartSec, selEndSec) = DailySummaryEngine.localDayEpochBounds(selDate, zoneId)
+        val selDayLenSec = DailySummaryEngine.localDayLengthSec(selDate, zoneId)
+        val selSlots = if (!selDate.isAfter(today) && !selDate.isBefore(ringCutoffDate)) {
+            svc.ringStore.queryRange(0, selStartSec, minOf(selEndSec, nowSec))
+        } else {
+            emptyList()
+        }
+        val has15sTimeline = selSlots.isNotEmpty()
+        val selDateFmt = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())
+        historyDetailDateView.text = selDate.format(selDateFmt)
+
+        // Excursions overlapping selected local day (including pinned trips >14d!)
+        val dayExcursions = svc.metadataDb.getExcursions().filter { exc ->
+            val excEnd = exc.endEpochSec ?: nowSec
+            exc.startEpochSec <= selEndSec && excEnd >= selStartSec
+        }
+
+        if (selSummary == null || selSummary.recordedSec <= 0L) {
+            historyDetailCoverageView.text = getString(
+                R.string.history_coverage_fmt,
+                0.0f,
+                (selDayLenSec / 3600L).toInt(),
+                0
+            )
+            historyDetailCoverageView.setTextColor(Color.parseColor("#94A3B8"))
+            historyDetailBadgeView.text = getString(R.string.history_badge_no_data)
+            historyDetailBadgeView.setTextColor(Color.parseColor("#94A3B8"))
+            historyDetailBadgeView.background = roundedRect("#0F172A", dp(12), "#334155", dp(1))
+            historyDetailBadgeView.setPadding(dp(8), dp(3), dp(8), dp(3))
+            historyDetailBadgeView.setOnClickListener(null)
+            historyDetailBadgeView.isClickable = false
+            historyDetailBadgeView.isFocusable = false
+            historyDetailBadgeView.contentDescription = null
+            historyEmptyDayView.visibility = View.VISIBLE
+            historyDetailContentContainer.visibility = View.GONE
+        } else {
+            historyEmptyDayView.visibility = View.GONE
+            historyDetailContentContainer.visibility = View.VISIBLE
+
+            val hours = selSummary.recordedSec / 3600.0f
+            val totalDayHours = (selDayLenSec / 3600L).toInt()
+            val covPct = ((selSummary.recordedSec * 100L) / maxOf(1L, selDayLenSec)).toInt().coerceIn(0, 100)
+            historyDetailCoverageView.text = getString(R.string.history_coverage_fmt, hours, totalDayHours, covPct)
+            val isPartial = selSummary.recordedSec < 18L * 3600L
+            historyDetailCoverageView.setTextColor(
+                Color.parseColor(if (isPartial) "#FCD34D" else "#94A3B8")
+            )
+            historyDetailCoverageView.setTypeface(
+                null,
+                if (isPartial) Typeface.BOLD else Typeface.NORMAL
+            )
+
+            if (has15sTimeline) {
+                val shortDayFmt = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+                historyDetailBadgeView.text = getString(R.string.history_badge_15s_timeline)
+                historyDetailBadgeView.setTextColor(Color.parseColor("#F0F9FF"))
+                historyDetailBadgeView.background = roundedRect("#0369A1", dp(14), "#38BDF8", dp(1))
+                historyDetailBadgeView.setPadding(dp(10), dp(5), dp(10), dp(5))
+                historyDetailBadgeView.contentDescription = getString(
+                    R.string.history_badge_15s_timeline_cd,
+                    selDate.format(shortDayFmt)
+                )
+                historyDetailBadgeView.isClickable = true
+                historyDetailBadgeView.isFocusable = true
+                historyDetailBadgeView.setOnClickListener {
+                    customWindowStartEpochSec = selStartSec
+                    customWindowEndEpochSec = minOf(selEndSec, nowSec).coerceAtLeast(selStartSec + 15L)
+                    savedViewStartEpochSec = null
+                    savedViewEndEpochSec = null
+                    lastViewportCustomWindow = null
+                    switchTab(1)
+                }
+            } else {
+                historyDetailBadgeView.text = getString(R.string.history_badge_summary_only)
+                historyDetailBadgeView.setTextColor(Color.parseColor("#CBD5E1"))
+                historyDetailBadgeView.background = roundedRect("#334155", dp(12), "#475569", dp(1))
+                historyDetailBadgeView.setPadding(dp(8), dp(3), dp(8), dp(3))
+                historyDetailBadgeView.setOnClickListener(null)
+                historyDetailBadgeView.isClickable = false
+                historyDetailBadgeView.isFocusable = false
+                historyDetailBadgeView.contentDescription = null
+            }
+
+            // Symmetric PM2.5 & CO2 stat cards
+            val pmMeanStr = String.format(Locale.US, "%.1f", selSummary.pm25Mean)
+            val pmP50Str = String.format(Locale.US, "%.1f", selSummary.pm25P50)
+            val pmP95Str = String.format(Locale.US, "%.1f", selSummary.pm25P95)
+            val pmPeakStr = String.format(Locale.US, "%.1f", selSummary.pm25Peak8h)
+            historyPm25StatsGrid.text =
+                getString(R.string.history_stat_label_mean, pmMeanStr) + "   " +
+                    getString(R.string.history_stat_label_p50, pmP50Str) + "\n" +
+                    getString(R.string.history_stat_label_p95, pmP95Str) + "   " +
+                    getString(R.string.history_stat_label_max, selSummary.pm25Max)
+            historyPm25PeakView.text = getString(R.string.history_stat_label_peak8h, pmPeakStr)
+
+            val pmEdges = DailySummaryEngine.binEdgesFor(HistogramMetric.PM25, selSummary.histVersion)
+            val pmWarnSec = if (pmEdges != null) {
+                DailySummaryEngine.estimateDurationAboveThresholdSec(
+                    pmEdges, selSummary.pm25HistSlots, ev.pm25WarningThresholdUgm3.toFloat(), selSummary.pm25Max.toFloat()
+                )
+            } else 0L
+            val pmCritSec = if (pmEdges != null) {
+                DailySummaryEngine.estimateDurationAboveThresholdSec(
+                    pmEdges, selSummary.pm25HistSlots, ev.pm25CriticalThresholdUgm3.toFloat(), selSummary.pm25Max.toFloat()
+                )
+            } else 0L
+            val pmWarnTxt = getString(
+                R.string.history_exceed_warn,
+                ev.pm25WarningThresholdUgm3,
+                DailyHistogramView.formatCompactDuration(pmWarnSec)
+            )
+            historyPm25ExceedView.text = if (pmCritSec > 0L) {
+                "$pmWarnTxt  •  ${getString(R.string.history_exceed_warn, ev.pm25CriticalThresholdUgm3, DailyHistogramView.formatCompactDuration(pmCritSec))}"
+            } else {
+                pmWarnTxt
+            }
+            historyPm25ExceedView.setTextColor(
+                Color.parseColor(
+                    when {
+                        pmCritSec > 0L -> "#FB7185"
+                        pmWarnSec > 0L -> "#FCD34D"
+                        else -> "#64748B"
+                    }
+                )
+            )
+
+            historyCo2StatsGrid.text =
+                getString(R.string.history_stat_label_mean, selSummary.co2Mean.roundToInt().toString()) + "   " +
+                    getString(R.string.history_stat_label_p50, selSummary.co2P50.toString()) + "\n" +
+                    getString(R.string.history_stat_label_p95, selSummary.co2P95.toString()) + "   " +
+                    getString(R.string.history_stat_label_max, selSummary.co2Max)
+            historyCo2PeakView.text = getString(R.string.history_stat_label_peak8h, selSummary.co2Peak8h.toString())
+
+            val co2Edges = DailySummaryEngine.binEdgesFor(HistogramMetric.CO2, selSummary.histVersion)
+            val co2WarnSec = if (co2Edges != null) {
+                DailySummaryEngine.estimateDurationAboveThresholdSec(
+                    co2Edges, selSummary.co2HistSlots, ev.co2WarningThresholdPpm.toFloat(), selSummary.co2Max.toFloat()
+                )
+            } else 0L
+            val co2CritSec = if (co2Edges != null) {
+                DailySummaryEngine.estimateDurationAboveThresholdSec(
+                    co2Edges, selSummary.co2HistSlots, ev.co2CriticalThresholdPpm.toFloat(), selSummary.co2Max.toFloat()
+                )
+            } else 0L
+            val co2WarnTxt = getString(
+                R.string.history_exceed_warn,
+                ev.co2WarningThresholdPpm,
+                DailyHistogramView.formatCompactDuration(co2WarnSec)
+            )
+            historyCo2ExceedView.text = if (co2CritSec > 0L) {
+                "$co2WarnTxt  •  ${getString(R.string.history_exceed_warn, ev.co2CriticalThresholdPpm, DailyHistogramView.formatCompactDuration(co2CritSec))}"
+            } else {
+                co2WarnTxt
+            }
+            historyCo2ExceedView.setTextColor(
+                Color.parseColor(
+                    when {
+                        co2CritSec > 0L -> "#FB7185"
+                        co2WarnSec > 0L -> "#FCD34D"
+                        else -> "#64748B"
+                    }
+                )
+            )
+
+            // Histograms
+            historyPm25HistView.histVersion = selSummary.histVersion
+            historyPm25HistView.exactMax = selSummary.pm25Max.toFloat()
+            historyPm25HistView.warnThreshold = ev.pm25WarningThresholdUgm3.toFloat()
+            historyPm25HistView.critThreshold = ev.pm25CriticalThresholdUgm3.toFloat()
+            historyPm25HistView.slotCounts = selSummary.pm25HistSlots
+
+            historyCo2HistView.histVersion = selSummary.histVersion
+            historyCo2HistView.exactMax = selSummary.co2Max.toFloat()
+            historyCo2HistView.warnThreshold = ev.co2WarningThresholdPpm.toFloat()
+            historyCo2HistView.critThreshold = ev.co2CriticalThresholdPpm.toFloat()
+            historyCo2HistView.slotCounts = selSummary.co2HistSlots
+
+            historySummaryNoteView.visibility = if (has15sTimeline) View.GONE else View.VISIBLE
+        }
+
+        // Trip chips for this local day (works on both <=14d and >14d pinned trips)
+        historyTripsContainer.removeAllViews()
+        if (dayExcursions.isEmpty()) {
+            historyTripsHeaderView.visibility = View.GONE
+            historyTripsContainer.visibility = View.GONE
+        } else {
+            val shortDayFmt = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+            historyTripsHeaderView.text = getString(R.string.history_trips_on_day_header, selDate.format(shortDayFmt))
+            historyTripsHeaderView.visibility = View.VISIBLE
+            historyTripsContainer.visibility = View.VISIBLE
+            for (exc in dayExcursions) {
+                val durSec = ((exc.endEpochSec ?: nowSec) - exc.startEpochSec).coerceAtLeast(0L)
+                val prefix = if (exc.isPinned) "📌" else "🚶"
+                val chip = Button(this).apply {
+                    text = "$prefix ${exc.title} (${DailyHistogramView.formatCompactDuration(durSec)})"
+                    isAllCaps = false
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    background = roundedRect("#0F172A", dp(8), "#334155", dp(1))
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(4) }
+                    setOnClickListener {
+                        customWindowStartEpochSec = null
+                        customWindowEndEpochSec = null
+                        savedViewStartEpochSec = null
+                        savedViewEndEpochSec = null
+                        selectedExcursionId = exc.id
+                        switchTab(1)
+                    }
+                }
+                historyTripsContainer.addView(chip)
+            }
+        }
+    }
+
+    // =========================================================================
+    // TAB 4: HARDWARE BRING-UP & PERSISTENT DIAGNOSTIC LOGGING
     // =========================================================================
     private fun buildHardwareBringUpTab(): View {
         val scroll = ScrollView(this).apply {
@@ -3243,6 +4255,16 @@ class MainActivity : AppCompatActivity() {
                     shareHardwareDiagnosticTrace()
                 }
 
+                override fun onClearDailySummariesRequested() {
+                    svc.metadataDb.deleteAllDailySummaries()
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.toast_daily_summaries_cleared),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshHistoryTab()
+                }
+
                 override fun onShowPrivacyDisclosureRequested() {
                     showProminentLocationDisclosureDialog()
                 }
@@ -3266,6 +4288,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onSettingsDismissed() {
                     activeSettingsDialog = null
                     refreshTripsTab()
+                    refreshHistoryTab()
                     renderLiveSnapshot(svc.buildSnapshot())
                     dualPaneSlicerView.invalidate()
                     liveRecentHistoryView.invalidate()

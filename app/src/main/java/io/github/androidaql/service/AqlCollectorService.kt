@@ -28,6 +28,7 @@ import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Typeface
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -50,6 +51,11 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
+import android.view.View
+import android.widget.RemoteViews
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -59,10 +65,14 @@ import io.github.androidaql.ble.QingpingFrameAssembler
 import io.github.androidaql.engine.AlertEvaluator
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.engine.GpsMovementFilter
+import io.github.androidaql.engine.RollingAverageTracker
 import io.github.androidaql.engine.StepMovementEstimator
 import io.github.androidaql.export.XlsxImporter
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.BleCollectionMode
+import io.github.androidaql.storage.DailySummaryEngine
+import io.github.androidaql.storage.DailySummaryRecord
+import io.github.androidaql.storage.ImportedSliceSpec
 import io.github.androidaql.storage.KnownPlace
 import io.github.androidaql.storage.MetadataDatabase
 import io.github.androidaql.ui.MainActivity
@@ -71,6 +81,7 @@ import io.github.androidaql.util.TemperatureUnitFormatter
 import java.io.File
 import java.io.InputStream
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.math.roundToInt
 import java.time.format.DateTimeFormatter
@@ -240,7 +251,9 @@ class AqlCollectorService : Service() {
         val title: String,
         val body: String,
         val hasActiveExcursion: Boolean,
-        val showRequestBackgroundLocationAction: Boolean = false
+        val showRequestBackgroundLocationAction: Boolean = false,
+        val expandedBody: String? = null,
+        val subText: String? = null
     )
 
     data class CompanionIdleSleepInput(
@@ -277,6 +290,8 @@ class AqlCollectorService : Service() {
     val alertEvaluator = AlertEvaluator()
     val gpsMovementFilter = GpsMovementFilter()
     val stepMovementEstimator = StepMovementEstimator()
+    private val rollingAverageTracker = RollingAverageTracker()
+    private var lastFinalizedLocalDate: LocalDate? = null
     private val frameAssembler = QingpingFrameAssembler()
 
     private var bluetoothAdapter: BluetoothAdapter? = null
@@ -566,6 +581,8 @@ class AqlCollectorService : Service() {
         val ringFile = File(filesDir, "device_1.aqlring")
         ringStore = AqlRingBufferStore(ringFile, deviceId = 1L)
         metadataDb.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore)
+        DailySummaryEngine.finalizeCompletedRingDays(ringStore, metadataDb, deviceId = 1L)
+        lastFinalizedLocalDate = LocalDate.now()
         stateMachine.wifiLossDebounceSec = getWifiLossDebounceSec()
         batteryScanProfile = getBatteryScanProfile()
         devConfig = loadDevKeepAliveConfig()
@@ -619,8 +636,9 @@ class AqlCollectorService : Service() {
 
     private fun restoreLastSampleFromRingBuffer() {
         val nowSec = System.currentTimeMillis() / 1000L
-        val recentSlot = ringStore.queryRange(0, nowSec - 24L * 3600L, nowSec)
-            .lastOrNull { it.sampleCount > 0 && it.co2PpmMean > 0 } ?: return
+        val last24hSlots = ringStore.queryRange(0, nowSec - 24L * 3600L, nowSec)
+        rollingAverageTracker.seedFromRingSlots(last24hSlots, nowSec)
+        val recentSlot = last24hSlots.lastOrNull { it.sampleCount > 0 && it.co2PpmMean > 0 } ?: return
         val dev = metadataDb.getPrimaryDevice()
         latestCo2Ppm = recentSlot.co2PpmMean
         latestPm25Ugm3 = recentSlot.pm25Mean.toInt()
@@ -791,6 +809,10 @@ class AqlCollectorService : Service() {
     }
 
     private fun handleDevCommandIntent(intent: Intent) {
+        if (intent.getBooleanExtra("backfill_demo_history", false)) {
+            seedDemoHistoryCalendar(preserveExistingUserState = true)
+            notifyListeners()
+        }
         if (intent.hasExtra("fake_wifi_ssid")) {
             setFakeWifiSsidOverride(intent.getStringExtra("fake_wifi_ssid"))
         }
@@ -2170,6 +2192,11 @@ class AqlCollectorService : Service() {
 
         // Write sample to constant-size .aqlring binary buffer once NDIR CO2 warmup is complete
         if (decoded.hasEnvironmentalMetrics && latestCo2Ppm > 0) {
+            val sampleLocalDate = Instant.ofEpochSecond(nowSec).atZone(ZoneId.systemDefault()).toLocalDate()
+            if (lastFinalizedLocalDate != sampleLocalDate) {
+                DailySummaryEngine.finalizeCompletedRingDays(ringStore, metadataDb, deviceId = 1L, today = sampleLocalDate)
+                lastFinalizedLocalDate = sampleLocalDate
+            }
             refreshEffectiveSpeed()
             val recordSpeed = transition.activeKnownPlaceId == 0 &&
                 (transition.shouldRunGps || latestSpeedSource == StepMovementEstimator.SpeedSource.STEP_CADENCE)
@@ -2197,6 +2224,7 @@ class AqlCollectorService : Service() {
                     gpsAccuracyM = recordedGpsAccuracy
                 )
             )
+            rollingAverageTracker.addSample(nowSec, latestCo2Ppm, latestPm25Ugm3)
             activeExcursionId?.let { excId ->
                 recordActiveExcursionSampleAndPersistIfDue(excId, nowSec)
             }
@@ -3743,23 +3771,38 @@ class AqlCollectorService : Service() {
                 getString(R.string.notif_status_title_waiting_monitor)
         }
 
-        val metricsBody = if (lastSampledFrame != null) {
+        val co2Str = if (latestCo2Ppm > 0) {
+            getString(R.string.notif_status_co2_ppm, latestCo2Ppm)
+        } else {
+            getString(R.string.notif_status_co2_placeholder)
+        }
+        val tempStr = if (lastSampledFrame != null) {
             val useF = TemperatureUnitFormatter.useFahrenheit(this)
-            val tempStr = TemperatureUnitFormatter.format(latestTempC, useF, decimals = 1)
-            val co2Str = if (latestCo2Ppm > 0) {
-                getString(R.string.notif_status_co2_ppm, latestCo2Ppm)
-            } else {
-                getString(R.string.notif_status_co2_placeholder)
-            }
+            TemperatureUnitFormatter.format(latestTempC, useF, decimals = 1)
+        } else {
+            ""
+        }
+        val subText = if (lastSampledFrame != null) {
+            getString(R.string.notif_status_subtext_env, tempStr, latestHumidityPct)
+        } else {
+            null
+        }
+        val metricsBody = if (lastSampledFrame != null) {
             getString(
                 R.string.notif_status_body_metrics,
                 co2Str,
-                latestPm25Ugm3,
-                tempStr,
-                latestHumidityPct
+                latestPm25Ugm3
             )
         } else {
             getString(R.string.notif_status_body_scanning)
+        }
+
+        val expandedBody = if (lastSampledFrame != null) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val rollingLines = RollingAverageTracker.formatExpandedLines(rollingAverageTracker.snapshot(nowSec))
+            if (rollingLines != null) "Now\n\u2003$metricsBody\n$rollingLines" else null
+        } else {
+            null
         }
 
         return StatusNotificationKey(
@@ -3770,8 +3813,73 @@ class AqlCollectorService : Service() {
                 wifiIdentityAccessState = stateMachine.wifiIdentityAccessState,
                 hasFineLocation = hasFineLocationPermission(this),
                 hasBackgroundLocation = hasBackgroundLocationPermission(this)
-            )
+            ),
+            expandedBody = expandedBody,
+            subText = subText
         )
+    }
+
+    private fun boldHeaderPrefix(headerText: String): CharSequence {
+        val sb = SpannableStringBuilder(headerText)
+        val parenIdx = headerText.indexOf(" (")
+        val boldEnd = if (parenIdx >= 0) parenIdx else headerText.length
+        if (boldEnd > 0) {
+            sb.setSpan(StyleSpan(Typeface.BOLD), 0, boldEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return sb
+    }
+
+    private fun boldMetricNumbers(valueLine: String): CharSequence {
+        val sb = SpannableStringBuilder(valueLine)
+        for (prefix in arrayOf("CO₂ ", "PM2.5 ")) {
+            val tagIdx = valueLine.indexOf(prefix)
+            if (tagIdx >= 0) {
+                val valStart = tagIdx + prefix.length
+                var valEnd = valStart
+                while (valEnd < valueLine.length && !valueLine[valEnd].isWhitespace()) {
+                    valEnd++
+                }
+                if (valEnd > valStart) {
+                    sb.setSpan(StyleSpan(Typeface.BOLD), valStart, valEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }
+        return sb
+    }
+
+    private fun buildExpandedStatusRemoteViews(key: StatusNotificationKey): RemoteViews {
+        val rv = RemoteViews(packageName, R.layout.notif_status_expanded)
+        rv.setTextViewText(R.id.notif_expanded_title, key.title)
+        if (key.subText != null) {
+            rv.setViewVisibility(R.id.notif_expanded_env, View.VISIBLE)
+            rv.setTextViewText(R.id.notif_expanded_env, key.subText)
+        } else {
+            rv.setViewVisibility(R.id.notif_expanded_env, View.GONE)
+        }
+        rv.setTextViewText(R.id.notif_expanded_now_vals, boldMetricNumbers(key.body))
+
+        val lines = key.expandedBody?.split('\n').orEmpty()
+        if (lines.size >= 4) {
+            rv.setViewVisibility(R.id.notif_expanded_24h_group, View.VISIBLE)
+            rv.setTextViewText(R.id.notif_expanded_24h_hdr, boldHeaderPrefix(lines[2]))
+            rv.setTextViewText(
+                R.id.notif_expanded_24h_vals,
+                boldMetricNumbers(lines[3].removePrefix("\u2003").trimStart())
+            )
+        } else {
+            rv.setViewVisibility(R.id.notif_expanded_24h_group, View.GONE)
+        }
+        if (lines.size >= 6) {
+            rv.setViewVisibility(R.id.notif_expanded_8h_group, View.VISIBLE)
+            rv.setTextViewText(R.id.notif_expanded_8h_hdr, boldHeaderPrefix(lines[4]))
+            rv.setTextViewText(
+                R.id.notif_expanded_8h_vals,
+                boldMetricNumbers(lines[5].removePrefix("\u2003").trimStart())
+            )
+        } else {
+            rv.setViewVisibility(R.id.notif_expanded_8h_group, View.GONE)
+        }
+        return rv
     }
 
     private fun buildStatusNotification(
@@ -3791,6 +3899,11 @@ class AqlCollectorService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+        if (key.subText != null || key.expandedBody != null) {
+            builder
+                .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+                .setCustomBigContentView(buildExpandedStatusRemoteViews(key))
+        }
 
         if (key.showRequestBackgroundLocationAction) {
             val requestBgIntent = PendingIntent.getActivity(
@@ -4396,6 +4509,7 @@ class AqlCollectorService : Service() {
             defaultHomeSsid = "ChicagoHome-5G"
         )
         val lastSlot = result.lastRow?.slot ?: return
+        reseedRollingTrackerFromRing(nowSec)
         val decoded = buildSyntheticCgdn1Frame(
             co2Ppm = lastSlot.co2PpmMean,
             pm25Ugm3 = lastSlot.pm25Mean.roundToInt(),
@@ -4433,7 +4547,9 @@ class AqlCollectorService : Service() {
                 importNotes = true,
                 defaultHomeSsid = "ChicagoHome-5G",
                 titleOverride = titleOverride
-            )
+            ).also {
+                reseedRollingTrackerFromRing(nowSec)
+            }
         } else {
             XlsxImporter.importPreservingTimestamps(
                 parsed = parsed,
@@ -4446,6 +4562,17 @@ class AqlCollectorService : Service() {
         return result
     }
 
+    private fun reseedRollingTrackerFromRing(nowSec: Long = System.currentTimeMillis() / 1000L) {
+        val last24hSlots = ringStore.queryRange(0, nowSec - 24L * 3600L, nowSec)
+        rollingAverageTracker.seedFromRingSlots(last24hSlots, nowSec)
+    }
+
+    fun ensureCompletedDaysFinalized() {
+        val today = LocalDate.now()
+        DailySummaryEngine.finalizeCompletedRingDays(ringStore, metadataDb, deviceId = 1L, today = today)
+        lastFinalizedLocalDate = today
+    }
+
     fun seedDemoChicagoExcursion(): Long {
         if (metadataDb.getKnownPlaces().isEmpty()) {
             metadataDb.createKnownPlaceWithWifi("Home", "ChicagoHome-5G", "AA:BB:CC:11:22:33")
@@ -4453,6 +4580,298 @@ class AqlCollectorService : Service() {
         return assets.open("demo/sample_trip.xlsx").use { input ->
             importExcursionFromXlsx(input, timeShiftToNow = true)?.excursionId ?: 0L
         }
+    }
+
+    /**
+     * Populates ~42 days of realistic synthetic history spanning >1 month back plus inside the
+     * 14-day `.aqlring` retention window, a pinned trip >14 days ago, and 15s `.aqlring` telemetry
+     * for the showcase cooking-spike day (`anchorDate - 2`) and today.
+     *
+     * When [preserveExistingUserState] is true, existing excursions, daily summaries, Saved Places,
+     * and Wi-Fi overrides are left untouched so dev/user state stays intact.
+     */
+    fun seedDemoHistoryCalendar(
+        anchorDate: LocalDate = LocalDate.now(),
+        preserveExistingUserState: Boolean = false
+    ): LocalDate {
+        val homePlaceId: Int = if (preserveExistingUserState) {
+            metadataDb.getKnownPlaces().firstOrNull()?.id ?: 0
+        } else {
+            for (exc in metadataDb.getExcursions()) {
+                detachActiveExcursionIfMatching(exc.id)
+                metadataDb.deleteExcursion(exc.id)
+            }
+            metadataDb.deleteAllDailySummaries()
+
+            val places = metadataDb.getKnownPlaces()
+            val homePlace = places.firstOrNull { it.label == "Home" }
+                ?: places.firstOrNull()
+                ?: metadataDb.createKnownPlaceWithWifi("Home", "ChicagoHome-5G", "AA:BB:CC:11:22:33")
+            setFakeWifiSsidOverride("ChicagoHome-5G")
+            setManualKnownPlaceOverride(homePlace.id)
+            homePlace.id
+        }
+        val existingDates = if (preserveExistingUserState) {
+            metadataDb.getDailySummariesInDateRange(
+                deviceId = 1L,
+                startDateIso = anchorDate.minusDays(55L).toString(),
+                endDateIso = anchorDate.toString()
+            ).keys
+        } else {
+            emptySet()
+        }
+
+        val zoneId = ZoneId.systemDefault()
+        val nowSec = ((System.currentTimeMillis() / 1000L / 15L) * 15L)
+
+        fun buildSummaryFromBins(
+            date: LocalDate,
+            pmBinsMinutes: IntArray,
+            pmMax: Int,
+            pmPeak8h: Float,
+            co2BinsMinutes: IntArray,
+            co2Max: Int,
+            co2Peak8h: Int
+        ): DailySummaryRecord {
+            val pmSlots = IntArray(pmBinsMinutes.size) { pmBinsMinutes[it] * 4 }
+            val co2Slots = IntArray(co2BinsMinutes.size) { co2BinsMinutes[it] * 4 }
+            val totalSlots = pmSlots.sum().coerceAtLeast(1)
+            val pmEdges = DailySummaryEngine.PM25_BIN_EDGES_V1
+            val co2Edges = DailySummaryEngine.CO2_BIN_EDGES_V1
+            var pmSum = 0.0
+            var co2Sum = 0.0
+            for (i in pmSlots.indices) {
+                pmSum += pmSlots[i] * ((pmEdges[i] + pmEdges[i + 1]) * 0.5)
+            }
+            for (i in co2Slots.indices) {
+                co2Sum += co2Slots[i] * ((co2Edges[i] + co2Edges[i + 1]) * 0.5)
+            }
+            fun percentile(edges: FloatArray, counts: IntArray, p: Double, cap: Float): Float {
+                val target = totalSlots * p
+                var acc = 0
+                for (i in counts.indices) {
+                    val c = counts[i]
+                    if (c > 0 && acc + c >= target) {
+                        val frac = ((target - acc) / c.toDouble()).toFloat().coerceIn(0f, 1f)
+                        return minOf(cap, edges[i] + frac * (edges[i + 1] - edges[i]))
+                    }
+                    acc += c
+                }
+                return cap
+            }
+            val pmMean = (pmSum / totalSlots).toFloat()
+            val co2Mean = (co2Sum / totalSlots).toFloat()
+            return DailySummaryRecord(
+                deviceId = 1L,
+                localDate = date.toString(),
+                recordedSec = totalSlots.toLong() * 15L,
+                slotCount = totalSlots,
+                histVersion = DailySummaryEngine.HIST_VERSION_V1,
+                co2Mean = co2Mean,
+                co2P50 = percentile(co2Edges, co2Slots, 0.5, co2Max.toFloat()).roundToInt(),
+                co2P95 = percentile(co2Edges, co2Slots, 0.95, co2Max.toFloat()).roundToInt(),
+                co2Max = co2Max,
+                co2Peak8h = co2Peak8h,
+                co2HistSlots = co2Slots,
+                pm25Mean = pmMean,
+                pm25P50 = percentile(pmEdges, pmSlots, 0.5, pmMax.toFloat()),
+                pm25P95 = percentile(pmEdges, pmSlots, 0.95, pmMax.toFloat()),
+                pm25Max = pmMax,
+                pm25Peak8h = pmPeak8h,
+                pm25HistSlots = pmSlots,
+                pm10Mean = pmMean * 1.4f,
+                pm10Max = (pmMax * 1.4f).roundToInt(),
+                tempCMin = 19.8f,
+                tempCMean = 21.6f,
+                tempCMax = 23.4f,
+                humidityMean = 43.0f
+            )
+        }
+
+        // Seed past daily summaries (>14d including >1 month back and <=14d, skipping zero-data gap days & -2)
+        val presetsByOffset = mapOf(
+            // Late October – November (>1 month back for month picker & swipe testing; omit -44, -37, -29, -23)
+            -48 to buildSummaryFromBins(anchorDate.minusDays(48), intArrayOf(610, 470, 210, 90, 0, 0, 0, 0, 0), 21, 9.2f, intArrayOf(490, 510, 290, 90, 0, 0, 0, 0, 0), 1180, 860),
+            -47 to buildSummaryFromBins(anchorDate.minusDays(47), intArrayOf(280, 390, 340, 290, 90, 30, 0, 0, 0), 46, 21.4f, intArrayOf(360, 440, 340, 210, 70, 0, 0, 0, 0), 1460, 1040),
+            -46 to buildSummaryFromBins(anchorDate.minusDays(46), intArrayOf(790, 460, 150, 40, 0, 0, 0, 0, 0), 18, 7.1f, intArrayOf(640, 520, 280, 0, 0, 0, 0, 0, 0), 930, 750),
+            -45 to buildSummaryFromBins(anchorDate.minusDays(45), intArrayOf(110, 150, 100, 50, 0, 0, 0, 0, 0), 24, 10.6f, intArrayOf(130, 140, 90, 50, 0, 0, 0, 0, 0), 1120, 840),
+            -43 to buildSummaryFromBins(anchorDate.minusDays(43), intArrayOf(660, 490, 210, 80, 0, 0, 0, 0, 0), 22, 8.9f, intArrayOf(510, 470, 310, 130, 20, 0, 0, 0, 0), 1240, 910),
+            -42 to buildSummaryFromBins(anchorDate.minusDays(42), intArrayOf(520, 460, 270, 150, 40, 0, 0, 0, 0), 33, 14.2f, intArrayOf(420, 450, 330, 180, 60, 0, 0, 0, 0), 1390, 980),
+            -41 to buildSummaryFromBins(anchorDate.minusDays(41), intArrayOf(840, 450, 120, 30, 0, 0, 0, 0, 0), 17, 6.4f, intArrayOf(710, 500, 230, 0, 0, 0, 0, 0, 0), 890, 720),
+            -40 to buildSummaryFromBins(anchorDate.minusDays(40), intArrayOf(740, 500, 160, 40, 0, 0, 0, 0, 0), 19, 7.8f, intArrayOf(320, 390, 310, 240, 150, 30, 0, 0, 0), 1590, 1140),
+            -39 to buildSummaryFromBins(anchorDate.minusDays(39), intArrayOf(590, 480, 240, 110, 20, 0, 0, 0, 0), 29, 12.1f, intArrayOf(460, 490, 310, 140, 40, 0, 0, 0, 0), 1320, 920),
+            -38 to buildSummaryFromBins(anchorDate.minusDays(38), intArrayOf(810, 470, 130, 30, 0, 0, 0, 0, 0), 16, 6.8f, intArrayOf(650, 530, 260, 0, 0, 0, 0, 0, 0), 940, 770),
+            -36 to buildSummaryFromBins(anchorDate.minusDays(36), intArrayOf(80, 160, 290, 520, 250, 100, 40, 0, 0), 74, 29.8f, intArrayOf(440, 490, 310, 160, 40, 0, 0, 0, 0), 1340, 930),
+            -35 to buildSummaryFromBins(anchorDate.minusDays(35), intArrayOf(180, 310, 390, 420, 110, 30, 0, 0, 0), 48, 18.9f, intArrayOf(480, 520, 300, 120, 20, 0, 0, 0, 0), 1260, 880),
+            -34 to buildSummaryFromBins(anchorDate.minusDays(34), intArrayOf(650, 500, 210, 80, 0, 0, 0, 0, 0), 23, 8.7f, intArrayOf(550, 510, 280, 100, 0, 0, 0, 0, 0), 1160, 830),
+            -33 to buildSummaryFromBins(anchorDate.minusDays(33), intArrayOf(190, 210, 110, 40, 0, 0, 0, 0, 0), 21, 9.4f, intArrayOf(170, 200, 130, 50, 0, 0, 0, 0, 0), 1090, 820),
+            -32 to buildSummaryFromBins(anchorDate.minusDays(32), intArrayOf(730, 510, 160, 40, 0, 0, 0, 0, 0), 18, 7.2f, intArrayOf(610, 520, 290, 20, 0, 0, 0, 0, 0), 1020, 790),
+            -31 to buildSummaryFromBins(anchorDate.minusDays(31), intArrayOf(540, 480, 260, 130, 30, 0, 0, 0, 0), 34, 13.8f, intArrayOf(390, 430, 320, 210, 90, 0, 0, 0, 0), 1440, 1010),
+            -30 to buildSummaryFromBins(anchorDate.minusDays(30), intArrayOf(690, 500, 190, 60, 0, 0, 0, 0, 0), 21, 8.3f, intArrayOf(220, 310, 310, 280, 220, 100, 0, 0, 0), 1780, 1340),
+            -28 to buildSummaryFromBins(anchorDate.minusDays(28), intArrayOf(770, 490, 150, 30, 0, 0, 0, 0, 0), 17, 6.9f, intArrayOf(590, 540, 290, 20, 0, 0, 0, 0, 0), 1030, 780),
+            -27 to buildSummaryFromBins(anchorDate.minusDays(27), intArrayOf(430, 450, 310, 190, 60, 0, 0, 0, 0), 36, 15.1f, intArrayOf(410, 460, 320, 180, 70, 0, 0, 0, 0), 1370, 950),
+            -26 to buildSummaryFromBins(anchorDate.minusDays(26), intArrayOf(620, 510, 220, 90, 0, 0, 0, 0, 0), 24, 9.6f, intArrayOf(500, 510, 310, 120, 0, 0, 0, 0, 0), 1190, 850),
+            -25 to buildSummaryFromBins(anchorDate.minusDays(25), intArrayOf(830, 470, 120, 20, 0, 0, 0, 0, 0), 15, 6.1f, intArrayOf(690, 510, 240, 0, 0, 0, 0, 0, 0), 910, 730),
+            -24 to buildSummaryFromBins(anchorDate.minusDays(24), intArrayOf(60, 90, 80, 40, 0, 0, 0, 0, 0), 22, 10.1f, intArrayOf(70, 90, 70, 40, 0, 0, 0, 0, 0), 1140, 870),
+            -22 to buildSummaryFromBins(anchorDate.minusDays(22), intArrayOf(510, 470, 260, 150, 50, 0, 0, 0, 0), 32, 13.7f, intArrayOf(430, 460, 320, 170, 60, 0, 0, 0, 0), 1350, 960),
+            -21 to buildSummaryFromBins(anchorDate.minusDays(21), intArrayOf(750, 490, 160, 40, 0, 0, 0, 0, 0), 19, 7.6f, intArrayOf(560, 510, 310, 60, 0, 0, 0, 0, 0), 1110, 810),
+            -20 to buildSummaryFromBins(anchorDate.minusDays(20), intArrayOf(240, 340, 380, 340, 110, 30, 0, 0, 0), 49, 20.5f, intArrayOf(380, 430, 340, 200, 90, 0, 0, 0, 0), 1490, 1080),
+            // Recent 19 days (skipping -15 & -5 as zero-data days; -2 matched to ring showcase day)
+            -19 to buildSummaryFromBins(anchorDate.minusDays(19), intArrayOf(580, 460, 160, 60, 0, 0, 0, 0, 0), 22, 8.6f, intArrayOf(520, 480, 210, 50, 0, 0, 0, 0, 0), 1120, 810),
+            -18 to buildSummaryFromBins(anchorDate.minusDays(18), intArrayOf(720, 510, 170, 40, 0, 0, 0, 0, 0), 18, 7.4f, intArrayOf(640, 520, 280, 0, 0, 0, 0, 0, 0), 920, 760),
+            -17 to buildSummaryFromBins(anchorDate.minusDays(17), intArrayOf(480, 420, 180, 90, 0, 0, 0, 0, 0), 23, 10.2f, intArrayOf(420, 490, 200, 60, 0, 0, 0, 0, 0), 1140, 840),
+            -16 to buildSummaryFromBins(anchorDate.minusDays(16), intArrayOf(310, 420, 310, 270, 55, 15, 0, 0, 0), 41, 16.8f, intArrayOf(340, 420, 310, 190, 90, 30, 0, 0, 0), 1680, 1120),
+            -14 to buildSummaryFromBins(anchorDate.minusDays(14), intArrayOf(410, 330, 110, 50, 0, 0, 0, 0, 0), 19, 7.9f, intArrayOf(390, 340, 140, 30, 0, 0, 0, 0, 0), 1080, 760),
+            -13 to buildSummaryFromBins(anchorDate.minusDays(13), intArrayOf(820, 490, 110, 20, 0, 0, 0, 0, 0), 16, 6.2f, intArrayOf(680, 510, 250, 0, 0, 0, 0, 0, 0), 910, 740),
+            -12 to buildSummaryFromBins(anchorDate.minusDays(12), intArrayOf(740, 510, 150, 40, 0, 0, 0, 0, 0), 17, 6.9f, intArrayOf(440, 460, 290, 170, 80, 0, 0, 0, 0), 1410, 1050),
+            -11 to buildSummaryFromBins(anchorDate.minusDays(11), intArrayOf(360, 410, 320, 230, 30, 0, 0, 0, 0), 31, 13.4f, intArrayOf(360, 450, 320, 150, 70, 0, 0, 0, 0), 1380, 960),
+            -10 to buildSummaryFromBins(anchorDate.minusDays(10), intArrayOf(60, 140, 240, 570, 260, 130, 40, 0, 0), 68, 31.2f, intArrayOf(490, 540, 280, 110, 20, 0, 0, 0, 0), 1290, 880),
+            -9 to buildSummaryFromBins(anchorDate.minusDays(9), intArrayOf(120, 280, 420, 490, 100, 30, 0, 0, 0), 44, 19.6f, intArrayOf(520, 560, 260, 90, 10, 0, 0, 0, 0), 1230, 840),
+            -8 to buildSummaryFromBins(anchorDate.minusDays(8), intArrayOf(590, 450, 160, 30, 0, 0, 0, 0, 0), 17, 7.1f, intArrayOf(480, 440, 310, 0, 0, 0, 0, 0, 0), 950, 780),
+            -7 to buildSummaryFromBins(anchorDate.minusDays(7), intArrayOf(860, 460, 100, 20, 0, 0, 0, 0, 0), 16, 5.8f, intArrayOf(280, 340, 280, 240, 210, 90, 0, 0, 0), 1720, 1280),
+            -6 to buildSummaryFromBins(anchorDate.minusDays(6), intArrayOf(120, 140, 70, 30, 0, 0, 0, 0, 0), 24, 8.3f, intArrayOf(90, 120, 80, 50, 20, 0, 0, 0, 0), 1360, 910),
+            -4 to buildSummaryFromBins(anchorDate.minusDays(4), intArrayOf(20, 45, 45, 40, 0, 0, 0, 0, 0), 23, 11.4f, intArrayOf(15, 30, 45, 40, 20, 0, 0, 0, 0), 1410, 1020),
+            -3 to buildSummaryFromBins(anchorDate.minusDays(3), intArrayOf(710, 510, 180, 40, 0, 0, 0, 0, 0), 18, 7.5f, intArrayOf(610, 540, 290, 0, 0, 0, 0, 0, 0), 960, 760),
+            -2 to buildSummaryFromBins(anchorDate.minusDays(2), intArrayOf(620, 460, 180, 80, 15, 12, 10, 3, 0), 112, 12.4f, intArrayOf(480, 490, 260, 110, 40, 0, 0, 0, 0), 1380, 890),
+            -1 to buildSummaryFromBins(anchorDate.minusDays(1), intArrayOf(640, 520, 210, 70, 0, 0, 0, 0, 0), 22, 8.8f, intArrayOf(310, 440, 350, 210, 110, 20, 0, 0, 0), 1640, 1160)
+        )
+        for (rec in presetsByOffset.values) {
+            if (rec.localDate !in existingDates) {
+                metadataDb.upsertDailySummary(rec)
+            }
+        }
+
+        // Pinned trip >14 days ago so summary-only days still link pinned excursions
+        if (!preserveExistingUserState || metadataDb.getExcursions().none { it.title == "Clinic Visit & Bus" }) {
+            val pinnedDate = anchorDate.minusDays(16)
+            val pinnedStart = DailySummaryEngine.localDayEpochBounds(pinnedDate, zoneId).first + 9L * 3600L
+            val pinnedEnd = pinnedStart + 6300L // 1h 45m
+            val pinnedSlots = ArrayList<AqlRingBufferStore.RingSlotRecord>(420)
+            var pt = pinnedStart
+            while (pt <= pinnedEnd) {
+                pinnedSlots.add(
+                    AqlRingBufferStore.RingSlotRecord(
+                        bucketEpochSec = pt,
+                        sampleCount = 1,
+                        knownPlaceId = 0,
+                        co2PpmMean = 920,
+                        co2PpmMin = 900,
+                        co2PpmMax = 940,
+                        pm25MeanX10 = 160,
+                        pm25Max = 18,
+                        pm10MeanX10 = 210,
+                        pm10Max = 23,
+                        tempCMeanX10 = 210,
+                        humidityMeanX10 = 440,
+                        batteryPctLast = 84,
+                        rssiDbmLast = -58,
+                        speedMpsX100 = 140,
+                        gpsAccuracyMX10 = 120
+                    )
+                )
+                pt += 15L
+            }
+            metadataDb.createImportedExcursion(
+                deviceId = 1L,
+                startEpochSec = pinnedStart,
+                endEpochSec = pinnedEnd,
+                title = "Clinic Visit & Bus",
+                notes = "",
+                isPinned = true,
+                slices = listOf(
+                    ImportedSliceSpec(pinnedStart, pinnedStart + 1800L, "Bus", ""),
+                    ImportedSliceSpec(pinnedStart + 1800L, pinnedEnd, "Indoor Visit", "")
+                ),
+                pinnedSlots = pinnedSlots
+            )
+        }
+
+        // Write lightweight chronological .aqlring samples across the 14-day window so
+        // 14d top-bar indicators, Today live summary, and Inspect Day in Trips work rapidly.
+        val showcaseDate = anchorDate.minusDays(2L)
+        for (offset in -13..0) {
+            val d = anchorDate.plusDays(offset.toLong())
+            if (offset == -5) continue // zero-data day inside 14d window
+            val (dStart, dEnd) = DailySummaryEngine.localDayEpochBounds(d, zoneId)
+            if (offset == -2) {
+                // 30-min baseline ticks + 15s dense spike during 18:00..18:45
+                val spikeStart = dStart + 18L * 3600L
+                val spikeEnd = dStart + 18L * 3600L + 2700L
+                var ts = dStart
+                while (ts <= dStart + 23L * 3600L - 15L) {
+                    val pm25 = when {
+                        ts in (spikeStart + 720L)..(spikeStart + 900L) -> 112
+                        ts in (spikeStart + 450L) until (spikeStart + 720L) -> 68
+                        ts in (spikeStart + 900L)..(spikeStart + 1500L) -> 42
+                        ts in spikeStart..spikeEnd -> 26
+                        else -> 6
+                    }
+                    val co2 = if (ts in spikeStart..spikeEnd) 1260 else 720
+                    ringStore.writeSample(
+                        AqlRingBufferStore.RawSampleInput(
+                            timestampEpochSec = ts,
+                            knownPlaceId = homePlaceId,
+                            co2Ppm = co2,
+                            pm25Ugm3 = pm25,
+                            pm10Ugm3 = (pm25 * 1.3f).roundToInt(),
+                            tempC = 21.8f,
+                            humidityPct = 42.5f,
+                            batteryPct = 92,
+                            rssiDbm = -55
+                        )
+                    )
+                    ts += if (ts in spikeStart until spikeEnd) 15L else 1800L
+                }
+            } else if (offset == 0) {
+                val endCap = minOf(dEnd, nowSec)
+                val step = 60L
+                var ts = maxOf(dStart, endCap - 16L * 3600L)
+                var idx = 0
+                while (ts <= endCap) {
+                    val pm25 = if (idx % 17 == 0) 14 else 6 + (idx % 5)
+                    val co2 = 680 + ((idx % 14) * 24)
+                    ringStore.writeSample(
+                        AqlRingBufferStore.RawSampleInput(
+                            timestampEpochSec = ts,
+                            knownPlaceId = homePlaceId,
+                            co2Ppm = co2,
+                            pm25Ugm3 = pm25,
+                            pm10Ugm3 = pm25 + 4,
+                            tempC = 21.5f,
+                            humidityPct = 44.0f,
+                            batteryPct = 88,
+                            rssiDbm = -54
+                        )
+                    )
+                    ts += step
+                    idx++
+                }
+            } else {
+                val step = 3600L
+                val spanEnd = if (offset == -4) dStart + 9000L else if (offset == -6) dStart + 21600L else dEnd
+                var ts = dStart
+                while (ts <= spanEnd) {
+                    ringStore.writeSample(
+                        AqlRingBufferStore.RawSampleInput(
+                            timestampEpochSec = ts,
+                            knownPlaceId = homePlaceId,
+                            co2Ppm = 720,
+                            pm25Ugm3 = 8,
+                            pm10Ugm3 = 11,
+                            tempC = 21.4f,
+                            humidityPct = 43.0f,
+                            batteryPct = 90,
+                            rssiDbm = -56
+                        )
+                    )
+                    ts += step
+                }
+            }
+        }
+        ringStore.flush()
+        reseedRollingTrackerFromRing(nowSec)
+        updateOngoingForegroundNotification(force = true)
+        return showcaseDate
     }
 
     private fun appendRawFrameLog(entry: String) {

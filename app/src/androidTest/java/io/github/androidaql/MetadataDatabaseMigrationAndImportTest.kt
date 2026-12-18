@@ -7,6 +7,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.androidaql.export.XlsxExporter
 import io.github.androidaql.export.XlsxImporter
 import io.github.androidaql.storage.AqlRingBufferStore
+import io.github.androidaql.storage.DailySummaryEngine
+import io.github.androidaql.storage.DailySummaryRecord
 import io.github.androidaql.storage.ExcursionRecord
 import io.github.androidaql.storage.KnownPlace
 import io.github.androidaql.storage.MetadataDatabase
@@ -572,6 +574,100 @@ class MetadataDatabaseMigrationAndImportTest {
             db2.close()
             context.deleteDatabase(dbName2)
             tmpDir2.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testSchemaUpgradeFromV3ToV4PreservesDataAndAddsDailySummaryTable() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_upgrade_v3_v4_${System.nanoTime()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            createLegacyBaseSchema(rawDb, includeIsManual = true)
+            rawDb.execSQL(
+                """
+                CREATE TABLE timeline_note (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_epoch_sec INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    created_epoch_sec INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            rawDb.execSQL("CREATE INDEX idx_timeline_note_ts ON timeline_note(timestamp_epoch_sec)")
+            rawDb.insert(
+                "excursion",
+                null,
+                ContentValues().apply {
+                    put("device_id", 1L)
+                    put("start_epoch_sec", 3000L)
+                    put("end_epoch_sec", 3600L)
+                    put("is_pinned", 1)
+                    put("title", "V3 Pinned Trip")
+                    put("notes", "kept across v4")
+                    put("is_manual", 1)
+                }
+            )
+            rawDb.version = 3
+        } finally {
+            rawDb.close()
+        }
+
+        val db = MetadataDatabase(context, dbName)
+        try {
+            assertEquals(4, db.readableDatabase.version)
+            val excursions = db.getExcursions()
+            assertEquals(1, excursions.size)
+            assertEquals("V3 Pinned Trip", excursions[0].title)
+            assertTrue(excursions[0].isPinned)
+
+            val summary = DailySummaryRecord(
+                deviceId = 1L,
+                localDate = "2026-12-16",
+                recordedSec = 82_800L,
+                slotCount = 5520,
+                histVersion = DailySummaryEngine.HIST_VERSION_V1,
+                co2Mean = 790f,
+                co2P50 = 760,
+                co2P95 = 1220,
+                co2Max = 1380,
+                co2Peak8h = 890,
+                co2HistSlots = intArrayOf(1920, 1960, 1040, 440, 160, 0, 0, 0, 0),
+                pm25Mean = 8.6f,
+                pm25P50 = 6.2f,
+                pm25P95 = 18.4f,
+                pm25Max = 112,
+                pm25Peak8h = 12.4f,
+                pm25HistSlots = intArrayOf(2480, 1840, 720, 320, 60, 48, 40, 12, 0),
+                pm10Mean = 11.2f,
+                pm10Max = 140,
+                tempCMin = 19.5f,
+                tempCMean = 21.6f,
+                tempCMax = 23.1f,
+                humidityMean = 43.2f
+            )
+            db.upsertDailySummary(summary)
+
+            val monthMap = db.getDailySummariesForMonth(1L, "2026-12")
+            assertEquals(1, monthMap.size)
+            val loaded = monthMap["2026-12-16"]!!
+            assertEquals(DailySummaryEngine.HIST_VERSION_V1, loaded.histVersion)
+            assertEquals(112, loaded.pm25Max)
+            assertTrue(loaded.pm25HistSlots.contentEquals(summary.pm25HistSlots))
+            assertTrue(loaded.co2HistSlots.contentEquals(summary.co2HistSlots))
+
+            val months = db.getAvailableSummaryMonths(1L)
+            assertEquals(listOf("2026-12" to 1), months)
+            assertEquals(setOf("2026-12-16"), db.getFinalizedLocalDates(1L, "2026-12-01", "2026-12-31"))
+
+            db.deleteAllDailySummaries()
+            assertTrue(db.getDailySummariesForMonth(1L, "2026-12").isEmpty())
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
         }
     }
 }

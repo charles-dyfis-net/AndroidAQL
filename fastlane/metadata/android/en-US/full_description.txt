@@ -6,7 +6,7 @@ KEY FEATURES
 • Live Air Quality Dashboard: View real-time CO2 (ppm), PM2.5 and PM10 (µg/m³), temperature (°F/°C), humidity (%), and monitor battery (when supported), with a scrubbable 15-minute chart and live timestamped notes.
 • 3-Pane Trip Slicer: Inspect CO2 & PM2.5, temperature & humidity, and movement speed on one synchronized, zoomable timeline with an overview minimap and zero-scroll landscape mode.
 • Segments, Notes & Stats: Split trips into labeled legs (bus, train, coffee shop, clinic), trim start/end times, promote notes into splits, and view median (P50), P95, max, and average metrics per segment.
-• 14-Day Rolling History & Pinning: Continuous readings stay in a local 14-day buffer so you can carve a trip even if you forgot to start one—and pin trips to keep them permanently.
+• 14-Day Rolling History, Daily Calendar & Pinning: Browse daily coverage, 8-hour peaks, and exposure histograms on the History calendar—jump directly into any day from the last 14 days to carve a trip, and pin important trips permanently.
 • Excel (.xlsx) Export & Import: Share 4-sheet .xlsx workbooks (Trip, Segments, Notes, and 15-second Samples) for a full trip or any single segment, or import shared AirSlice .xlsx trips back into the app.
 • Custom Threshold Alerts: Optional notifications for high CO2, high PM2.5, and low monitor battery.
 • Battery-Friendly Auto-Resume: Link your monitor via Android Companion Device support so AirSlice sleeps without a persistent notification while the monitor is away and wakes automatically when it returns.
@@ -21,7 +21,7 @@ HARDWARE SUPPORT & DEMO MODE
 • No monitor yet? Enable built-in Demo Data Mode in Help or Settings to try live charts and a sample trip without hardware, or import a shared .xlsx trip.
 
 PRIVACY & OPEN SOURCE
-Everything stays on your phone—no accounts, cloud sync, analytics, or ads. Unpinned 14-day data ages out automatically, and nothing leaves your device unless you share an .xlsx export or diagnostic log yourself.
+Everything stays on your phone—no accounts, cloud sync, analytics, or ads. Unpinned 14-day 15-second telemetry ages out automatically (while strictly non-location daily environmental summaries remain clearable anytime in Settings), and nothing leaves your device unless you share an .xlsx export or diagnostic log yourself.
 
 Open source: github.com/charles-dyfis-net/AndroidAQL
 Not affiliated with or endorsed by Qingping; the name is used only to identify compatible hardware.

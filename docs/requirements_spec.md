@@ -72,8 +72,9 @@ Using SQLite for continuous 10–15 second time-series ingestion (`~8,640 rows/d
 2. **Pinned Excursion Archive ("Freeze on Pin"):**
    * During the 14-day full-resolution window (Archive 0), retrospective session slicing reads directly from the ring buffer.
    * When a user flags an `EXCURSION` for indefinite retention (`is_pinned = true`), the raw Archive 0 sensor and movement slots covering `[excursion.start_ts, excursion.end_ts]` are copied into a dedicated immutable **Pinned Excursion Store** (`PINNED_SLICE_DATA`), allowing the ring buffer to keep wrapping around indefinitely without losing advocacy data.
-3. **SQLite (Room) Strictly for Low-Volume Relational Metadata:**
-   * Stores `MONITOR_DEVICE`, `KNOWN_PLACE`, `EXCURSION`, and `SESSION_SLICE` (hundreds of rows total).
+3. **SQLite Metadata & Long-Term Daily Environmental Summaries:**
+   * Stores `MONITOR_DEVICE`, `KNOWN_PLACE`, `EXCURSION`, `SESSION_SLICE`, `TIMELINE_NOTE`, and `PINNED_SLICE_DATA`, plus `DAILY_SUMMARY` (`DB_VERSION = 4`).
+   * `DAILY_SUMMARY` stores strictly environmental per-day aggregate stats (`mean`, `p50`, `p95`, `max`, `peak_8h`) and versioned (`AH` v1) 9-bin distribution histograms (`co2_hist_blob`, `pm25_hist_blob`) lazily rolled up from completed days in `.aqlring`—with **zero** GPS, movement speed, Wi-Fi, or Saved Place identifiers—allowing multi-month browsing on the **History** tab even after 15-second slots rotate out after 14 days. Users can clear `DAILY_SUMMARY` anytime via **⚙️ Settings → Clear Daily Summaries**.
 
 ```mermaid
 erDiagram
@@ -208,7 +209,7 @@ erDiagram
   1. **Whole-Trip Retention:** Toggling `EXCURSION.is_pinned = true` (from the trip header pill `⏳ 14d • 📌 Pin`, **Manage Trip**, or the ongoing notification `"Bookmark Trip"` action) freezes the trip's raw Archive 0 data into `PINNED_SLICE_DATA` (`AQLP`). Manually carved trips from **`14d Window`** are automatically pinned (`is_pinned = true`) on creation, and renaming an unpinned auto-recorded trip pre-selects pinning. Unpinning a trip whose raw data has already rolled out of the 14-day ring buffer warns and deletes through the same confirmation flow as trip deletion.
   2. **Boundary Trimming Instead of Per-Slice Pinning:** Rather than pinning individual segments, unwanted leading or trailing spans (such as dead time at Home or a post-outing buffer) can be dropped cleanly via **`🗑️ Drop #1`** / **`🗑️ Drop #N`**, which updates `[excursion.start_ts, excursion.end_ts]` and re-extracts `PINNED_SLICE_DATA` if pinned so only the desired excursion span is kept.
 
-### 4.2 Default 14-Day Ring Specification
+* **Long-Term Daily Environmental Summaries (`DAILY_SUMMARY`):** Completed local calendar days are lazily summarized into SQLite before `.aqlring` overwrites old slots (at service startup, midnight sample crossover, or when opening the **History** tab). These aggregate stats and versioned 9-bin histograms contain no location, speed, Wi-Fi, or place metadata and are retained indefinitely (or until cleared in **⚙️ Settings → Clear Daily Summaries**).
 Each `MONITOR_DEVICE` ring buffer file is pre-allocated with a single high-resolution archive (preserving `mean`, `min`, and `max` within each 15-second bucket):
 
 | Archive Tier | Step Size | Retention Horizon | Slot Count | Purpose |
@@ -315,9 +316,10 @@ Because the target end user is focused on health, transit, and advocacy rather t
 ```mermaid
 flowchart TD
     Header["Top Bar: App Title + '⚙️ Settings' Modal"] --> SettingsModal["Settings & Places Modal:\n• Temperature Unit (Auto / °F / °C)\n• Saved Wi-Fi Places (GPS Off)\n• In-Place Alert Thresholds\n• Reusable Segment Presets"]
-    Nav["Bottom Navigation Bar (3 Tabs)"] --> Tab1["1. Now (Live + Recent History)"]
+    Nav["Bottom Navigation Bar (3 + 1 Tabs)"] --> Tab1["1. Now (Live + Recent History)"]
     Nav --> Tab2["2. Trips (View / Edit Slicer)"]
-    Nav --> Tab3["3. HW Test (Bring-Up & JSONL Trace)"]
+    Nav --> Tab3["3. History (Calendar + Daily Histograms)"]
+    Nav --> Tab4["4. HW Test (Dev Mode: Bring-Up & JSONL Trace)"]
 
     Tab1 --> ContextBanner["Status Pill: 'At Home (GPS Off)'\nor 'On a Trip (GPS Active)'"]
     Tab1 --> LiveCard["Glanceable CO2 + PM2.5 + Temp (°F/°C) Hero Card"]
@@ -327,7 +329,9 @@ flowchart TD
     OrientationCheck -->|Portrait| PortraitTrip["• Trip Picker & '🗓️ 14d Window' Carve Selector\n• View / Edit Mode Toggle\n• 3-Pane Graph Stack\n• Segment Cards with '✏️ Edit' Modal"]
     OrientationCheck -->|Landscape| LandscapeTrip["Zero-Scroll Full-Screen 3-Pane Graph Stack\n(Segment list & 14d selector hidden)"]
 
-    Tab3 --> HwTrace["Persistent JSONL Trace ('hw_bringup_trace.jsonl')\n+ GATT Inspector & 3-Mode BLE Testbench"]
+    Tab3 --> HistoryCal["• 7-Column Water-Level Calendar (PM2.5 / CO₂ / Alerts)\n• 9-Bin Daily Histograms + Threshold Lines\n• One-Tap '15s timeline ↗' Pill to Trips (≤ 14d)"]
+
+    Tab4 --> HwTrace["Persistent JSONL Trace ('hw_bringup_trace.jsonl')\n+ GATT Inspector & 3-Mode BLE Testbench"]
 ```
 
 ### 8.3 Key Screen Workflows & Ergonomics
@@ -362,9 +366,14 @@ flowchart TD
 5. **Android 15+ Edge-to-Edge Window Insets:**
    * Uses `Theme.MaterialComponents.DayNight.NoActionBar` and applies `WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()` padding on the root view so neither the top header nor the bottom navigation bar overlaps the system status bar, camera cutout, or gesture navigation bar.
 
-#### C. Useful, Non-Intrusive Foreground Service Notification
-* Android requires a persistent notification for background BLE/location collection. Rather than generic boilerplate (*"App is running in the background"*), the ongoing silent notification displays live telemetry on the lock screen:
-  * **At Home:** `🏠 Home (GPS Off) • CO₂: 610 ppm • PM2.5: 3 µg/m³`
+#### C. History Calendar & Daily Histograms (`3. History`)
+* **7-Column Monthly Calendar:** Displays proportional bottom-up water-level coverage fills (`recordedSec / dayLengthSec`), top cyan edge cues for days still in the 14-day `.aqlring` window, top-right alert dots when any threshold was exceeded, metric/stat selectors (`PM2.5` / `CO₂` / `Alerts` × `Mean` / `p50` / `p95` / `Max`), horizontal month swiping, and an inline month-picker dialog.
+* **Selected-Day Detail & Histograms:** Displays symmetric `PM2.5` and `CO₂` stat cards (`Mean`, `p50`, `p95`, `Max`, `Max 8h avg`, and interpolated threshold exceedance durations) alongside 9-bin `DailyHistogramView` charts with staggered 2-row labels and custom threshold lines. Days within the 14-day window expose the **`15s timeline ↗`** header action pill to load that full local day into `DualPaneSlicerView` (using pixel-column min/max decimation for smooth 24-hour rendering).
+* **Responsive Landscape:** Tablet Landscape (`sw ≥ 600dp`) keeps the top app bar and splits calendar and detail 50/50; Phone Landscape (`sw < 600dp`) hides the top header bar and slims the bottom bar so the entire month calendar fits on the left while the detail card and histograms scroll independently on the right.
+
+#### D. Useful, Non-Intrusive Foreground Service Notification
+* Android requires a persistent notification for background BLE/location collection. Rather than generic boilerplate (*"App is running in the background"*), the ongoing silent notification displays concise live metrics when collapsed (`CO₂ 497 ppm • PM2.5 14 µg/m³`) and uses `DecoratedCustomViewStyle` when expanded to show `temp • RH`, symmetric **Now**, **24h avg**, and **8h avg** (`CO₂` & `PM2.5`) blocks maintained via an `O(1)` in-memory 5-minute bucket ring (`RollingAverageTracker`):
+  * **At Home:** `🏠 At Home (GPS Off)` — expanded blocks `Now`, `24h avg (21.5h)`, and `8h avg (8.0h)` with `CO₂ <v> ppm • PM2.5 <v> µg/m³`
   * **On a Trip:** `🚶 On a Trip (34m) • CO₂: 1,180 ppm • PM2.5: 9 µg/m³` (with a quick action button: **"Bookmark Trip"**)
 
 ---

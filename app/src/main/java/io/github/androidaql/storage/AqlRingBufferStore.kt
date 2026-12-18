@@ -394,6 +394,20 @@ class AqlRingBufferStore(
                     desc.dataOffsetBytes.toLong(),
                     (desc.slotCount * SLOT_SIZE_BYTES).toLong()
                 )
+            } else if (stepsElapsed >= 64L) {
+                val firstClearSlotIdx = Math.floorMod((desc.lastBucketSec / step) + 1L, desc.slotCount.toLong()).toInt()
+                val totalToClear = stepsElapsed.toInt()
+                val firstSpan = min(totalToClear, desc.slotCount - firstClearSlotIdx)
+                clearDataRegion(
+                    desc.dataOffsetBytes.toLong() + firstClearSlotIdx.toLong() * SLOT_SIZE_BYTES,
+                    firstSpan.toLong() * SLOT_SIZE_BYTES
+                )
+                if (totalToClear > firstSpan) {
+                    clearDataRegion(
+                        desc.dataOffsetBytes.toLong(),
+                        (totalToClear - firstSpan).toLong() * SLOT_SIZE_BYTES
+                    )
+                }
             } else {
                 val zeroSlot = ByteBuffer.allocate(SLOT_SIZE_BYTES)
                 val lastBucketIndex = desc.lastBucketSec / step
@@ -601,6 +615,7 @@ class AqlRingBufferStore(
         endEpochSec: Long
     ): List<RingSlotRecord> {
         val desc = descriptors[archiveIndex]
+        if (desc.lastBucketSec < 0L && activeSlots[archiveIndex] == null) return emptyList()
         val step = desc.stepSec.toLong()
         val alignedStart = (startEpochSec / step) * step
         val alignedEnd = (endEpochSec / step) * step
@@ -611,37 +626,165 @@ class AqlRingBufferStore(
         val active = activeSlots[archiveIndex]
 
         if (totalRequestedSteps <= desc.slotCount) {
-            var bucket = alignedStart
-            while (bucket <= alignedEnd) {
-                val slotIdx = ((bucket / step) % desc.slotCount).toInt()
-                val offset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
-                val slot = if (active != null && offset == active.slotOffset) {
-                    active.record
-                } else {
-                    readSlotAtOffset(offset)
-                }
-                if (slot != null && slot.sampleCount > 0 && slot.bucketEpochSec == bucket) {
-                    results.add(slot)
-                }
-                bucket += step
+            val startSlotIdx = Math.floorMod(alignedStart / step, desc.slotCount.toLong()).toInt()
+            val steps = totalRequestedSteps.toInt()
+            val firstSpan = min(steps, desc.slotCount - startSlotIdx)
+            readContiguousSlots(
+                desc = desc,
+                startSlotIdx = startSlotIdx,
+                slotCountToRead = firstSpan,
+                active = active,
+                expectedStartBucket = alignedStart,
+                step = step,
+                alignedStart = alignedStart,
+                alignedEnd = alignedEnd,
+                out = results
+            )
+            if (steps > firstSpan) {
+                readContiguousSlots(
+                    desc = desc,
+                    startSlotIdx = 0,
+                    slotCountToRead = steps - firstSpan,
+                    active = active,
+                    expectedStartBucket = alignedStart + firstSpan.toLong() * step,
+                    step = step,
+                    alignedStart = alignedStart,
+                    alignedEnd = alignedEnd,
+                    out = results
+                )
             }
         } else {
-            for (slotIdx in 0 until desc.slotCount) {
-                val offset = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
-                val slot = if (active != null && offset == active.slotOffset) {
-                    active.record
-                } else {
-                    readSlotAtOffset(offset)
-                }
-                if (slot != null && slot.sampleCount > 0 &&
-                    slot.bucketEpochSec in alignedStart..alignedEnd
-                ) {
-                    results.add(slot)
-                }
-            }
+            readContiguousSlots(
+                desc = desc,
+                startSlotIdx = 0,
+                slotCountToRead = desc.slotCount,
+                active = active,
+                expectedStartBucket = null,
+                step = step,
+                alignedStart = alignedStart,
+                alignedEnd = alignedEnd,
+                out = results
+            )
             results.sortBy { it.bucketEpochSec }
         }
         return results
+    }
+
+    /**
+     * Scans the circular archive in 64 KB chunks (plus any dirty in-memory active slot) and
+     * returns `(minBucketEpochSec, maxBucketEpochSec)` for all populated slots, or `null` if empty.
+     */
+    @Synchronized
+    fun getPopulatedEpochBounds(archiveIndex: Int = 0): Pair<Long, Long>? {
+        val desc = descriptors.getOrNull(archiveIndex) ?: return null
+        val active = activeSlots[archiveIndex]
+        if (desc.lastBucketSec < 0L) {
+            val rec = active?.record
+            return if (rec != null && rec.sampleCount > 0 && rec.bucketEpochSec > 0L) {
+                rec.bucketEpochSec to rec.bucketEpochSec
+            } else {
+                null
+            }
+        }
+        val totalSlots = desc.slotCount
+        if (totalSlots <= 0) return null
+
+        val chunkSlots = 2048
+        val chunkBuf = ByteBuffer.allocate(min(chunkSlots, totalSlots) * SLOT_SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        var minBucket = Long.MAX_VALUE
+        var maxBucket = Long.MIN_VALUE
+        var slotIdx = 0
+        while (slotIdx < totalSlots) {
+            val count = min(chunkSlots, totalSlots - slotIdx)
+            val byteLen = count * SLOT_SIZE_BYTES
+            val offsetStart = desc.dataOffsetBytes.toLong() + slotIdx.toLong() * SLOT_SIZE_BYTES
+            chunkBuf.clear()
+            chunkBuf.limit(byteLen)
+            if (!readFullyAt(offsetStart, chunkBuf)) break
+            chunkBuf.flip()
+            for (i in 0 until count) {
+                val basePos = i * SLOT_SIZE_BYTES
+                val slotOffset = offsetStart + basePos.toLong()
+                if (active != null && slotOffset == active.slotOffset) {
+                    val rec = active.record
+                    if (rec.sampleCount > 0 && rec.bucketEpochSec > 0L) {
+                        minBucket = min(minBucket, rec.bucketEpochSec)
+                        maxBucket = max(maxBucket, rec.bucketEpochSec)
+                    }
+                } else {
+                    val sampleCount = chunkBuf.getShort(basePos + 4).toInt() and 0xFFFF
+                    if (sampleCount > 0) {
+                        val bucketEpochSec = chunkBuf.getInt(basePos).toLong() and 0xFFFF_FFFFL
+                        if (bucketEpochSec > 0L) {
+                            minBucket = min(minBucket, bucketEpochSec)
+                            maxBucket = max(maxBucket, bucketEpochSec)
+                        }
+                    }
+                }
+            }
+            slotIdx += count
+        }
+        return if (minBucket <= maxBucket) minBucket to maxBucket else null
+    }
+
+    private fun readContiguousSlots(
+        desc: ArchiveDescriptor,
+        startSlotIdx: Int,
+        slotCountToRead: Int,
+        active: ActiveSlotBuffer?,
+        expectedStartBucket: Long?,
+        step: Long,
+        alignedStart: Long,
+        alignedEnd: Long,
+        out: MutableList<RingSlotRecord>
+    ) {
+        if (slotCountToRead <= 0) return
+        val chunkSlots = 2048
+        val chunkBuf = ByteBuffer.allocate(min(chunkSlots, slotCountToRead) * SLOT_SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        var remaining = slotCountToRead
+        var curSlotIdx = startSlotIdx
+        var stepOffset = 0L
+        while (remaining > 0) {
+            val count = min(chunkSlots, remaining)
+            val byteLen = count * SLOT_SIZE_BYTES
+            val offsetStart = desc.dataOffsetBytes.toLong() + curSlotIdx.toLong() * SLOT_SIZE_BYTES
+            chunkBuf.clear()
+            chunkBuf.limit(byteLen)
+            if (!readFullyAt(offsetStart, chunkBuf)) break
+            chunkBuf.flip()
+            for (i in 0 until count) {
+                val basePos = i * SLOT_SIZE_BYTES
+                val slotOffset = offsetStart + basePos.toLong()
+                val expectedBucket = expectedStartBucket?.plus(stepOffset * step)
+                if (active != null && slotOffset == active.slotOffset) {
+                    val rec = active.record
+                    if (rec.sampleCount > 0 &&
+                        rec.bucketEpochSec in alignedStart..alignedEnd &&
+                        (expectedBucket == null || rec.bucketEpochSec == expectedBucket)
+                    ) {
+                        out.add(rec)
+                    }
+                    chunkBuf.position(basePos + SLOT_SIZE_BYTES)
+                } else {
+                    val slotBucket = chunkBuf.getInt(basePos).toLong() and 0xFFFF_FFFFL
+                    val sampleCount = chunkBuf.getShort(basePos + 4).toInt() and 0xFFFF
+                    if (sampleCount > 0 &&
+                        slotBucket in alignedStart..alignedEnd &&
+                        (expectedBucket == null || slotBucket == expectedBucket)
+                    ) {
+                        chunkBuf.position(basePos)
+                        out.add(decodeSlotFromBuffer(chunkBuf))
+                    } else {
+                        chunkBuf.position(basePos + SLOT_SIZE_BYTES)
+                    }
+                }
+                stepOffset++
+            }
+            curSlotIdx += count
+            remaining -= count
+        }
     }
 
     /**

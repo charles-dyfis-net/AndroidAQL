@@ -724,6 +724,15 @@ class DualPaneSlicerView(context: Context) : View(context) {
         val startIdx = if (prevBeforeView >= 0) prevBeforeView else 0
         val endIdx = if (nextAfterView >= 0) nextAfterView else slots.lastIndex
         val visibleSlots = slots.filter { it.bucketEpochSec in viewMinTs..viewMaxTs }.ifEmpty { slots }
+        val drawIndices = decimateVisibleSlots(
+            slots = slots,
+            startIdx = startIdx,
+            endIdx = endIdx,
+            viewMinTs = viewMinTs,
+            viewMaxTs = viewMaxTs,
+            plotWidthPx = plotW,
+            dropoutGraceSec = dropoutGracePeriodSec
+        )
 
         // 1 & 1b. Clip background zones and dropout bands to plot width across panes
         canvas.save()
@@ -786,12 +795,13 @@ class DualPaneSlicerView(context: Context) : View(context) {
         var prevX = 0f
         var prevYCo2 = 0f
         var prevYPm = 0f
-        for (i in startIdx..endIdx) {
+        for (pos in drawIndices.indices) {
+            val i = drawIndices[pos]
             val s = slots[i]
             val x = tsToViewX(s.bucketEpochSec)
             val yCo2 = co2ToY(s.co2PpmMean)
             val yPm = topPaneBot - (s.pm25Mean / maxPm25).coerceIn(0f, 1f) * max(1f, topPaneH - headerBandPx)
-            if (i == startIdx) {
+            if (pos == 0) {
                 co2Path.moveTo(x, yCo2)
                 pm25Path.moveTo(x, yPm)
             } else {
@@ -856,12 +866,13 @@ class DualPaneSlicerView(context: Context) : View(context) {
         humidityInterpPath.reset()
         var prevYT = 0f
         var prevYH = 0f
-        for (i in startIdx..endIdx) {
+        for (pos in drawIndices.indices) {
+            val i = drawIndices[pos]
             val s = slots[i]
             val x = tsToViewX(s.bucketEpochSec)
             val yT = tempToY(s.tempCMean)
             val yH = humToY(s.humidityPctMean)
-            if (i == startIdx) {
+            if (pos == 0) {
                 tempPath.moveTo(x, yT)
                 humidityPath.moveTo(x, yH)
             } else {
@@ -975,7 +986,8 @@ class DualPaneSlicerView(context: Context) : View(context) {
         var prevCollectedTs = 0L
         var prevSpeedX = 0f
         var prevYSpd = 0f
-        for (i in startIdx..endIdx) {
+        for (pos in drawIndices.indices) {
+            val i = drawIndices[pos]
             val s = slots[i]
             val x = tsToViewX(s.bucketEpochSec)
             if (!isLocationCollected(s)) {
@@ -2140,6 +2152,96 @@ class DualPaneSlicerView(context: Context) : View(context) {
          * Live charts track the rightmost reading until the user scrubs left, and re-attach
          * automatically once a detached cursor scrolls past the trailing window.
          */
+        fun decimateVisibleSlots(
+            slots: List<AqlRingBufferStore.RingSlotRecord>,
+            startIdx: Int,
+            endIdx: Int,
+            viewMinTs: Long,
+            viewMaxTs: Long,
+            plotWidthPx: Float,
+            dropoutGraceSec: Long
+        ): IntArray {
+            if (endIdx < startIdx || slots.isEmpty()) return IntArray(0)
+            val safeStart = startIdx.coerceIn(0, slots.lastIndex)
+            val safeEnd = endIdx.coerceIn(safeStart, slots.lastIndex)
+            val count = safeEnd - safeStart + 1
+            val maxCols = max(2, plotWidthPx.toInt())
+            if (count <= maxCols * 2) {
+                return IntArray(count) { safeStart + it }
+            }
+
+            val spanSec = max(STEP_SEC, viewMaxTs - viewMinTs).toDouble()
+            val out = ArrayList<Int>(min(count, maxCols * 4))
+
+            var bucketCol = -1
+            var bucketFirst = -1
+            var bucketLast = -1
+            var bucketMinCo2Idx = -1
+            var bucketMaxCo2Idx = -1
+            var bucketMaxPm25Idx = -1
+
+            fun flushBucket() {
+                if (bucketFirst < 0) return
+                val candidates = intArrayOf(
+                    bucketFirst,
+                    bucketMinCo2Idx,
+                    bucketMaxCo2Idx,
+                    bucketMaxPm25Idx,
+                    bucketLast
+                )
+                candidates.sort()
+                var lastEmitted = -1
+                for (c in candidates) {
+                    if (c >= 0 && c != lastEmitted) {
+                        if (out.isEmpty() || out.last() < c) {
+                            out.add(c)
+                        }
+                        lastEmitted = c
+                    }
+                }
+                bucketFirst = -1
+            }
+
+            for (i in safeStart..safeEnd) {
+                val s = slots[i]
+                val col = (((s.bucketEpochSec - viewMinTs).toDouble() / spanSec) * maxCols)
+                    .toInt()
+                    .coerceIn(0, maxCols - 1)
+                val hasGap = i > safeStart &&
+                    (s.bucketEpochSec - slots[i - 1].bucketEpochSec) > dropoutGraceSec
+                val mobilityChanged = i > safeStart &&
+                    ((s.knownPlaceId == 0 && s.speedMps != null) !=
+                        (slots[i - 1].knownPlaceId == 0 && slots[i - 1].speedMps != null))
+
+                if (hasGap || mobilityChanged) {
+                    if (bucketFirst >= 0) {
+                        bucketLast = i - 1
+                        flushBucket()
+                    } else if (out.isEmpty() || out.last() < i - 1) {
+                        out.add(i - 1)
+                    }
+                } else if (col != bucketCol && bucketFirst >= 0) {
+                    flushBucket()
+                }
+
+                if (bucketFirst < 0) {
+                    bucketCol = col
+                    bucketFirst = i
+                    bucketLast = i
+                    bucketMinCo2Idx = i
+                    bucketMaxCo2Idx = i
+                    bucketMaxPm25Idx = i
+                } else {
+                    bucketLast = i
+                    if (s.co2PpmMean < slots[bucketMinCo2Idx].co2PpmMean) bucketMinCo2Idx = i
+                    if (s.co2PpmMean > slots[bucketMaxCo2Idx].co2PpmMean) bucketMaxCo2Idx = i
+                    if (s.pm25MeanX10 > slots[bucketMaxPm25Idx].pm25MeanX10) bucketMaxPm25Idx = i
+                }
+            }
+            flushBucket()
+            return out.toIntArray()
+        }
+
         fun resolveCursorOnSlotsUpdated(
             followLatestEdge: Boolean,
             isFollowingLiveEdge: Boolean,

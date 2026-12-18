@@ -2,9 +2,9 @@
 
 **`AirSlice: CO2 & PM2.5 Air Log`** (**`AirSlice`**) is an Android application (**Android 13+ / API 33+**) that turns a **Qingping Air Monitor Lite (`CGDN1`)** into a cloud-free, field-portable environmental recorder and retrospective trip slicer for **CO₂, PM2.5, PM10, Temperature, and Relative Humidity**.
 
-| Live **Now** Dashboard | **Trips** — 3-Pane Synchronized Telemetry Timeline |
-| :---: | :---: |
-| [<img src="docs/screenshots/now_dashboard.webp" width="260" alt="Live Now Dashboard">](docs/screenshots/now_dashboard.webp) | [<img src="docs/screenshots/trips_view_mode.webp" width="260" alt="Trips 3-Pane Slicer with Overview Minimap and Zoom Controls">](docs/screenshots/trips_view_mode.webp) |
+| Live **Now** Dashboard | **Trips** — 3-Pane Telemetry Slicer | **History** — Daily Calendar & Histograms |
+| :---: | :---: | :---: |
+| [<img src="docs/screenshots/now_dashboard.webp" width="220" alt="Live Now Dashboard">](docs/screenshots/now_dashboard.webp) | [<img src="docs/screenshots/trips_view_mode.webp" width="220" alt="Trips 3-Pane Slicer with Overview Minimap and Zoom Controls">](docs/screenshots/trips_view_mode.webp) | [<img src="docs/screenshots/history_calendar.webp" width="220" alt="History Calendar and Daily Distribution Histograms">](docs/screenshots/history_calendar.webp) |
 
 ---
 
@@ -61,7 +61,12 @@ The **Qingping Air Monitor Lite (`CGDN1`)** packs research-grade environmental s
 * **Safe View vs. Edit Modes & Zero-Scroll Landscape:** Scrub cleanly by default, or switch to **Edit Mode** to split segments, drag or nudge shared dividers, trim start/end legs, label segments, promote timeline notes into splits, and rotate to **Landscape** for zero-scroll editing.
 * **Long-Trip Zoom, Pan & Overview Minimap:** Scrub or tap the **Overview Minimap**, pinch-to-zoom and two-finger pan, or focus any segment directly. See **[How Trips, Segments, and Splits Work](docs/trip_slicing_guide.md)** for the complete walkthrough.
 
-### 3. Power-User & Hardware Diagnostics
+### 3. **History** Calendar, Daily Histograms & Rolling Ongoing Averages
+* **Daily Coverage & Exposure Calendar:** Browse historical days at a glance using proportional bottom-up coverage fills, `Mean` / `p50` / `p95` / `Max` toggles across `PM2.5`, `CO₂`, and `Alerts`, month swiping/picking, and a 14-day high-resolution indicator.
+* **Selected-Day Distribution Histograms:** Inspect 9-bin `PM2.5` and `CO₂` time-in-range histograms with your configured Warning and Critical threshold lines drawn directly over the bars, 8-hour peak readouts, and a one-tap **`15s timeline ↗`** header action pill to jump straight into **Trips** for any day still in the 14-day ring buffer (plus links to any pinned trips on older days). Daily environmental summaries stay strictly local and contain no location or movement data.
+* **Expanded Ongoing Notification:** Expand the ongoing status notification to view rolling **24-hour** and **8-hour** (`CO₂` & `PM2.5`) averages alongside coverage duration, maintained in memory with zero extra wakeups.
+
+### 4. Power-User & Hardware Diagnostics
 * Optional **`⚙️ Settings → Advanced → Developer Mode`** (off by default) reveals the **`HW Test`** tab for live BLE/GATT inspection and enables [`scripts/analyze-hw-trace`](scripts/analyze-hw-trace) CLI commands for Wi-Fi provisioning and stock-to-ESPHome HTTP OTA (separate from **`Demo Data Mode`** under **`Advanced`**).
 * See **[How Your Monitor Works with `AirSlice`](docs/how_cgdn1_works.md)** for Wi-Fi provisioning and OTA instructions, and **[Physical Hardware Observations, §6.0](docs/hardware_observations.md#60-developer-mode-and-security--privacy-surface)** for the security and privacy implications of enabling Developer Mode.
 
