@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.AlertDialog
 import android.companion.AssociationInfo
 import android.companion.CompanionDeviceManager
-import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -21,7 +20,6 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
-import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -44,7 +42,6 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import io.github.androidaql.R
 import io.github.androidaql.engine.ExcursionStateMachine
@@ -55,11 +52,9 @@ import io.github.androidaql.service.CompanionDeviceHelper
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.BleCollectionMode
 import io.github.androidaql.storage.DailySummaryEngine
-import io.github.androidaql.storage.DailySummaryRecord
 import io.github.androidaql.storage.ExcursionRecord
 import io.github.androidaql.storage.HistogramMetric
 import io.github.androidaql.storage.MetadataDatabase
-import io.github.androidaql.storage.MonitorDevice
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
 import io.github.androidaql.util.TempUnitPreference
@@ -100,17 +95,21 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingScreenshotPreset: String? = null
     private var pendingServiceStartIntent: Intent? = null
-    private var pendingImportXlsxRequest: Pair<Uri, Boolean>? = null
     private var pendingCompanionLinkRequested: Boolean = false
     private var pendingCompanionLinkBleAddress: String? = null
     private var pendingBackgroundLocationRequest: Boolean = false
     private var activeSegmentModalDialog: AlertDialog? = null
     private var activeDisclosureDialog: AlertDialog? = null
-    private var activeHelpDialog: AlertDialog? = null
     private var activeExitConfirmDialog: AlertDialog? = null
     private var activeBackgroundLocationDialog: AlertDialog? = null
     private var lastBgLocationRequestStartMs: Long = 0L
     private var activeSettingsDialog: SettingsScreenDialog? = null
+
+    private val dialogRegistry = DialogRegistry()
+    private val timeFormatters by lazy { UiTimeFormatters() }
+    private val xlsxShareCoordinator by lazy { XlsxShareCoordinator(this) }
+    private val settingsActionDialogs by lazy { SettingsActionDialogs(this, dialogRegistry) }
+    private val timelineNoteDialogs by lazy { TimelineNoteDialogs(this, timeFormatters, dialogRegistry) }
 
     private lateinit var topHeaderBar: LinearLayout
     private lateinit var bottomNavBar: LinearLayout
@@ -198,9 +197,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hwGattStatusView: TextView
     private lateinit var hwRawHexLogView: TextView
 
-    private val shortTimeFmt = DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault())
-    private val exactTimeFmt = DateTimeFormatter.ofPattern("h:mm:ss a", Locale.US).withZone(ZoneId.systemDefault())
-    private val dateShortTimeFmt = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US).withZone(ZoneId.systemDefault())
+    private val shortTimeFmt get() = timeFormatters.shortTime
+    private val exactTimeFmt get() = timeFormatters.exactTime
+    private val dateShortTimeFmt get() = timeFormatters.dateShortTime
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -255,34 +254,21 @@ class MainActivity : AppCompatActivity() {
         launcher.launch(arrayOf(XlsxExporter.MIME_TYPE, "application/octet-stream", "*/*"))
     }
 
-    private fun handleImportedXlsxUri(uri: android.net.Uri?, timeShiftForDemo: Boolean) {
-        if (uri == null) return
-        val svc = collectorService ?: run {
-            pendingImportXlsxRequest = uri to timeShiftForDemo
-            return
-        }
-        try {
-            val result = contentResolver.openInputStream(uri)?.use { input ->
-                svc.importExcursionFromXlsx(input, timeShiftToNow = timeShiftForDemo)
-            }
-            if (result?.excursionId != null) {
-                customWindowStartEpochSec = null
-                customWindowEndEpochSec = null
-                selectedExcursionId = result.excursionId
-                switchTab(1)
-                refreshTripsTab()
-                val base = if (timeShiftForDemo) {
-                    getString(R.string.toast_xlsx_replayed, result.importedSegmentCount, result.importedNoteCount)
-                } else {
-                    getString(R.string.toast_xlsx_imported, result.importedSegmentCount, result.importedNoteCount)
-                }
-                Toast.makeText(this, base, Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, getString(R.string.toast_xlsx_no_samples), Toast.LENGTH_LONG).show()
-            }
-        } catch (e: Exception) {
-            Toast.makeText(this, getString(R.string.toast_xlsx_import_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
-        }
+    private fun onXlsxExcursionImported(excursionId: Long) {
+        customWindowStartEpochSec = null
+        customWindowEndEpochSec = null
+        selectedExcursionId = excursionId
+        switchTab(1)
+        refreshTripsTab()
+    }
+
+    private fun handleImportedXlsxUri(uri: Uri?, timeShiftForDemo: Boolean) {
+        xlsxShareCoordinator.handleImportedXlsxUri(
+            uri = uri,
+            timeShiftForDemo = timeShiftForDemo,
+            service = collectorService,
+            onExcursionImported = ::onXlsxExcursionImported
+        )
     }
 
     private val importXlsxLauncher = registerForActivityResult(
@@ -343,10 +329,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 activeSettingsDialog?.refreshCompanionAssociationState()
             }
-            pendingImportXlsxRequest?.let { (uri, timeShift) ->
-                pendingImportXlsxRequest = null
-                handleImportedXlsxUri(uri, timeShift)
-            }
+            xlsxShareCoordinator.consumePendingImportIfReady(svc, ::onXlsxExcursionImported)
             tryApplyPendingScreenshotPreset()
             maybeShowAutoBackgroundLocationPrompt(svc)
         }
@@ -371,9 +354,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val uiPrefs = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-        historyMetric = HistoryMetric.fromPref(uiPrefs.getString("history_metric", null))
-        historyStat = HistoryStat.fromPref(uiPrefs.getString("history_stat", null))
+        historyMetric = UiPreferences.getHistoryMetric(this)
+        historyStat = UiPreferences.getHistoryStat(this)
 
         if (savedInstanceState != null) {
             activeTabIndex = savedInstanceState.getInt("activeTabIndex", 0)
@@ -553,12 +535,11 @@ class MainActivity : AppCompatActivity() {
         activeSegmentModalDialog = null
         activeDisclosureDialog?.dismiss()
         activeDisclosureDialog = null
-        activeHelpDialog?.dismiss()
-        activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
         activeBackgroundLocationDialog?.dismiss()
         activeBackgroundLocationDialog = null
+        dialogRegistry.dismissAll()
         unbindCollectorService()
         super.onDestroy()
     }
@@ -650,12 +631,11 @@ class MainActivity : AppCompatActivity() {
         activeSegmentModalDialog = null
         activeDisclosureDialog?.dismiss()
         activeDisclosureDialog = null
-        activeHelpDialog?.dismiss()
-        activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
         activeBackgroundLocationDialog?.dismiss()
         activeBackgroundLocationDialog = null
+        dialogRegistry.dismissAll()
         unbindCollectorService()
         finishAndRemoveTask()
     }
@@ -701,10 +681,7 @@ class MainActivity : AppCompatActivity() {
                 ?.let { preset ->
                     pendingScreenshotPreset = preset
                     setMovementDisclosureChoice(acceptedLocationAndActivity = false)
-                    getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                        .edit()
-                        .putBoolean("screenshot_automation_active", true)
-                        .apply()
+                    UiPreferences.setScreenshotAutomationActive(this, true)
                 }
         }
     }
@@ -721,12 +698,11 @@ class MainActivity : AppCompatActivity() {
         activeSegmentModalDialog = null
         activeDisclosureDialog?.dismiss()
         activeDisclosureDialog = null
-        activeHelpDialog?.dismiss()
-        activeHelpDialog = null
         activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
         activeBackgroundLocationDialog?.dismiss()
         activeBackgroundLocationDialog = null
+        dialogRegistry.dismissAll()
 
         fun prepareDemoExcursion(reseed: Boolean): Long {
             if (svc.metadataDb.getKnownPlaces().isEmpty()) {
@@ -878,24 +854,18 @@ class MainActivity : AppCompatActivity() {
         isLandscape() && resources.configuration.smallestScreenWidthDp < 600
 
     private fun isDeveloperModeEnabled(): Boolean =
-        AqlCollectorService.isDeveloperModeEnabled(this)
+        UiPreferences.isDeveloperModeEnabled(this)
 
     private fun isDemoDataEnabled(): Boolean =
-        AqlCollectorService.isDemoDataEnabled(this)
+        UiPreferences.isDemoDataEnabled(this)
 
     private fun setDeveloperModeEnabled(enabled: Boolean) {
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("developer_mode", enabled)
-            .apply()
+        UiPreferences.setDeveloperModeEnabled(this, enabled)
         applyDeveloperModeVisibility()
     }
 
     private fun setDemoDataEnabled(enabled: Boolean) {
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("demo_data_enabled", enabled)
-            .apply()
+        UiPreferences.setDemoDataEnabled(this, enabled)
         if (!enabled) {
             collectorService?.stopDemoStream()
             collectorService?.setManualKnownPlaceOverride(0)
@@ -904,13 +874,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getDropoutGracePeriodSec(): Long =
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE).getLong("dropout_grace_period_sec", 45L)
+        UiPreferences.getDropoutGracePeriodSec(this)
 
     private fun setDropoutGracePeriodSec(sec: Long) {
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putLong("dropout_grace_period_sec", sec)
-            .apply()
+        UiPreferences.setDropoutGracePeriodSec(this, sec)
         if (::liveRecentHistoryView.isInitialized) liveRecentHistoryView.dropoutGracePeriodSec = sec
         if (::dualPaneSlicerView.isInitialized) dualPaneSlicerView.dropoutGracePeriodSec = sec
     }
@@ -929,27 +896,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hasCompletedMovementDisclosure(): Boolean {
-        val prefs = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-        return prefs.getInt("movement_disclosure_version", 0) >= 2
-    }
+    private fun hasCompletedMovementDisclosure(): Boolean =
+        UiPreferences.hasCompletedMovementDisclosure(this)
 
     private fun isBleOnlyModeChosen(): Boolean =
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("ble_only_mode_chosen", false)
+        UiPreferences.isBleOnlyModeChosen(this)
 
     private fun setMovementDisclosureChoice(acceptedLocationAndActivity: Boolean) {
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("location_disclosure_accepted", acceptedLocationAndActivity)
-            .putBoolean("ble_only_mode_chosen", !acceptedLocationAndActivity)
-            .putInt("movement_disclosure_version", 2)
-            .apply()
+        UiPreferences.setMovementDisclosureChoice(this, acceptedLocationAndActivity)
     }
 
     private fun requestRuntimePermissionsIfNeeded(forcePrompt: Boolean = false) {
-        val screenshotActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("screenshot_automation_active", false)
+        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
         if (!forcePrompt && (pendingScreenshotPreset != null || screenshotActive)) return
         val allPerms = listOf(
             Manifest.permission.BLUETOOTH_SCAN,
@@ -2143,10 +2101,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 setOnClickListener {
                     historyMetric = m
-                    getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                        .edit()
-                        .putString("history_metric", m.prefValue)
-                        .apply()
+                    UiPreferences.setHistoryMetric(this@MainActivity, m)
                     refreshHistoryTab()
                 }
             }
@@ -2179,10 +2134,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     if (historyMetric != HistoryMetric.ALERTS) {
                         historyStat = st
-                        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                            .edit()
-                            .putString("history_stat", st.prefValue)
-                            .apply()
+                        UiPreferences.setHistoryStat(this@MainActivity, st)
                         refreshHistoryTab()
                     }
                 }
@@ -4382,8 +4334,7 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.toast_companion_linked_no_presence, label)
         }
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        val screenshotActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("screenshot_automation_active", false)
+        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
         if (observing &&
             !screenshotActive &&
             pendingScreenshotPreset == null &&
@@ -4453,8 +4404,7 @@ class MainActivity : AppCompatActivity() {
             svc.consumeEncounteredBackgroundWifiRestriction()
             return
         }
-        val screenshotActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("screenshot_automation_active", false)
+        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
         val isDemoOrScreenshot = isDemoDataEnabled() || screenshotActive || pendingScreenshotPreset != null
         if (AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
                 encounteredRestriction = svc.hasEncounteredBackgroundWifiRestriction(),
@@ -4477,93 +4427,15 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, getString(R.string.toast_companion_unlinked), Toast.LENGTH_SHORT).show()
     }
 
-    private fun openExternalUrl(url: String) {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        runCatching {
-            startActivity(intent)
-        }.onFailure {
-            Toast.makeText(this, getString(R.string.toast_no_browser, url), Toast.LENGTH_LONG).show()
-        }
-    }
-
     private fun showHelpDialog() {
-        val scroll = ScrollView(this)
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(10))
-        }
-
-        val introView = TextView(this).apply {
-            text = getString(R.string.help_intro)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-        }
-        col.addView(introView)
-
-        val demoActionBtn = Button(this).apply {
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-            fun syncLabel() {
-                text = if (isDemoDataEnabled()) {
-                    getString(R.string.help_demo_enabled_btn)
-                } else {
-                    getString(R.string.help_demo_disabled_btn)
-                }
-            }
-            syncLabel()
-            setOnClickListener {
-                val nextEnabled = !isDemoDataEnabled()
+        settingsActionDialogs.showHelpDialog(
+            isDemoDataEnabled = ::isDemoDataEnabled,
+            onToggleDemoData = { nextEnabled ->
                 setDemoDataEnabled(nextEnabled)
                 refreshTripsTab()
                 activeSettingsDialog?.refreshDemoModeState()
-                syncLabel()
-                val msg = if (nextEnabled) {
-                    getString(R.string.toast_demo_enabled)
-                } else {
-                    getString(R.string.toast_demo_disabled)
-                }
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
             }
-        }
-        col.addView(demoActionBtn)
-
-        val linkHeader = TextView(this).apply {
-            text = getString(R.string.help_links_header)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(14), 0, dp(4))
-        }
-        col.addView(linkHeader)
-
-        val links = listOf(
-            getString(R.string.help_link_faq) to FAQ_DOC_URL,
-            getString(R.string.help_link_slicing) to SLICING_GUIDE_URL,
-            getString(R.string.help_link_hardware) to HARDWARE_GUIDE_URL,
-            getString(R.string.help_link_group) to USERS_GROUP_URL
         )
-        for ((label, url) in links) {
-            val btn = Button(this).apply {
-                text = label
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setOnClickListener { openExternalUrl(url) }
-            }
-            col.addView(btn)
-        }
-
-        scroll.addView(col)
-        activeHelpDialog?.dismiss()
-        activeHelpDialog = AlertDialog.Builder(this)
-            .setTitle(R.string.help_dialog_title)
-            .setView(scroll)
-            .setPositiveButton(R.string.dialog_close, null)
-            .show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(activeHelpDialog?.window)
-        }
     }
 
     private fun splitAtCurrentCursor() {
@@ -4842,197 +4714,38 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun onTimelineNotesChanged() {
+        refreshLiveRecentGraph()
+        refreshTripsTab()
+    }
+
+    private fun onPromoteNoteSplitCompleted(sliceIdx: Int, alignedSplit: Long) {
+        isTripEditMode = true
+        refreshTripsTab()
+        refreshLiveRecentGraph()
+        dualPaneSlicerView.selectedDividerIndex = sliceIdx
+        dualPaneSlicerView.cursorEpochSec = alignedSplit
+        dualPaneSlicerView.ensureTimestampVisibleInViewport(alignedSplit, centerIfOutside = true)
+        updateEditModeUi()
+        updateZoomControlsUi()
+        updateSliceCardHighlights(alignedSplit)
+        dualPaneSlicerView.invalidate()
+        (tabContainers.getOrNull(1) as? ScrollView)?.smoothScrollTo(0, 0)
+    }
+
     private fun showAddNoteDialog(
         capturedEpochSec: Long,
         isFromTripsTab: Boolean,
         alternateNowEpochSec: Long? = null
     ) {
         val svc = collectorService ?: return
-        val snap = svc.buildSnapshot()
-        val excursions = svc.metadataDb.getExcursions()
-
-        var targetEpochSec = capturedEpochSec
-        var dialogRef: AlertDialog? = null
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(10), dp(20), dp(6))
-        }
-
-        val warnView: TextView? = if (!isFromTripsTab) {
-            TextView(this).apply {
-                setTextColor(Color.parseColor("#FDE68A"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, 0, 0, dp(8))
-            }
-        } else {
-            null
-        }
-
-        fun updateRetentionWarning(tsSec: Long) {
-            val wv = warnView ?: return
-            val nowRefSec = alternateNowEpochSec ?: (System.currentTimeMillis() / 1000L)
-            val coveredByRecordedTrip = excursions.any { exc ->
-                tsSec in exc.startEpochSec..(exc.endEpochSec ?: nowRefSec)
-            }
-            val isLiveNowTarget = (alternateNowEpochSec == null || tsSec == alternateNowEpochSec)
-            val isTripActiveNow = snap.activeExcursionId != null ||
-                snap.collectorState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE ||
-                snap.collectorState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED
-            when {
-                coveredByRecordedTrip || (isLiveNowTarget && isTripActiveNow) -> {
-                    wv.visibility = View.GONE
-                }
-                isLiveNowTarget && snap.isPendingWifiLossDebounce -> {
-                    wv.text = getString(R.string.dialog_note_warn_debounce)
-                    wv.visibility = View.VISIBLE
-                }
-                else -> {
-                    wv.text = if (isLiveNowTarget) {
-                        getString(R.string.dialog_note_warn_no_live_trip)
-                    } else {
-                        getString(R.string.dialog_note_warn_outside_trip)
-                    }
-                    wv.visibility = View.VISIBLE
-                }
-            }
-        }
-
-        if (!isFromTripsTab && alternateNowEpochSec != null && alternateNowEpochSec != capturedEpochSec) {
-            val selectedLabel = getString(
-                R.string.dialog_note_target_selected,
-                exactTimeFmt.format(Instant.ofEpochSecond(capturedEpochSec))
-            )
-            val nowLabel = getString(
-                R.string.dialog_note_target_now,
-                exactTimeFmt.format(Instant.ofEpochSecond(alternateNowEpochSec))
-            )
-            lateinit var selectedPill: TextView
-            lateinit var nowPill: TextView
-
-            fun styleTargetPill(pill: TextView, active: Boolean) {
-                if (active) {
-                    pill.setTextColor(Color.parseColor("#5EEAD4"))
-                    pill.setTypeface(Typeface.DEFAULT_BOLD)
-                    pill.background = roundedRect("#0F172A", dp(6), strokeHex = "#14B8A6", strokeWidthPx = dp(1))
-                } else {
-                    pill.setTextColor(Color.parseColor("#CBD5E1"))
-                    pill.setTypeface(Typeface.DEFAULT)
-                    pill.background = roundedRect("#1E293B", dp(6), strokeHex = "#475569", strokeWidthPx = dp(1))
-                }
-            }
-
-            fun selectTargetTimestamp(newTs: Long) {
-                targetEpochSec = newTs
-                val selectedActive = (newTs == capturedEpochSec)
-                styleTargetPill(selectedPill, selectedActive)
-                styleTargetPill(nowPill, !selectedActive)
-                dialogRef?.setTitle(
-                    getString(R.string.dialog_note_add_title, exactTimeFmt.format(Instant.ofEpochSecond(newTs)))
-                )
-                updateRetentionWarning(newTs)
-            }
-
-            selectedPill = TextView(this).apply {
-                text = selectedLabel
-                maxLines = 2
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(4)
-                }
-                setOnClickListener { selectTargetTimestamp(capturedEpochSec) }
-            }
-            nowPill = TextView(this).apply {
-                text = nowLabel
-                maxLines = 2
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(4)
-                }
-                setOnClickListener { selectTargetTimestamp(alternateNowEpochSec) }
-            }
-            styleTargetPill(selectedPill, true)
-            styleTargetPill(nowPill, false)
-            val toggleRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
-                addView(selectedPill)
-                addView(nowPill)
-            }
-            container.addView(toggleRow)
-        }
-
-        if (warnView != null) {
-            updateRetentionWarning(targetEpochSec)
-            container.addView(warnView)
-        }
-
-        val input = EditText(this).apply {
-            hint = getString(R.string.dialog_note_input_hint, MetadataDatabase.DEFAULT_QUICK_NOTE_TEXT)
-            setSingleLine(false)
-            maxLines = 3
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        }
-        container.addView(input)
-
-        val presets = svc.metadataDb.getSegmentPresets()
-        if (presets.isNotEmpty()) {
-            val chipScroll = HorizontalScrollView(this).apply {
-                setPadding(0, dp(6), 0, 0)
-            }
-            val chipRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            for (preset in presets) {
-                val chip = Button(this).apply {
-                    text = "${preset.iconEmoji} ${preset.label}"
-                    isAllCaps = false
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setPadding(dp(8), dp(4), dp(8), dp(4))
-                    minWidth = 0
-                    minimumWidth = 0
-                    setOnClickListener {
-                        input.setText("${preset.iconEmoji} ${preset.label}")
-                        input.setSelection(input.text.length)
-                    }
-                }
-                chipRow.addView(chip)
-            }
-            chipScroll.addView(chipRow)
-            container.addView(chipScroll)
-        }
-
-        dialogRef = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.dialog_note_add_title, exactTimeFmt.format(Instant.ofEpochSecond(targetEpochSec))))
-            .setView(container)
-            .setPositiveButton(R.string.dialog_save) { _, _ ->
-                val text = input.text.toString().trim().ifEmpty { MetadataDatabase.DEFAULT_QUICK_NOTE_TEXT }
-                svc.metadataDb.addTimelineNote(targetEpochSec, text)
-                refreshLiveRecentGraph()
-                refreshTripsTab()
-                Toast.makeText(
-                    this,
-                    getString(R.string.toast_note_saved, exactTimeFmt.format(Instant.ofEpochSecond(targetEpochSec))),
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-            .setNegativeButton(R.string.dialog_cancel, null)
-            .show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(dialogRef?.window)
-        }
+        timelineNoteDialogs.showAddNoteDialog(
+            service = svc,
+            capturedEpochSec = capturedEpochSec,
+            isFromTripsTab = isFromTripsTab,
+            alternateNowEpochSec = alternateNowEpochSec,
+            onNotesChanged = ::onTimelineNotesChanged
+        )
     }
 
     private fun showEditOrPromoteNoteDialog(
@@ -5041,75 +4754,14 @@ class MainActivity : AppCompatActivity() {
         sliceIdx: Int
     ) {
         val svc = collectorService ?: return
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(10), dp(20), dp(6))
-        }
-        val input = EditText(this).apply {
-            setText(note.text)
-            setSelection(text.length)
-            setSingleLine(false)
-            maxLines = 3
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        }
-        container.addView(input)
-
-        val alignedSplit = if (slice != null) {
-            MetadataDatabase.computeAlignedSplitForNote(
-                note.timestampEpochSec,
-                slice.startEpochSec,
-                slice.endEpochSec
-            )
-        } else {
-            null
-        }
-
-        var dialogRef: AlertDialog? = null
-        if (alignedSplit != null && slice != null) {
-            val promoteBtn = Button(this).apply {
-                text = getString(R.string.dialog_note_promote_btn)
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-                setOnClickListener {
-                    val edited = input.text.toString().trim().ifEmpty { MetadataDatabase.DEFAULT_QUICK_NOTE_TEXT }
-                    val noteForSplit = if (edited != note.text) {
-                        svc.metadataDb.updateTimelineNote(note.id, edited)
-                        note.copy(text = edited)
-                    } else {
-                        note
-                    }
-                    dialogRef?.dismiss()
-                    refreshLiveRecentGraph()
-                    refreshTripsTab()
-                    showPromoteNoteToSplitDialog(noteForSplit, slice, sliceIdx)
-                }
-            }
-            container.addView(promoteBtn)
-        }
-
-        dialogRef = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.dialog_note_edit_title, exactTimeFmt.format(Instant.ofEpochSecond(note.timestampEpochSec))))
-            .setView(container)
-            .setPositiveButton(R.string.dialog_save) { _, _ ->
-                svc.metadataDb.updateTimelineNote(note.id, input.text.toString())
-                refreshLiveRecentGraph()
-                refreshTripsTab()
-            }
-            .setNeutralButton(R.string.dialog_delete) { _, _ ->
-                svc.metadataDb.deleteTimelineNote(note.id)
-                refreshLiveRecentGraph()
-                refreshTripsTab()
-                Toast.makeText(this, getString(R.string.toast_note_deleted), Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton(R.string.dialog_cancel, null)
-            .show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(dialogRef?.window)
-        }
+        timelineNoteDialogs.showEditOrPromoteNoteDialog(
+            service = svc,
+            note = note,
+            slice = slice,
+            sliceIdx = sliceIdx,
+            onNotesChanged = ::onTimelineNotesChanged,
+            onPromoteSplitCompleted = ::onPromoteNoteSplitCompleted
+        )
     }
 
     private fun showPromoteNoteToSplitDialog(
@@ -5118,69 +4770,13 @@ class MainActivity : AppCompatActivity() {
         sliceIdx: Int
     ) {
         val svc = collectorService ?: return
-        val alignedSplit = MetadataDatabase.computeAlignedSplitForNote(
-            note.timestampEpochSec,
-            slice.startEpochSec,
-            slice.endEpochSec
-        ) ?: return
-        val newRightNum = sliceIdx + 2
-
-        fun finishSplit(newRightLabel: String?, deleteNote: Boolean) {
-            if (svc.metadataDb.splitSliceAt(slice.id, alignedSplit, svc.ringStore, newRightSliceLabel = newRightLabel)) {
-                if (deleteNote) {
-                    svc.metadataDb.deleteTimelineNote(note.id)
-                }
-                isTripEditMode = true
-                refreshTripsTab()
-                refreshLiveRecentGraph()
-                dualPaneSlicerView.selectedDividerIndex = sliceIdx
-                dualPaneSlicerView.cursorEpochSec = alignedSplit
-                dualPaneSlicerView.ensureTimestampVisibleInViewport(alignedSplit, centerIfOutside = true)
-                updateEditModeUi()
-                updateZoomControlsUi()
-                updateSliceCardHighlights(alignedSplit)
-                dualPaneSlicerView.invalidate()
-                (tabContainers.getOrNull(1) as? ScrollView)?.smoothScrollTo(0, 0)
-                Toast.makeText(
-                    this,
-                    getString(R.string.toast_promote_split_done, sliceIdx + 1, newRightNum),
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-
-        val isQuickMarker = (note.text == MetadataDatabase.DEFAULT_QUICK_NOTE_TEXT)
-        val positiveText = if (isQuickMarker) {
-            getString(R.string.dialog_promote_split_remove_marker)
-        } else {
-            getString(R.string.dialog_promote_split_label, newRightNum)
-        }
-        val neutralText = if (isQuickMarker) {
-            getString(R.string.dialog_promote_split_keep_marker)
-        } else {
-            getString(R.string.dialog_promote_split_keep_note)
-        }
-        val rightLabel = if (isQuickMarker) null else note.text
-
-        val splitTimeStr = exactTimeFmt.format(Instant.ofEpochSecond(alignedSplit))
-        val promoteDialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.dialog_promote_split_title, splitTimeStr))
-            .setMessage(
-                getString(
-                    R.string.dialog_promote_split_msg,
-                    sliceIdx + 1,
-                    slice.label,
-                    splitTimeStr,
-                    note.text
-                )
-            )
-            .setPositiveButton(positiveText) { _, _ -> finishSplit(newRightLabel = rightLabel, deleteNote = true) }
-            .setNeutralButton(neutralText) { _, _ -> finishSplit(newRightLabel = null, deleteNote = false) }
-            .setNegativeButton(R.string.dialog_cancel, null)
-            .show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(promoteDialog.window)
-        }
+        timelineNoteDialogs.showPromoteNoteToSplitDialog(
+            service = svc,
+            note = note,
+            slice = slice,
+            sliceIdx = sliceIdx,
+            onPromoteSplitCompleted = ::onPromoteNoteSplitCompleted
+        )
     }
 
     private fun showTripPickerDialog() {
@@ -5225,74 +4821,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun slugifyFilenamePart(raw: String, fallback: String): String =
-        raw.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9]+"), "_")
-            .trim('_')
-            .ifEmpty { fallback }
-            .take(32)
-
-    private fun resolveDeviceForExport(svc: AqlCollectorService, deviceId: Long): MonitorDevice =
-        svc.metadataDb.getDeviceById(deviceId)
-            ?: svc.metadataDb.getPrimaryDevice()
-            ?: MonitorDevice(1L, "58:2D:34:12:AB:CD", "CGDN1", "Qingping Air Monitor Lite", true)
-
-    private fun shareXlsxBytes(
-        bytes: ByteArray,
-        fileName: String,
-        subject: String,
-        chooserTitle: String
-    ) {
-        val exportDir = File(filesDir, "exports").apply { mkdirs() }
-        val outFile = File(exportDir, fileName)
-        outFile.writeBytes(bytes)
-
-        val authority = "${applicationContext.packageName}.fileprovider"
-        val contentUri = FileProvider.getUriForFile(this, authority, outFile)
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = XlsxExporter.MIME_TYPE
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_STREAM, contentUri)
-            clipData = ClipData.newRawUri(outFile.name, contentUri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(
-            Intent.createChooser(
-                shareIntent,
-                getString(R.string.share_chooser_with_file, chooserTitle, outFile.name)
-            )
-        )
-    }
-
     private fun exportExcursionToXlsx(exc: ExcursionRecord) {
         val svc = collectorService ?: return
-        val slots = svc.metadataDb.resolveSlotsForExcursion(exc.id, svc.ringStore)
-        if (slots.isEmpty()) {
-            Toast.makeText(this, getString(R.string.toast_export_no_trip_samples), Toast.LENGTH_SHORT).show()
-            return
-        }
-        val slices = svc.metadataDb.getSlicesForExcursion(exc.id)
-        val excEndSec = exc.endEpochSec ?: (System.currentTimeMillis() / 1000L)
-        val notes = svc.metadataDb.getTimelineNotesInRange(exc.startEpochSec, excEndSec)
-        val device = resolveDeviceForExport(svc, exc.deviceId)
-        val placesMap = svc.metadataDb.getKnownPlaces().associateBy { it.id }
-
-        val xlsxBytes = XlsxExporter.exportExcursionXlsx(
-            device = device,
-            excursion = exc,
-            slices = slices,
-            slots = slots,
-            notes = notes,
-            knownPlacesById = placesMap,
-            onlySelectedForExport = false
-        )
-        val slug = slugifyFilenamePart(exc.title, "trip")
-        shareXlsxBytes(
-            bytes = xlsxBytes,
-            fileName = "trip_${exc.id}_${slug}.xlsx",
-            subject = getString(R.string.share_trip_xlsx_subject, exc.title),
-            chooserTitle = getString(R.string.share_trip_xlsx_chooser)
-        )
+        xlsxShareCoordinator.exportExcursionToXlsx(svc, exc)
     }
 
     private fun exportSliceToXlsx(
@@ -5301,292 +4832,27 @@ class MainActivity : AppCompatActivity() {
         preloadedSlots: List<AqlRingBufferStore.RingSlotRecord>? = null
     ) {
         val svc = collectorService ?: return
-        val exc = svc.metadataDb.getExcursions().firstOrNull { it.id == slice.excursionId } ?: return
-        val slots = preloadedSlots
-            ?: svc.metadataDb.resolveSlotsForExcursion(exc.id, svc.ringStore)
-                .filter { it.bucketEpochSec in slice.startEpochSec..slice.endEpochSec }
-        if (slots.isEmpty()) {
-            Toast.makeText(this, getString(R.string.toast_export_no_segment_samples), Toast.LENGTH_SHORT).show()
-            return
-        }
-        val notes = svc.metadataDb.getTimelineNotesInRange(slice.startEpochSec, slice.endEpochSec)
-        val device = resolveDeviceForExport(svc, exc.deviceId)
-        val placesMap = svc.metadataDb.getKnownPlaces().associateBy { it.id }
-
-        val xlsxBytes = XlsxExporter.exportSliceXlsx(
-            device = device,
-            excursion = exc,
-            slice = slice,
-            slots = slots,
-            notes = notes,
-            knownPlacesById = placesMap
-        )
-        val slug = slugifyFilenamePart(slice.label, "segment")
-        shareXlsxBytes(
-            bytes = xlsxBytes,
-            fileName = "trip_${exc.id}_seg_${sliceNumber}_${slug}.xlsx",
-            subject = getString(R.string.share_segment_xlsx_subject, sliceNumber, slice.label),
-            chooserTitle = getString(R.string.share_segment_xlsx_chooser)
-        )
+        xlsxShareCoordinator.exportSliceToXlsx(svc, slice, sliceNumber, preloadedSlots)
     }
 
     private fun shareHardwareDiagnosticTrace() {
         val svc = collectorService ?: return
-        val logFile = svc.hwLogger.logFile
-        if (!logFile.exists()) {
-            Toast.makeText(this, getString(R.string.toast_no_hw_trace), Toast.LENGTH_SHORT).show()
-            return
-        }
-        val tailContent = logFile.readLines().takeLast(200).joinToString("\n")
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/json"
-            putExtra(Intent.EXTRA_SUBJECT, getString(R.string.share_hw_trace_subject))
-            putExtra(Intent.EXTRA_TEXT, tailContent)
-        }
-        startActivity(Intent.createChooser(shareIntent, getString(R.string.share_hw_trace_chooser)))
+        xlsxShareCoordinator.shareHardwareDiagnosticTrace(svc)
     }
 
     private fun promptAddCurrentWifiToSavedPlaces(onSaved: (() -> Unit)? = null) {
         val svc = collectorService ?: return
-        val snap = svc.buildSnapshot()
-        val existingPlaces = svc.metadataDb.getKnownPlaces()
-
-        val scroll = ScrollView(this)
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val ssidLabel = TextView(this).apply {
-            text = getString(R.string.dialog_wifi_ssid_label)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        }
-        val ssidInput = EditText(this).apply {
-            hint = getString(R.string.dialog_wifi_ssid_hint)
-            setText(snap.connectedWifiSsid ?: "")
-        }
-        val placeLabel = TextView(this).apply {
-            text = getString(R.string.dialog_wifi_place_label)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(10), 0, 0)
-        }
-        val defaultPlaceName = getString(R.string.dialog_wifi_place_default)
-        val placeNameInput = EditText(this).apply {
-            hint = getString(R.string.dialog_wifi_place_hint)
-            setText(if (existingPlaces.isEmpty()) defaultPlaceName else "")
-        }
-        layout.addView(ssidLabel)
-        layout.addView(ssidInput)
-        layout.addView(placeLabel)
-        layout.addView(placeNameInput)
-        scroll.addView(layout)
-
-        val builder = AlertDialog.Builder(this)
-            .setTitle(R.string.dialog_wifi_place_title)
-            .setView(scroll)
-            .setPositiveButton(R.string.dialog_wifi_create_btn) { _, _ ->
-                val ssid = ssidInput.text.toString().trim()
-                val label = placeNameInput.text.toString().trim().ifEmpty { defaultPlaceName }
-                if (ssid.isNotEmpty()) {
-                    val created = svc.metadataDb.createKnownPlaceWithWifi(label, ssid, snap.connectedWifiBssid)
-                    svc.backfillNewlySavedKnownPlace(created.id)
-                    onSaved?.invoke()
-                }
-            }
-            .setNegativeButton(R.string.dialog_cancel, null)
-
-        if (existingPlaces.isNotEmpty()) {
-            builder.setNeutralButton(R.string.dialog_wifi_link_existing_btn) { _, _ ->
-                val ssid = ssidInput.text.toString().trim()
-                if (ssid.isNotEmpty()) {
-                    val names = existingPlaces.map { it.label }.toTypedArray()
-                    AlertDialog.Builder(this)
-                        .setTitle(getString(R.string.dialog_wifi_link_existing_title, ssid))
-                        .setItems(names) { _, which ->
-                            val placeId = existingPlaces[which].id
-                            svc.metadataDb.linkWifiToKnownPlace(placeId, ssid, snap.connectedWifiBssid)
-                            svc.backfillNewlySavedKnownPlace(placeId)
-                            onSaved?.invoke()
-                        }
-                        .show()
-                }
-            }
-        }
-        builder.show()
+        settingsActionDialogs.promptAddCurrentWifiToSavedPlaces(svc, onSaved)
     }
 
     private fun promptAddSegmentPreset(onSaved: (() -> Unit)? = null) {
         val svc = collectorService ?: return
-        val scroll = ScrollView(this)
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val emojiLabel = TextView(this).apply {
-            text = getString(R.string.dialog_preset_emoji_label)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        }
-        val emojiInput = EditText(this).apply {
-            hint = getString(R.string.dialog_preset_emoji_hint)
-            setText("🏷️")
-        }
-        val labelTitle = TextView(this).apply {
-            text = getString(R.string.dialog_preset_label_title)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(10), 0, 0)
-        }
-        val labelInput = EditText(this).apply {
-            hint = getString(R.string.dialog_preset_label_hint)
-        }
-        layout.addView(emojiLabel)
-        layout.addView(emojiInput)
-        layout.addView(labelTitle)
-        layout.addView(labelInput)
-        scroll.addView(layout)
-
-        AlertDialog.Builder(this)
-            .setTitle(R.string.dialog_preset_title)
-            .setView(scroll)
-            .setPositiveButton(R.string.dialog_preset_add_btn) { _, _ ->
-                val lbl = labelInput.text.toString().trim()
-                if (lbl.isNotEmpty()) {
-                    svc.metadataDb.addSegmentPreset(lbl, emojiInput.text.toString().trim())
-                    onSaved?.invoke()
-                }
-            }
-            .setNegativeButton(R.string.dialog_cancel, null)
-            .show()
+        settingsActionDialogs.promptAddSegmentPreset(svc, onSaved)
     }
 
     private fun promptEditAlertThresholds(onSaved: (() -> Unit)? = null) {
         val svc = collectorService ?: return
-        val ev = svc.alertEvaluator
-        val scroll = ScrollView(this)
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(6))
-        }
-
-        fun addThresholdPairRow(
-            groupTitle: String,
-            warnLabelText: String,
-            warnInitial: Int,
-            critLabelText: String,
-            critInitial: Int,
-            topPaddingDp: Int = 12
-        ): Pair<EditText, EditText> {
-            val groupHeader = TextView(this).apply {
-                text = groupTitle
-                setTypeface(typeface, Typeface.BOLD)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setPadding(0, dp(topPaddingDp), 0, dp(4))
-            }
-            layout.addView(groupHeader)
-
-            val pairRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-
-            fun buildColumn(labelText: String, initialValue: Int, addEndMargin: Boolean): Pair<LinearLayout, EditText> {
-                val col = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        if (addEndMargin) marginEnd = dp(10)
-                    }
-                }
-                val label = TextView(this).apply {
-                    text = labelText
-                    gravity = Gravity.BOTTOM
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        0,
-                        1f
-                    )
-                }
-                val input = EditText(this).apply {
-                    inputType = InputType.TYPE_CLASS_NUMBER
-                    setText(initialValue.toString())
-                }
-                col.addView(label)
-                col.addView(input)
-                return col to input
-            }
-
-            val (warnCol, warnInput) = buildColumn(warnLabelText, warnInitial, addEndMargin = true)
-            val (critCol, critInput) = buildColumn(critLabelText, critInitial, addEndMargin = false)
-            pairRow.addView(warnCol)
-            pairRow.addView(critCol)
-            layout.addView(pairRow)
-            return warnInput to critInput
-        }
-
-        val (co2WarnInput, co2CritInput) = addThresholdPairRow(
-            groupTitle = getString(R.string.dialog_thresholds_co2_group),
-            warnLabelText = getString(R.string.dialog_thresholds_co2_warn),
-            warnInitial = ev.co2WarningThresholdPpm,
-            critLabelText = getString(R.string.dialog_thresholds_co2_crit),
-            critInitial = ev.co2CriticalThresholdPpm,
-            topPaddingDp = 0
-        )
-        val (pm25WarnInput, pm25CritInput) = addThresholdPairRow(
-            groupTitle = getString(R.string.dialog_thresholds_pm25_group),
-            warnLabelText = getString(R.string.dialog_thresholds_pm25_warn),
-            warnInitial = ev.pm25WarningThresholdUgm3,
-            critLabelText = getString(R.string.dialog_thresholds_pm25_crit),
-            critInitial = ev.pm25CriticalThresholdUgm3
-        )
-        val (batWarnInput, batCritInput) = addThresholdPairRow(
-            groupTitle = getString(R.string.dialog_thresholds_bat_group),
-            warnLabelText = getString(R.string.dialog_thresholds_bat_warn),
-            warnInitial = ev.batteryWarningThresholdPct,
-            critLabelText = getString(R.string.dialog_thresholds_bat_crit),
-            critInitial = ev.batteryCriticalThresholdPct
-        )
-
-        scroll.addView(layout)
-
-        AlertDialog.Builder(this)
-            .setTitle(R.string.dialog_thresholds_title)
-            .setView(scroll)
-            .setPositiveButton(R.string.dialog_save) { _, _ ->
-                val nextCo2Warn = (co2WarnInput.text.toString().toIntOrNull() ?: ev.co2WarningThresholdPpm)
-                    .coerceAtLeast(1)
-                val nextCo2Crit = (co2CritInput.text.toString().toIntOrNull() ?: ev.co2CriticalThresholdPpm)
-                    .coerceAtLeast(nextCo2Warn)
-                val nextPm25Warn = (pm25WarnInput.text.toString().toIntOrNull() ?: ev.pm25WarningThresholdUgm3)
-                    .coerceAtLeast(1)
-                val nextPm25Crit = (pm25CritInput.text.toString().toIntOrNull() ?: ev.pm25CriticalThresholdUgm3)
-                    .coerceAtLeast(nextPm25Warn)
-                val nextBatWarn = (batWarnInput.text.toString().toIntOrNull() ?: ev.batteryWarningThresholdPct)
-                    .coerceIn(5, 80)
-                val rawBatCrit = (batCritInput.text.toString().toIntOrNull() ?: ev.batteryCriticalThresholdPct)
-                    .coerceIn(5, 80)
-                val nextBatCrit = if (nextBatWarn > 5) rawBatCrit.coerceAtMost(nextBatWarn - 1) else 5
-
-                ev.co2WarningThresholdPpm = nextCo2Warn
-                ev.co2CriticalThresholdPpm = nextCo2Crit
-                ev.pm25WarningThresholdUgm3 = nextPm25Warn
-                ev.pm25CriticalThresholdUgm3 = nextPm25Crit
-                ev.batteryWarningThresholdPct = nextBatWarn
-                ev.batteryCriticalThresholdPct = nextBatCrit
-                onSaved?.invoke()
-            }
-            .setNeutralButton(R.string.dialog_thresholds_reset_btn) { _, _ ->
-                ev.co2WarningThresholdPpm = 1000
-                ev.co2CriticalThresholdPpm = 2000
-                ev.pm25WarningThresholdUgm3 = 25
-                ev.pm25CriticalThresholdUgm3 = 55
-                ev.batteryWarningThresholdPct = 20
-                ev.batteryCriticalThresholdPct = 10
-                onSaved?.invoke()
-                Toast.makeText(this, getString(R.string.toast_thresholds_reset), Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton(R.string.dialog_cancel, null)
-            .show()
+        settingsActionDialogs.promptEditAlertThresholds(svc, onSaved)
     }
 
     private fun dp(value: Int): Int =
