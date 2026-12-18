@@ -278,6 +278,8 @@ class AqlCollectorService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val rawFrameTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+    private val tripDefaultTitleFormatter = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US)
 
     lateinit var metadataDb: MetadataDatabase
         private set
@@ -285,6 +287,7 @@ class AqlCollectorService : Service() {
         private set
     lateinit var hwLogger: HardwareDiagnosticLogger
         private set
+    private lateinit var hotUiPrefsCache: HotUiPrefsCache
 
     val stateMachine = ExcursionStateMachine()
     val alertEvaluator = AlertEvaluator()
@@ -585,11 +588,9 @@ class AqlCollectorService : Service() {
         lastFinalizedLocalDate = LocalDate.now()
         stateMachine.wifiLossDebounceSec = getWifiLossDebounceSec()
         batteryScanProfile = getBatteryScanProfile()
+        hotUiPrefsCache = HotUiPrefsCache(this).apply { register() }
         devConfig = loadDevKeepAliveConfig()
-        fakeWifiSsidOverride = getSharedPreferences("aql_dev_keepalive", Context.MODE_PRIVATE)
-            .getString("fake_wifi_ssid", null)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        fakeWifiSsidOverride = ServicePreferences.getFakeWifiSsidOverride(this)
         hwLogger = HardwareDiagnosticLogger(File(filesDir, "hw_bringup_trace.jsonl")).apply {
             configHeaderProvider = { devConfig.toLogMap() }
         }
@@ -711,17 +712,8 @@ class AqlCollectorService : Service() {
         return START_STICKY
     }
 
-    private fun loadDevKeepAliveConfig(): DevKeepAliveConfig {
-        val prefs = getSharedPreferences("aql_dev_keepalive", Context.MODE_PRIVATE)
-        return DevKeepAliveConfig(
-            configEpoch = prefs.getInt("cfg_epoch", 1),
-            strategy = KeepAlivePayloadStrategy.fromId(prefs.getString("strategy", KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP.id)),
-            intervalSec = prefs.getInt("interval_sec", 210).coerceIn(30, 600),
-            retryCooldownSec = prefs.getInt("retry_sec", 15).coerceIn(5, 120),
-            triggerOnFe95Adv = prefs.getBoolean("trig_fe95", true),
-            deduplicateFdcdTrace = prefs.getBoolean("dedup_fdcd", true)
-        )
-    }
+    private fun loadDevKeepAliveConfig(): DevKeepAliveConfig =
+        ServicePreferences.loadDevKeepAliveConfig(this)
 
     fun updateDevKeepAliveConfig(
         strategy: KeepAlivePayloadStrategy = devConfig.strategy,
@@ -741,14 +733,7 @@ class AqlCollectorService : Service() {
             deduplicateFdcdTrace = deduplicateFdcdTrace
         )
         devConfig = updated
-        getSharedPreferences("aql_dev_keepalive", Context.MODE_PRIVATE).edit()
-            .putInt("cfg_epoch", updated.configEpoch)
-            .putString("strategy", updated.strategy.id)
-            .putInt("interval_sec", updated.intervalSec)
-            .putInt("retry_sec", updated.retryCooldownSec)
-            .putBoolean("trig_fe95", updated.triggerOnFe95Adv)
-            .putBoolean("dedup_fdcd", updated.deduplicateFdcdTrace)
-            .apply()
+        ServicePreferences.saveDevKeepAliveConfig(this, updated)
         hwLogger.logEvent(
             "DEV_CONFIG_CHANGED",
             updated.toLogMap() + mapOf("reason" to reason)
@@ -1015,6 +1000,9 @@ class AqlCollectorService : Service() {
         ) {
             startForegroundWithCurrentType("client_bind")
         }
+        if (::hotUiPrefsCache.isInitialized) {
+            hotUiPrefsCache.unregister()
+        }
         flushActiveExcursionEndIfPending()
         refreshWifiAndPlaceState(reRegisterWifiCallback = true)
         syncGpsRequestParamsIfNeeded()
@@ -1077,6 +1065,9 @@ class AqlCollectorService : Service() {
         hasLocationForegroundCapability = false
         encounteredBackgroundWifiRestriction = false
         cancelManualTripStopSuggestionNotification()
+        if (::hotUiPrefsCache.isInitialized) {
+            hotUiPrefsCache.unregister()
+        }
         flushActiveExcursionEndIfPending()
         ringStore.flush()
         ringStore.close()
@@ -1246,7 +1237,7 @@ class AqlCollectorService : Service() {
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = ACTIVE_MONITOR_LINK_MAX_AGE_MS
     ): ActiveLinkableMonitor? {
-        if (isDemoStreamRunning || isDemoDataEnabled(this)) return null
+        if (isDemoStreamRunning || hotUiPrefsCache.demoDataEnabled) return null
         val addr = CompanionDeviceHelper.normalizeBluetoothMac(lastLiveTelemetryBleAddress) ?: return null
         if (lastLiveTelemetryBleMs <= 0L || (nowMs - lastLiveTelemetryBleMs) > maxAgeMs) return null
         return ActiveLinkableMonitor(
@@ -1401,16 +1392,10 @@ class AqlCollectorService : Service() {
     }
 
     fun getWifiLossDebounceSec(): Long =
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getLong(PREF_WIFI_LOSS_DEBOUNCE_SEC, ExcursionStateMachine.DEFAULT_WIFI_LOSS_DEBOUNCE_SEC)
-            .coerceIn(0L, MAX_WIFI_LOSS_DEBOUNCE_SEC)
+        ServicePreferences.getWifiLossDebounceSec(this)
 
     fun setWifiLossDebounceSec(debounceSec: Long) {
-        val clamped = debounceSec.coerceIn(0L, MAX_WIFI_LOSS_DEBOUNCE_SEC)
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putLong(PREF_WIFI_LOSS_DEBOUNCE_SEC, clamped)
-            .apply()
+        val clamped = ServicePreferences.setWifiLossDebounceSec(this, debounceSec)
         stateMachine.wifiLossDebounceSec = clamped
         val nowSec = System.currentTimeMillis() / 1000L
         val transition = stateMachine.onTimerTick(nowSec)
@@ -1419,19 +1404,11 @@ class AqlCollectorService : Service() {
         notifyListeners()
     }
 
-    fun getBatteryScanProfile(): BatteryScanProfile {
-        val prefs = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-        val rawProfile = prefs.getString(PREF_BATTERY_SCAN_PROFILE, null)
-        val legacyMax = prefs.getBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, false)
-        return BatteryScanProfile.fromId(rawProfile, legacyPreferMaxSamples = legacyMax)
-    }
+    fun getBatteryScanProfile(): BatteryScanProfile =
+        ServicePreferences.getBatteryScanProfile(this)
 
     fun setBatteryScanProfile(profile: BatteryScanProfile) {
-        getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_BATTERY_SCAN_PROFILE, profile.id)
-            .putBoolean(PREF_PREFER_MAX_SAMPLES_ON_BATTERY, profile == BatteryScanProfile.MAX_SAMPLES)
-            .apply()
+        ServicePreferences.setBatteryScanProfile(this, profile)
         batteryScanProfile = profile
         syncBleScanModeIfNeeded(force = true)
         notifyListeners()
@@ -1475,13 +1452,7 @@ class AqlCollectorService : Service() {
             it.isNotEmpty() && !it.equals("clear", ignoreCase = true) && !it.equals("none", ignoreCase = true)
         }
         fakeWifiSsidOverride = normalized
-        val editor = getSharedPreferences("aql_dev_keepalive", Context.MODE_PRIVATE).edit()
-        if (normalized != null) {
-            editor.putString("fake_wifi_ssid", normalized)
-        } else {
-            editor.remove("fake_wifi_ssid")
-        }
-        editor.apply()
+        ServicePreferences.setFakeWifiSsidOverride(this, normalized)
         refreshWifiAndPlaceState()
     }
 
@@ -1523,7 +1494,7 @@ class AqlCollectorService : Service() {
                 hasBackgroundLocation = hasBackgroundLocationPermission(this)
             ) &&
             !isDemoStreamRunning &&
-            !isDemoDataEnabled(this)
+            !hotUiPrefsCache.demoDataEnabled
         ) {
             encounteredBackgroundWifiRestriction = true
         }
@@ -1556,6 +1527,9 @@ class AqlCollectorService : Service() {
     }
 
     fun bookmarkActiveExcursion() {
+        if (::hotUiPrefsCache.isInitialized) {
+            hotUiPrefsCache.unregister()
+        }
         flushActiveExcursionEndIfPending()
         ringStore.flush()
         val excId = activeExcursionId ?: metadataDb.getExcursions().firstOrNull()?.id ?: return
@@ -1594,21 +1568,8 @@ class AqlCollectorService : Service() {
         return lastSeenBleDevice
     }
 
-    private fun getOrCreateAuthToken(): ByteArray {
-        val prefs = getSharedPreferences("aql_qingping_bond", Context.MODE_PRIVATE)
-        val savedHex = prefs.getString("auth_token_hex", null)
-        if (!savedHex.isNullOrBlank() && savedHex.length == 32) {
-            return ByteArray(16) { i ->
-                savedHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-            }
-        }
-        // Deterministic 16-byte token (same format as clOwOck / qingping-cgd1)
-        val defaultHex = "6e021111c28d192cfedbe04038a7f238"
-        prefs.edit().putString("auth_token_hex", defaultHex).apply()
-        return ByteArray(16) { i ->
-            defaultHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-    }
+    private fun getOrCreateAuthToken(): ByteArray =
+        ServicePreferences.getOrCreateAuthToken(this)
 
     private fun computeDesiredBleScanMode(nowMs: Long = System.currentTimeMillis()): Int {
         val hasActiveGattOrOta = isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null
@@ -1931,29 +1892,33 @@ class AqlCollectorService : Service() {
                 // Always log named Qingping/ClearGrass devices once per 15s, or log every unique MAC once per 15s during bring-up
                 if (nowMs - lastLoggedMs >= 15_000L) {
                     lastNonFdcdLogMsByMac[mac] = nowMs
-                    val rawBytes = record.bytes ?: ByteArray(0)
-                    val rawHex = QingpingBleParser.toHexString(rawBytes)
-                    val serviceUuids = record.serviceUuids?.joinToString(",") { it.uuid.toString() } ?: ""
-                    val serviceDataKeys = record.serviceData?.keys?.joinToString(",") { it.uuid.toString() } ?: ""
-                    if (isDeveloperModeEnabled(this@AqlCollectorService)) {
-                        val eventMap = LinkedHashMap<String, Any?>()
-                        eventMap["mac"] = mac
-                        eventMap["device_name"] = devName
-                        eventMap["rssi_dbm"] = result.rssi
-                        if (fe95Header != null) {
-                            eventMap["fe95_cnt"] = fe95Header.frameCounter
-                            eventMap["fe95_ctrl"] = fe95Header.frameCtrlHex
+                    val isDevMode = hotUiPrefsCache.developerModeEnabled
+                    val shouldAppendUiLog = !strictFdcdFilterEnabled || isQingpingNamed
+                    if (isDevMode || shouldAppendUiLog) {
+                        val rawBytes = record.bytes ?: ByteArray(0)
+                        val rawHex = QingpingBleParser.toHexString(rawBytes)
+                        val serviceDataKeys = record.serviceData?.keys?.joinToString(",") { it.uuid.toString() } ?: ""
+                        if (isDevMode) {
+                            val serviceUuids = record.serviceUuids?.joinToString(",") { it.uuid.toString() } ?: ""
+                            val eventMap = LinkedHashMap<String, Any?>()
+                            eventMap["mac"] = mac
+                            eventMap["device_name"] = devName
+                            eventMap["rssi_dbm"] = result.rssi
+                            if (fe95Header != null) {
+                                eventMap["fe95_cnt"] = fe95Header.frameCounter
+                                eventMap["fe95_ctrl"] = fe95Header.frameCtrlHex
+                            }
+                            eventMap["service_uuids"] = serviceUuids
+                            eventMap["service_data_uuids"] = serviceDataKeys
+                            eventMap["raw_hex"] = rawHex
+                            hwLogger.logEvent("BLE_ADV_NON_FDCD", eventMap)
                         }
-                        eventMap["service_uuids"] = serviceUuids
-                        eventMap["service_data_uuids"] = serviceDataKeys
-                        eventMap["raw_hex"] = rawHex
-                        hwLogger.logEvent("BLE_ADV_NON_FDCD", eventMap)
-                    }
-                    if (!strictFdcdFilterEnabled || isQingpingNamed) {
-                        mainHandler.post {
-                            val cntTag = fe95Header?.let { " cnt=${it.frameCounter}" } ?: ""
-                            appendRawFrameLog("NON-FDCD [$devName / $mac$cntTag] RSSI=${result.rssi} sd=[$serviceDataKeys]: $rawHex")
-                            notifyListeners()
+                        if (shouldAppendUiLog && (isDevMode || boundClientCount > 0 || listeners.isNotEmpty())) {
+                            mainHandler.post {
+                                val cntTag = fe95Header?.let { " cnt=${it.frameCounter}" } ?: ""
+                                appendRawFrameLog("NON-FDCD [$devName / $mac$cntTag] RSSI=${result.rssi} sd=[$serviceDataKeys]: $rawHex")
+                                notifyListeners()
+                            }
                         }
                     }
                 }
@@ -1975,7 +1940,7 @@ class AqlCollectorService : Service() {
                 )
             }
             if (decoded == null) {
-                if (isDeveloperModeEnabled(this@AqlCollectorService)) {
+                if (hotUiPrefsCache.developerModeEnabled) {
                     val rawUnparsed = serviceData ?: btHomeServiceData ?: ByteArray(0)
                     hwLogger.logEvent(
                         "BLE_ADV_FDCD_UNPARSED",
@@ -2104,12 +2069,15 @@ class AqlCollectorService : Service() {
         latestHumidityPct = assembled.mergedHumidityPct
         latestBatteryPct = assembled.mergedBatteryPct
 
-        val deltaStr = assembled.interPacketDeltaMs?.let { String.format(Locale.US, "+%.1fs", it / 1000.0) } ?: "first"
-        appendRawFrameLog(
-            "[${decoded.macAddress}] ($deltaStr, ${decoded.rssiDbm}dBm) CO2=${latestCo2Ppm} PM2.5=${latestPm25Ugm3} T=${latestTempC}C RH=${latestHumidityPct}% | ${decoded.rawHex}"
-        )
+        val isDevMode = hotUiPrefsCache.developerModeEnabled
+        if (isDevMode || boundClientCount > 0 || listeners.isNotEmpty()) {
+            val deltaStr = assembled.interPacketDeltaMs?.let { String.format(Locale.US, "+%.1fs", it / 1000.0) } ?: "first"
+            appendRawFrameLog(
+                "[${decoded.macAddress}] ($deltaStr, ${decoded.rssiDbm}dBm) CO2=${latestCo2Ppm} PM2.5=${latestPm25Ugm3} T=${latestTempC}C RH=${latestHumidityPct}% | ${decoded.rawHex}"
+            )
+        }
 
-        if (isDeveloperModeEnabled(this)) {
+        if (isDevMode) {
             val shouldSkipDuplicateLog = devConfig.deduplicateFdcdTrace &&
                 decoded.rawHex == lastLoggedFdcdRawHex &&
                 deltaMs in 0L..2_999L &&
@@ -2176,7 +2144,7 @@ class AqlCollectorService : Service() {
                 hasBackgroundLocation = hasBackgroundLocationPermission(this)
             ) &&
             !isDemoStreamRunning &&
-            !isDemoDataEnabled(this)
+            !hotUiPrefsCache.demoDataEnabled
         ) {
             encounteredBackgroundWifiRestriction = true
         }
@@ -2256,8 +2224,10 @@ class AqlCollectorService : Service() {
         if (transition.startedNewExcursion && activeExcursionId == null) {
             resetActiveExcursionEndTracking()
             val startSec = transition.startedExcursionStartEpochSec ?: nowEpochSec
-            val fmt = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US).withZone(ZoneId.systemDefault())
-            val title = getString(R.string.trip_default_title, fmt.format(Instant.ofEpochSecond(startSec)))
+            val formattedStart = tripDefaultTitleFormatter.format(
+                Instant.ofEpochSecond(startSec).atZone(ZoneId.systemDefault())
+            )
+            val title = getString(R.string.trip_default_title, formattedStart)
             val exc = metadataDb.startExcursion(
                 deviceId = 1L,
                 startEpochSec = startSec,
@@ -3347,9 +3317,7 @@ class AqlCollectorService : Service() {
     }
 
     fun refreshStepSensorRegistration() {
-        val nowSec = System.currentTimeMillis() / 1000L
-        val transition = stateMachine.onTimerTick(nowSec)
-        if (transition.currentState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE) {
+        if (stateMachine.currentState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE) {
             startStepCollection()
         } else {
             stopStepCollection()
@@ -4091,9 +4059,9 @@ class AqlCollectorService : Service() {
     private fun postRestrictedWifiTripInterruptedNotification() {
         val hasPostNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
-        val screenshotAutomationActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("screenshot_automation_active", false)
-        val isDemoOrScreenshot = isDemoStreamRunning || isDemoDataEnabled(this) || screenshotAutomationActive
+        val isDemoOrScreenshot = isDemoStreamRunning ||
+            hotUiPrefsCache.demoDataEnabled ||
+            hotUiPrefsCache.screenshotAutomationActive
         if (!shouldPostRestrictedWifiTripInterruptedNotification(
                 hasBackgroundLocation = hasBackgroundLocationPermission(this),
                 hasNotificationPermission = hasPostNotif,
@@ -4159,9 +4127,9 @@ class AqlCollectorService : Service() {
         val hasPostNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasPostNotif) return
-        val screenshotAutomationActive = getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-            .getBoolean("screenshot_automation_active", false)
-        val isDemoOrScreenshot = isDemoStreamRunning || isDemoDataEnabled(this) || screenshotAutomationActive
+        val isDemoOrScreenshot = isDemoStreamRunning ||
+            hotUiPrefsCache.demoDataEnabled ||
+            hotUiPrefsCache.screenshotAutomationActive
         if (isDemoOrScreenshot) return
 
         val isSupported = CompanionDeviceHelper.isSupported(this)
@@ -4875,9 +4843,9 @@ class AqlCollectorService : Service() {
     }
 
     private fun appendRawFrameLog(entry: String) {
-        val timePrefix = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
-            .withZone(ZoneId.systemDefault())
-            .format(Instant.now())
+        val timePrefix = rawFrameTimeFormatter.format(
+            Instant.now().atZone(ZoneId.systemDefault())
+        )
         if (rawFrameHistory.size >= 40) {
             rawFrameHistory.removeLast()
         }
@@ -4887,10 +4855,9 @@ class AqlCollectorService : Service() {
     fun buildSnapshot(): LiveTelemetrySnapshot {
         val knownPlaces = metadataDb.getKnownPlaces()
         val matchedPlace = resolveMatchedKnownPlace(knownPlaces)
-        val stateTransition = stateMachine.onTimerTick(System.currentTimeMillis() / 1000L)
         return LiveTelemetrySnapshot(
-            collectorState = stateTransition.currentState,
-            effectiveBleMode = stateTransition.effectiveBleMode,
+            collectorState = stateMachine.currentState,
+            effectiveBleMode = stateMachine.currentEffectiveBleMode(),
             userExcursionBleMode = stateMachine.userExcursionBleMode,
             strictFdcdFilterEnabled = strictFdcdFilterEnabled,
             devConfig = devConfig,
@@ -5010,22 +4977,15 @@ class AqlCollectorService : Service() {
             hasActiveGattOrOta: Boolean,
             isRecentCompanionWake: Boolean,
             isPendingPostUnbindTransition: Boolean
-        ): Long {
-            if (hasBoundUiClients ||
-                isPendingWifiLossDebounce ||
-                hasPendingBlipCleanup ||
-                hasActiveGattOrOta ||
-                isRecentCompanionWake ||
-                isPendingPostUnbindTransition
-            ) {
-                return WATCHDOG_FAST_INTERVAL_MS
-            }
-            return if (collectorState == ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP) {
-                WATCHDOG_STATIONARY_BG_INTERVAL_MS
-            } else {
-                WATCHDOG_ACTIVE_BG_INTERVAL_MS
-            }
-        }
+        ): Long = CollectorPolicies.computeNextWatchdogDelayMs(
+            collectorState = collectorState,
+            hasBoundUiClients = hasBoundUiClients,
+            isPendingWifiLossDebounce = isPendingWifiLossDebounce,
+            hasPendingBlipCleanup = hasPendingBlipCleanup,
+            hasActiveGattOrOta = hasActiveGattOrOta,
+            isRecentCompanionWake = isRecentCompanionWake,
+            isPendingPostUnbindTransition = isPendingPostUnbindTransition
+        )
 
         fun shouldPersistOngoingExcursionEnd(
             excursionId: Long,
@@ -5034,16 +4994,14 @@ class AqlCollectorService : Service() {
             lastPersistedEpochSec: Long,
             hasBoundUiClients: Boolean,
             force: Boolean = false
-        ): Boolean {
-            if (force || lastPersistedExcursionId != excursionId) return true
-            if (latestSampleEpochSec <= lastPersistedEpochSec) return false
-            val minIntervalSec = if (hasBoundUiClients) {
-                ONGOING_EXCURSION_END_PERSIST_FOREGROUND_INTERVAL_SEC
-            } else {
-                ONGOING_EXCURSION_END_PERSIST_INTERVAL_SEC
-            }
-            return (latestSampleEpochSec - lastPersistedEpochSec) >= minIntervalSec
-        }
+        ): Boolean = CollectorPolicies.shouldPersistOngoingExcursionEnd(
+            excursionId = excursionId,
+            latestSampleEpochSec = latestSampleEpochSec,
+            lastPersistedExcursionId = lastPersistedExcursionId,
+            lastPersistedEpochSec = lastPersistedEpochSec,
+            hasBoundUiClients = hasBoundUiClients,
+            force = force
+        )
 
         fun shouldRefreshWifiContextOnPacket(
             hasCachedContext: Boolean,
@@ -5106,15 +5064,10 @@ class AqlCollectorService : Service() {
         ): Boolean = hasFineLocation && !hasBackgroundLocation
 
         fun isBackgroundLocationAutoPromptSuppressed(context: Context): Boolean =
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .getBoolean(PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, false)
+            ServicePreferences.isBackgroundLocationAutoPromptSuppressed(context)
 
-        fun setBackgroundLocationAutoPromptSuppressed(context: Context, suppressed: Boolean) {
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(PREF_BG_LOCATION_AUTO_PROMPT_SUPPRESSED, suppressed)
-                .apply()
-        }
+        fun setBackgroundLocationAutoPromptSuppressed(context: Context, suppressed: Boolean) =
+            ServicePreferences.setBackgroundLocationAutoPromptSuppressed(context, suppressed)
 
         fun shouldShowBackgroundLocationStatusAction(
             wifiIdentityAccessState: ExcursionStateMachine.WifiIdentityAccessState,
@@ -5142,11 +5095,13 @@ class AqlCollectorService : Service() {
             hasBoundUiClients: Boolean,
             startReason: String,
             alreadyHasLocationForegroundCapability: Boolean
-        ): Boolean {
-            if (!hasFineLocation) return false
-            if (hasBackgroundLocation || hasBoundUiClients || alreadyHasLocationForegroundCapability) return true
-            return startReason == "activity" || startReason == "client_bind" || startReason == "permission_change"
-        }
+        ): Boolean = CollectorPolicies.shouldRequestLocationForegroundServiceType(
+            hasFineLocation = hasFineLocation,
+            hasBackgroundLocation = hasBackgroundLocation,
+            hasBoundUiClients = hasBoundUiClients,
+            startReason = startReason,
+            alreadyHasLocationForegroundCapability = alreadyHasLocationForegroundCapability
+        )
 
         fun parseWifiIdentity(rawSsid: String?, rawBssid: String?): WifiNetworkIdentity {
             val trimmedSsid = rawSsid?.trim()?.removeSurrounding("\"")?.trim() ?: ""
@@ -5235,21 +5190,16 @@ class AqlCollectorService : Service() {
         }
 
         fun isUserStoppedService(context: Context): Boolean =
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .getBoolean(PREF_USER_STOPPED_SERVICE, false)
+            ServicePreferences.isUserStoppedService(context)
 
-        fun setUserStoppedService(context: Context, stopped: Boolean) {
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(PREF_USER_STOPPED_SERVICE, stopped)
-                .apply()
-        }
+        fun setUserStoppedService(context: Context, stopped: Boolean) =
+            ServicePreferences.setUserStoppedService(context, stopped)
 
         fun shouldShowStopNotificationAction(hasActiveExcursion: Boolean): Boolean =
-            !hasActiveExcursion
+            CollectorPolicies.shouldShowStopNotificationAction(hasActiveExcursion)
 
         fun shouldAllowCompanionAutoWake(isUserStopped: Boolean): Boolean =
-            !isUserStopped
+            CollectorPolicies.shouldAllowCompanionAutoWake(isUserStopped)
 
         fun onCompanionDeviceAppeared(context: Context, reason: String) {
             if (!shouldAllowCompanionAutoWake(isUserStoppedService(context))) return
@@ -5275,36 +5225,8 @@ class AqlCollectorService : Service() {
             }
         }
 
-        fun shouldSleepForAbsentCompanion(input: CompanionIdleSleepInput): Boolean {
-            if (!input.hasLinkedCompanionDevice) return false
-            if (input.collectorState != ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) return false
-            if (input.hasActiveExcursion ||
-                input.hasPendingBlipCleanup ||
-                input.hasBoundUiClients ||
-                input.isDemoStreamRunning ||
-                input.isOtaUpgradeInFlight ||
-                input.hasActiveGattSession ||
-                input.isInUnprovisionedGattKeepAliveWindow ||
-                input.isManualExcursionOverride
-            ) {
-                return false
-            }
-            val idleSince = input.idleOutOfRangeSinceMs ?: return false
-            val effectiveStartMs = maxOf(
-                idleSince,
-                input.lastUiUnbindMs,
-                input.serviceStartedAtMs,
-                input.lastCompanionAppearedMs
-            )
-            val requiredGraceMs = when {
-                input.lastLiveBleHeardMs <= 0L -> COMPANION_COLD_IDLE_SLEEP_GRACE_MS
-                input.companionDisappearedAtMs != null &&
-                    input.companionDisappearedAtMs >= input.lastLiveBleHeardMs ->
-                    COMPANION_DISAPPEARED_SLEEP_GRACE_MS
-                else -> COMPANION_IDLE_SLEEP_GRACE_MS
-            }
-            return (input.nowMs - effectiveStartMs) >= requiredGraceMs
-        }
+        fun shouldSleepForAbsentCompanion(input: CompanionIdleSleepInput): Boolean =
+            CollectorPolicies.shouldSleepForAbsentCompanion(input)
 
         fun chooseBleScanMode(
             strictFdcdFilterEnabled: Boolean,
@@ -5539,12 +5461,10 @@ class AqlCollectorService : Service() {
         }
 
         fun isDeveloperModeEnabled(context: Context): Boolean =
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .getBoolean("developer_mode", false)
+            ServicePreferences.isDeveloperModeEnabled(context)
 
         fun isDemoDataEnabled(context: Context): Boolean =
-            context.getSharedPreferences("aql_ui_prefs", Context.MODE_PRIVATE)
-                .getBoolean("demo_data_enabled", false)
+            ServicePreferences.isDemoDataEnabled(context)
 
         fun isDebugBuild(context: Context): Boolean =
             (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0

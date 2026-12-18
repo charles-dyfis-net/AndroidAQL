@@ -134,6 +134,25 @@ class ExcursionStateMachine(
     }
 
     @Synchronized
+    fun currentEffectiveBleMode(): BleCollectionMode = effectiveBleModeForState(currentState, userExcursionBleMode)
+
+    private fun effectiveBleModeForState(
+        state: CollectorState,
+        excursionBleMode: BleCollectionMode
+    ): BleCollectionMode = when (state) {
+        CollectorState.FIELD_EXCURSION_ACTIVE,
+        CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED -> excursionBleMode
+        CollectorState.STATIONARY_KNOWN_AP -> {
+            if (excursionBleMode == BleCollectionMode.PASSIVE_ONLY) {
+                BleCollectionMode.PASSIVE_ONLY
+            } else {
+                BleCollectionMode.PERIODIC_GATT_KEEPALIVE
+            }
+        }
+        CollectorState.IDLE_OUT_OF_RANGE -> BleCollectionMode.PASSIVE_ONLY
+    }
+
+    @Synchronized
     fun onTimerTick(timestampEpochSec: Long): TransitionOutput {
         return evaluate(timestampEpochSec)
     }
@@ -301,18 +320,7 @@ class ExcursionStateMachine(
 
         currentState = next
         val shouldRunGps = (next == CollectorState.FIELD_EXCURSION_ACTIVE)
-        val effectiveBleMode = when (next) {
-            CollectorState.FIELD_EXCURSION_ACTIVE,
-            CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED -> userExcursionBleMode
-            CollectorState.STATIONARY_KNOWN_AP -> {
-                if (userExcursionBleMode == BleCollectionMode.PASSIVE_ONLY) {
-                    BleCollectionMode.PASSIVE_ONLY
-                } else {
-                    BleCollectionMode.PERIODIC_GATT_KEEPALIVE
-                }
-            }
-            CollectorState.IDLE_OUT_OF_RANGE -> BleCollectionMode.PASSIVE_ONLY
-        }
+        val effectiveBleMode = effectiveBleModeForState(next, userExcursionBleMode)
 
         return TransitionOutput(
             previousState = prev,
