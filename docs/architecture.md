@@ -1,66 +1,95 @@
-# AndroidAQL Architecture & Refactoring Guide
+# AndroidAQL Software Architecture Overview
 
-## 1. Runtime & Battery Principles
+High-level overview of how **`AirSlice: CO2 & PM2.5 Air Log`** (`net.dyfis.androidaql` / `io.github.androidaql`) is organized in code.
 
-- **Minimal runtime stack:** `app/build.gradle.kts` keeps runtime dependencies to `androidx.appcompat`, `androidx.core:core-ktx`, and `com.google.android.material` (`minSdk = 33`, `targetSdk = 37`, R8 enabled). Avoid DI containers, Compose, Fragments, Coroutines/Flow, reflection, or extra background threads/timers.
-- **Single-owner lifecycle & scheduling:** Entrypoints own OS boundaries (`MainActivity` owns Activity lifecycle, `ActivityResultLauncher`s, and the single `AqlCollectorService` binding; `AqlCollectorService` owns `Service` lifecycle, foreground notification type, `LocalBinder`, `BroadcastReceiver`s, and `mainHandler`). Collaborators reuse those owners rather than adding threads or wakeups.
-- **Hot-path allocation & wakeup discipline:** Gate work to active consumers/states, avoid per-packet or per-tick allocations and formatting, and coalesce or defer persistence/rendering updates whenever inputs have not changed.
+For product behavior and feature requirements, see [`docs/requirements_spec.md`](requirements_spec.md); for coding conventions, module maps, and hot-path performance guardrails, see [`docs/implementation_guidelines.md`](implementation_guidelines.md).
 
 ---
 
-## 2. App-Wide Refactoring & Modularization Patterns
+## 1. System Overview & Design Philosophy
 
-Use these patterns when decomposing large components such as `MainActivity.kt` (completed) and `AqlCollectorService.kt` (completed):
+`AirSlice` is an offline-first Android application (`minSdk = 33`, `compileSdk = 37`, `targetSdk = 37`) that records environmental telemetry (CO₂, PM2.5, PM10, temperature, relative humidity, and monitor battery/RSSI) from a **Qingping Air Monitor Lite (`CGDN1`)** or **BTHome v2** monitor over Bluetooth Low Energy.
 
-- **Thin entrypoint shell + plain-Kotlin collaborators:** Extract cohesive subsystems into plain Kotlin classes with explicit constructor dependencies and narrow `Callbacks` interfaces. R8 devirtualizes/inlines these seams with zero framework overhead.
-- **Isolate dev, demo, and test-automation harnesses:** Separate dev intents, demo seeders, and screenshot runners (e.g., `ScreenshotPresetRunner`) behind lazy collaborators so production paths stay clean and unused dev state costs zero memory/CPU.
-- **Centralize `SharedPreferences` in typed helpers:** Avoid scattered raw preference strings and ad-hoc parsing. Group preference keys, defaults, and typed getters/setters in dedicated stores (e.g., `UiPreferences.kt` for `aql_ui_prefs`, `ServicePreferences.kt` for service preference stores).
-- **Extract pure logic for JVM unit tests:** Move pure calculations, state transitions, debouncing decisions, and string/metric formatting into top-level or companion helpers (e.g., `TripFormatters.kt`, `computeSliceCardsRenderKey()`) so `testDebugUnitTest` can verify them directly without Android mocks.
-- **Preserve external & test contracts via thin forwarders:** Keep public/internal contracts intact across phases (`Intent` actions/extras, `LocalBinder` APIs, `SharedPreferences` keys, and `internal ...ForTesting` hooks) using 1-line delegating forwarders where needed so existing JVM tests, instrumentation tests, and helper scripts stay green.
-- **Phased extraction & commit boundaries:** Extract pure helpers, preference stores, and dev/demo harnesses first, then extract stateful coordinators one boundary at a time—running `./gradlew testDebugUnitTest lintDebug` and managed-device instrumentation tests and committing at each phase boundary.
-- **Kotlin compiler hygiene:**
-  - Explicitly annotate `by lazy` collaborator property types when lambdas/callbacks reference the property reciprocally (`private val foo: Foo by lazy { ... }`) to avoid recursive type-inference errors.
-  - Use `@param:` on constructor-property annotations (e.g., `@param:ColorInt`) to prevent `KT-73255` compiler warnings.
+Three architectural choices shape the codebase:
+
+- **100% local & cloud-free:** The manifest requests zero `INTERNET` or network-upload permissions and includes no cloud SDKs or Google Play Services dependencies (`LocationManager` and `SensorManager` are used directly).
+- **Minimal 3-dependency runtime:** Runtime libraries are limited to `androidx.appcompat`, `androidx.core:core-ktx`, and `com.google.android.material` (with R8 optimization enabled on release builds). There is no Compose, Fragment navigation, dependency-injection framework, or Coroutines/Flow runtime.
+- **Pure-Kotlin domain core + thin Android shells:** Protocol decoding, state transitions, movement filtering, threshold alerts, binary ring math, daily histogram aggregation, and OOXML `.xlsx` serialization live in plain-Kotlin/JVM classes under `ble/`, `engine/`, `AqlRingBufferStore`, `DailySummaryEngine`, `export/`, and pure protocol/policy helpers in `service/` and `ui/`, while `MetadataDatabase` wraps Android `SQLiteOpenHelper` and `MainActivity` / `AqlCollectorService` act as thin OS lifecycle shells.
 
 ---
 
-## 3. UI Architecture (`io.github.androidaql.ui`)
+## 2. End-to-End Runtime Data Flow
 
-### Module Map
-- `MainActivity.kt` → Activity shell, lifecycle, `ActivityResultLauncher` registrations, single `AqlCollectorService` binding, active-tab routing, top/bottom chrome, exit confirmation, settings wiring.
-- Tab controllers (`TabController` in `UiKit.kt`) → `LiveTabController.kt`, `TripsTabController.kt`, `HistoryTabController.kt`, `HardwareBringUpTabController.kt`.
-- Modal dialogs → `TripDialogs.kt`, `TimelineNoteDialogs.kt`, `SettingsActionDialogs.kt`, `SettingsScreenDialog.kt`.
-- Coordinators & dev harness → `PermissionsAndCompanionCoordinator.kt`, `XlsxShareCoordinator.kt`, `ScreenshotPresetRunner.kt`.
-- Shared primitives, renderers & prefs → `UiKit.kt` (`UiColors` `@ColorInt`, `Context.dp()`, `roundedRect()`, `UiTimeFormatters`, `DialogRegistry`, `installTouchOverlayIfEnabled()`), `TripFormatters.kt`, `TripSliceCardRenderer.kt`, `UiPreferences.kt`.
+```mermaid
+flowchart LR
+    BLE["Monitor BLE Radio (FDCD / BTHome v2)"] --> Parser["ble: QingpingBleParser & QingpingFrameAssembler"]
+    Parser --> Service["service: BleScanController -> AqlCollectorService"]
+    WiFi["service: WifiContextResolver (Known Place Match)"] --> Engine["engine: ExcursionStateMachine & AlertEvaluator"]
+    Move["service: MovementCollector (GPS & Step Cadence)"] --> Ring["storage: AqlRingBufferStore (.aqlring)"]
+    Service --> Engine
+    Engine --> Service
+    Service --> Ring
+    Service --> DB["storage: MetadataDatabase (SQLite) & DailySummaryEngine"]
+    Service -->|"LocalBinder + LiveTelemetrySnapshot"| UI["ui: MainActivity & Tab Controllers"]
+    Ring --> UI
+    DB --> UI
+    Ring --> Export["export: XlsxExporter & XlsxImporter"]
+    DB --> Export
+    Export -->|"FileProvider Share/Import"| UI
+```
 
-### UI Performance & Correctness Guardrails
-- **Lazy tab creation & active-tab dispatch gating:** Inflate each tab lazily in the host `FrameLayout` on first selection, and gate `serviceListener`, `onServiceConnected()`, and `onResume()` refreshes to `activeTabIndex` so hidden tabs (especially Developer HW Test and History DB/ring-buffer queries) do zero background work.
-- **No per-tick or per-scrub allocations:** Reuse cached drawables and prebuilt formatters; never parse hex colors or allocate `DateTimeFormatter` / `GradientDrawable` instances inside telemetry ticks, scroll listeners, or chart scrub callbacks.
-- **Never share mutable `GradientDrawable` instances across sibling views:** Give each card/chip its own `GradientDrawable` and mutate its border in place (e.g., via `setStroke()`) when selection/highlight changes.
-- **Key-gate portrait slice-card rebuilds:** Compare `computeSliceCardsRenderKey()` before tearing down and rebuilding `slicesContainer` on live telemetry ticks.
-- **Dialogs & instrumentation stability:** Register transient dialogs in `DialogRegistry`, apply `installTouchOverlayIfEnabled(dialog.window)` for screenshot/walkthrough dialogs, and preserve exact `Button` labels checked by `MainActivitySmokeTest`.
+1. **Ingress (`ble` → `service`):** `BleScanController` receives hardware-filtered/batched BLE scan results and `GattSessionController` handles offline `0x88` setup, Wi-Fi provisioning, OTA, and periodic GATT keep-alive sessions defined in `QingpingGattProtocol`. `QingpingBleParser` decodes `0xFDCD` and `0xFCD2` frames, and `QingpingFrameAssembler` merges split telemetry broadcasts.
+2. **Context & state transitions (`service` → `engine`):** `WifiContextResolver` classifies whether the phone is connected to a user-saved Wi-Fi network (`KnownPlace`), and `ExcursionStateMachine` advances between `IDLE_OUT_OF_RANGE`, `STATIONARY_KNOWN_AP`, `FIELD_EXCURSION_ACTIVE`, and `FIELD_EXCURSION_SIGNAL_PAUSED`. `AlertEvaluator` tracks `CO₂`, `PM2.5`, and low-battery threshold alerts (and cancels active alerts when the monitor leaves range), and `RollingAverageTracker` maintains in-memory 8-hour and 24-hour rolling averages.
+3. **Persistence (`storage`):** Each valid reading updates the fixed-size 14-day `.aqlring` circular buffer (`AqlRingBufferStore`) in `O(1)` in-place alongside excursion/slice/note metadata and pinned trip blobs (`MetadataDatabase`). Completed days roll up into local-only `daily_summary` stats and 9-bin histograms via `DailySummaryEngine`.
+4. **Presentation & export (`ui`, `export`):** `MainActivity` observes immutable `LiveTelemetrySnapshot` updates over `LocalBinder`, renders custom Canvas charts (`DualPaneSlicerView`, `HistoryCalendarView`, `DailyHistogramView`), and exports or re-imports 4-sheet OOXML workbooks (`XlsxExporter`, `XlsxImporter`, `XlsxWorkbook`).
 
 ---
 
-## 4. Service Architecture (`io.github.androidaql.service`)
+## 3. Package & Layer Architecture
 
-### Module Map
-- `AqlCollectorService.kt` → `Service` lifecycle, foreground service type selection (`CONNECTED_DEVICE` / `LOCATION`), `LocalBinder`, power/screen `BroadcastReceiver`s, `mainHandler` watchdog and companion-presence sleep loop, telemetry ingestion pipeline, public DTOs/enums, and thin delegating contract forwarders.
-- `ServicePreferences.kt` → Typed `SharedPreferences` stores for `aql_dev_keepalive`, `aql_qingping_bond` (with cached 16-byte auth token), and service keys in `aql_ui_prefs`, plus `HotUiPrefsCache` (strong-referenced `OnSharedPreferenceChangeListener`).
-- `CollectorPolicies.kt` → Cross-cutting pure lifecycle, watchdog interval, excursion persistence, foreground service type, and companion-sleep policies.
-- `BleScanController.kt` → BLE scan lifecycle, scan filter/mode/offloaded-batch scheduler, pre-allocated `ParcelUuid` service-data extraction, single-pass batch handling, FE95 frame-counter reset detection, and co-located pure scan policies.
-- `QingpingGattProtocol.kt` → Pure-Kotlin (zero Android imports) GATT frame encoder, script sanitizer, Wi-Fi notify parser, keep-alive window policies, and session planners (`PlannedGattOp`).
-- `GattSessionController.kt` → Stateful `BluetoothGatt` connection, retry/watchdog, and single-delay `Wait`-paced op runner executing `QingpingGattProtocol` plans.
-- `MovementCollector.kt` → GPS (`LocationManager`) and hardware step-detector (`SensorManager`) lifecycle with co-located pure cadence/backoff policies.
-- `WifiContextResolver.kt` → `ConnectivityManager` Wi-Fi callback, SSID/BSSID resolution, known-place matching, background-restriction tracking, and co-located pure Wi-Fi policies.
-- `ServiceNotificationManager.kt` → Foreground status, air-quality alert, manual-trip-stop, restricted-Wi-Fi, resume-required, and companion-link notification builders/posters with cached `NotificationManager` and co-located pure notification policies.
-- Lazy dev/demo harnesses → `DemoReplayAndSeeder.kt` (demo telemetry stream, XLSX replay, demo database/calendar seeders) and `DevCommandHandler.kt` (`ACTION_DEV_COMMAND` intent router and path-confined file resolution).
-- Companion & system entrypoints → `CompanionDeviceHelper.kt`, `AqlCompanionDeviceService.kt`, `AqlAutoStartReceiver.kt`, `AlertActionReceiver.kt`.
+All application code resides under `app/src/main/java/io/github/androidaql/`:
 
-### Service Performance & Correctness Guardrails
-- **Screen-off structural notification fast path:** Before formatting status notification body strings, check `ServiceNotificationManager.hasStructuralStatusNotificationChange(...)` when `!isScreenInteractive` and skip both formatting and `NotificationManager.notify()` on metric-only ticks.
-- **Zero-`HashMap` BLE extraction & single-pass batching:** Read service-data payloads with `ScanRecord.getServiceData(...)` using pre-allocated `ParcelUuid` instances instead of iterating `record.serviceData` maps, and evaluate scan-mode/filter policy once per `onBatchScanResults()` batch.
-- **Hot-path preference, formatter & log gating:** Read `developerModeEnabled` and `autoOfflineProvisioning` from `HotUiPrefsCache` (held via a strong listener field unregistered in `onDestroy()`), reuse cached `DateTimeFormatter` and `NotificationManager` instances, and skip raw-frame log formatting when `!developerModeEnabled && !hasBoundUiClients`.
-- **Single-delay GATT waits:** Schedule GATT pauses with a single `PlannedGattOp.Wait(durationMs)` `Handler.postDelayed` timer instead of chained 320 ms empty-lambda ticks.
-- **Side-effect-free snapshot & sensor reads:** Read `ExcursionStateMachine.currentEffectiveBleMode()` and `stateMachine.currentState` in `buildSnapshot()` and `refreshStepSensorRegistration()` rather than calling `onTimerTick()` without `applyStateTransition()`, so excursion close transitions are never silently swallowed.
-- **Lazy dev/demo isolation:** Keep `DemoReplayAndSeeder` and `DevCommandHandler` lazily allocated on first dev/demo action; production paths (including `importExcursionFromXlsx(..., timeShiftToNow = false)`) must never instantiate them.
+| Package | Responsibility | Key Components |
+| :--- | :--- | :--- |
+| `ble` | Wire-protocol decoding & frame assembly | `QingpingBleParser`, `QingpingFrameAssembler` |
+| `engine` | Pure telemetry, movement, and alert logic | `ExcursionStateMachine`, `GpsMovementFilter`, `StepMovementEstimator`, `AlertEvaluator`, `RollingAverageTracker` |
+| `storage` | Fixed-size binary ring buffer & SQLite metadata | `AqlRingBufferStore`, `MetadataDatabase`, `DailySummaryEngine` |
+| `export` | Self-contained 4-sheet OOXML `.xlsx` I/O | `XlsxWorkbook`, `XlsxExporter`, `XlsxImporter` |
+| `util` | Shared diagnostics & unit formatting | `HardwareDiagnosticLogger`, `TemperatureUnitFormatter` |
+| `service` | Background collection, GATT, notifications & harnesses | `AqlCollectorService`, `BleScanController`, `GattSessionController`, `QingpingGattProtocol`, `MovementCollector`, `WifiContextResolver`, `ServiceNotificationManager`, `CollectorPolicies`, `ServicePreferences` (`HotUiPrefsCache`), `CompanionDeviceHelper`, `AqlCompanionDeviceService`, `AqlAutoStartReceiver`, `AlertActionReceiver`, lazy `DemoReplayAndSeeder` / `DevCommandHandler` |
+| `ui` | Single-activity host, tab controllers, views & dialogs | `MainActivity`, `LiveTabController`, `TripsTabController`, `HistoryTabController`, `HardwareBringUpTabController`, `DualPaneSlicerView`, `HistoryCalendarView`, `DailyHistogramView`, `TripSliceCardRenderer`, `TripFormatters`, modal dialogs, `UiKit`, `UiPreferences`, `XlsxShareCoordinator`, `PermissionsAndCompanionCoordinator`, `ScreenshotPresetRunner`, `TouchIndicatorOverlay` |
+
+**Dependency direction:** `ui` and `service` depend downward on `ble`, `engine`, `storage`, `export`, and `util`. `ui` communicates with `service` through `AqlCollectorService.LocalBinder` and public service DTOs/listeners rather than reaching into internal subsystems.
+
+---
+
+## 4. Process, Threading & Lifecycle Boundaries
+
+- **Single-process collector + binder:** `AqlCollectorService` runs in-process as `exported="false"`, exposing `LocalBinder` to `MainActivity` and scheduling work on `mainHandler` rather than spawning extra `HandlerThread`s or polling loops.
+- **Lazy tab UI (`MainActivity`):** `MainActivity` hosts three user tabs (`Now`, `Trips`, `History` — driven by `LiveTabController`, `TripsTabController`, and `HistoryTabController`) plus an opt-in `HW Test` tab enabled when Developer Mode is active. Each tab view hierarchy is inflated lazily on first selection, and live listener updates target the active tab.
+- **Background wakeups & idle sleep:**
+  - `AqlCompanionDeviceService` (`BIND_COMPANION_DEVICE_SERVICE`) observes paired monitor presence via `CompanionDeviceManager` so `AqlCollectorService` can sleep when the monitor is absent and wake when it returns.
+  - `AqlAutoStartReceiver` handles `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` when resume preconditions are met.
+  - `AlertActionReceiver` handles notification action buttons (`Bookmark Trip`, stop actions, and dismissing prompts).
+- **Foreground service type policy:** `AqlCollectorService` declares `foregroundServiceType="connectedDevice|location"` in `AndroidManifest.xml`. `startForegroundWithCurrentType()` requests `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or FOREGROUND_SERVICE_TYPE_LOCATION` upfront on start/bind whenever `CollectorPolicies.shouldRequestLocationForegroundServiceType(...)` permits (even while stationary or idle, so Android 14+ allows reading Wi-Fi SSID/BSSID and starting `LocationManager` later from the background), falling back to `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE` alone when permission or background-start policy disallows location.
+- **Permissions & hardware features:** Declares `BLUETOOTH_SCAN` (`usesPermissionFlags="neverForLocation"`) and `BLUETOOTH_CONNECT`, optional Location (`ACCESS_COARSE_LOCATION` / `ACCESS_FINE_LOCATION` / `ACCESS_BACKGROUND_LOCATION`) for Saved Wi-Fi SSID/BSSID detection and BLE-gated trip speed/accuracy, `ACTIVITY_RECOGNITION` for step-cadence speed fallback, `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE`, `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` / `FOREGROUND_SERVICE_LOCATION`, `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, `REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE` / `REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND`, `<uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />` (plus optional `companion_device_setup` and `wifi`), and `androidx.core.content.FileProvider` (`${applicationId}.fileprovider`) for `.xlsx` and diagnostic trace sharing.
+
+---
+
+## 5. Storage, Retention & Privacy Model
+
+- **14-day `.aqlring` + SQLite split:** Continuous 15-second environmental slots (`CO₂`, `PM2.5`, `PM10`, temperature, humidity, battery, RSSI, scalar movement speed/accuracy, and `known_place_id`) write in `O(1)` to a pre-allocated `≈ 2.58 MB` circular binary file (`80,640` slots of 32 bytes + 96-byte header). Excursions, user slice annotations, notes, saved Wi-Fi places, frozen raw pinned-trip blobs, and environmental-only `daily_summary` histograms live in SQLite (`MetadataDatabase`).
+- **Volatile coordinate handling:** Raw latitude/longitude fixes inside `GpsMovementFilter` and raw step counts inside `StepMovementEstimator` exist only in RAM while an active excursion is running, are converted into scalar speed/accuracy, and are wiped when sensing pauses or stops. Saved Wi-Fi identifiers never enter `daily_summary`.
+
+---
+
+## 6. Related Documentation
+
+| Document | Scope |
+| :--- | :--- |
+| [`docs/requirements_spec.md`](requirements_spec.md) | Product requirements, state machine rules, filtering math, and UI workflows |
+| [`docs/implementation_guidelines.md`](implementation_guidelines.md) | Refactoring patterns, collaborator module maps, and UI/Service performance guardrails |
+| [`docs/binary_storage_format.md`](binary_storage_format.md) | Byte-level layout of `.aqlring` binary ring buffers and `AQLP` pinned blobs |
+| [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) | Contract for 4-sheet OOXML `.xlsx` trip exports and imports |
+| [`docs/hardware_observations.md`](hardware_observations.md) | `CGDN1` radio, BLE advertisement, and GATT protocol observations |
+| [`docs/RELEASE.md`](RELEASE.md) | Nix devShell, release signing, and Play Store publishing workflow |

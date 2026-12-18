@@ -94,7 +94,9 @@ The **Qingping Air Monitor Lite (`CGDN1`)** packs research-grade environmental s
 * **[Privacy Policy](docs/PRIVACY_POLICY.md)** — Local-only privacy disclosure for Google Play (`net.dyfis.androidaql`).
 
 ### Technical & Developer Reference
-* **[Requirements & Architecture Specification](docs/requirements_spec.md)** — State machine, decoupled BLE timeouts, 3-mode BLE/GATT privacy strategy, data model, 3-pane graph stack, View/Edit & Portrait/Landscape ergonomics, and hardware bring-up logger.
+* **[Software Architecture Overview](docs/architecture.md)** — High-level package map, end-to-end runtime data flow, process/lifecycle boundaries, and storage/privacy architecture.
+* **[Implementation & Performance Guidelines](docs/implementation_guidelines.md)** — Collaborator module maps for `ui/` and `service/`, modularization patterns, and hot-path allocation/battery guardrails.
+* **[Requirements Specification](docs/requirements_spec.md)** — State machine, decoupled BLE timeouts, 2-mode BLE/GATT privacy strategy, data model, 3-pane graph stack, View/Edit & Portrait/Landscape ergonomics, and hardware bring-up logger.
 * **[Physical Hardware Observations (`CGDN1`)](docs/hardware_observations.md)** — Empirical and firmware-verified wire-protocol reference for `CGDN1` (`Firmware 4.8.5`, Product ID `0x24`), including ESP32-WROVER-B internals, dual-MAC radio behavior (`:BA` vs. `:BC`), the `7.2 s` touch-slider reset, Bluetooth timers, SHT4x self-heating, Developer Mode security surface, and the full GATT characteristic/command map.
 * **[Binary Ring-Buffer Format (`.aqlring`)](docs/binary_storage_format.md)** — Byte-level specification of the constant-size (`2.58 MB`) 14-day circular time-series store (`AQLRING1`) and pinned trip blobs (`AQLP`).
 * **[XLSX Export & Import Schema](docs/xlsx_export_schema.md)** — Self-contained 4-sheet OOXML `.xlsx` contract (`Trip`, `Segments`, `Notes`, `Samples`) for whole-trip backups/restores and PDF/advocacy report generators.
