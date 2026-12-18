@@ -8,11 +8,9 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -25,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.annotation.ColorInt
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -100,7 +99,7 @@ class SettingsScreenDialog(
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor(COLOR_BAR_BG))
+            setBackgroundColor(UiColors.BAR_BG)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -117,14 +116,14 @@ class SettingsScreenDialog(
         }
 
         val topBar = buildTopBar()
-        val topSeparator = buildThinSeparator(COLOR_CARD_BORDER)
+        val topSeparator = buildThinSeparator(UiColors.CARD_BORDER)
         topBarView = topBar
         topSeparatorView = topSeparator
         root.addView(topBar)
         root.addView(topSeparator)
 
         val scroll = ScrollView(context).apply {
-            setBackgroundColor(Color.parseColor(COLOR_SCREEN_BG))
+            setBackgroundColor(UiColors.SCREEN_BG)
             isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -135,7 +134,7 @@ class SettingsScreenDialog(
 
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(28))
+            setPadding(context.dp(16), context.dp(12), context.dp(16), context.dp(28))
         }
         contentView = content
 
@@ -154,7 +153,7 @@ class SettingsScreenDialog(
         d.setContentView(root)
         d.window?.apply {
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundDrawable(ColorDrawable(Color.parseColor(COLOR_BAR_BG)))
+            setBackgroundDrawable(ColorDrawable(UiColors.BAR_BG))
             WindowCompat.setDecorFitsSystemWindows(this, false)
             WindowCompat.getInsetsController(this, decorView).apply {
                 isAppearanceLightStatusBars = false
@@ -171,9 +170,7 @@ class SettingsScreenDialog(
         }
         dialog = d
         d.show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(d.window)
-        }
+        installTouchOverlayIfEnabled(d.window)
     }
 
     fun captureFullHeightPng(outputFile: File): Boolean = runCatching {
@@ -203,10 +200,10 @@ class SettingsScreenDialog(
         try {
             val canvas = Canvas(bitmap)
             val bgPaint = Paint()
-            bgPaint.color = Color.parseColor(COLOR_BAR_BG)
+            bgPaint.color = UiColors.BAR_BG
             canvas.drawRect(0f, 0f, width.toFloat(), topBarH.toFloat(), bgPaint)
 
-            bgPaint.color = Color.parseColor(COLOR_SCREEN_BG)
+            bgPaint.color = UiColors.SCREEN_BG
             canvas.drawRect(0f, topBarH.toFloat(), width.toFloat(), totalHeight.toFloat(), bgPaint)
 
             topBar.draw(canvas)
@@ -249,9 +246,9 @@ class SettingsScreenDialog(
         if (places.isEmpty()) {
             val emptyTv = TextView(context).apply {
                 text = context.getString(R.string.settings_saved_places_empty)
-                setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                setTextColor(UiColors.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(0, dp(4), 0, dp(6))
+                setPadding(0, context.dp(4), 0, context.dp(6))
             }
             container.addView(emptyTv)
             return
@@ -264,35 +261,35 @@ class SettingsScreenDialog(
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundedRect(COLOR_NESTED_BG, dp(8), COLOR_CARD_BORDER, dp(1))
-                setPadding(dp(12), dp(9), dp(10), dp(9))
+                background = roundedRect(UiColors.BAR_BG, context.dp(8), UiColors.CARD_BORDER, context.dp(1))
+                setPadding(context.dp(12), context.dp(9), context.dp(10), context.dp(9))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    if (idx > 0) topMargin = dp(6)
+                    if (idx > 0) topMargin = context.dp(6)
                 }
             }
 
             val textCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (demoEnabled) marginEnd = dp(8)
+                    if (demoEnabled) marginEnd = context.dp(8)
                 }
             }
             val titleTv = TextView(context).apply {
                 text = context.getString(R.string.settings_saved_place_row_title, place.label)
-                setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+                setTextColor(UiColors.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setTypeface(typeface, Typeface.BOLD)
             }
             val ssidTv = TextView(context).apply {
                 text = ssids.ifBlank { context.getString(R.string.settings_saved_place_no_ssid) }
-                setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                setTextColor(UiColors.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
+                setPadding(0, context.dp(2), 0, 0)
             }
             textCol.addView(titleTv)
             textCol.addView(ssidTv)
@@ -303,9 +300,9 @@ class SettingsScreenDialog(
                     gravity = Gravity.CENTER
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    minHeight = dp(32)
+                    setTextColor(UiColors.TEXT_PRIMARY)
+                    setPadding(context.dp(10), context.dp(6), context.dp(10), context.dp(6))
+                    minHeight = context.dp(32)
                     fun syncButtonState() {
                         val activeHere = service.isManualKnownPlaceOverrideActive() &&
                             service.buildSnapshot().matchedKnownPlace?.id == place.id
@@ -315,8 +312,8 @@ class SettingsScreenDialog(
                             context.getString(R.string.settings_sim_start)
                         }
                         background = roundedRect(
-                            if (activeHere) COLOR_ACCENT else COLOR_IDLE_PILL_BG,
-                            dp(6)
+                            if (activeHere) UiColors.ACCENT else UiColors.CARD_BORDER,
+                            context.dp(6)
                         )
                     }
                     syncButtonState()
@@ -400,27 +397,27 @@ class SettingsScreenDialog(
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor(COLOR_BAR_BG))
-            setPadding(dp(8), dp(6), dp(14), dp(6))
+            setBackgroundColor(UiColors.BAR_BG)
+            setPadding(context.dp(8), context.dp(6), context.dp(14), context.dp(6))
         }
         val backBtn = TextView(context).apply {
             text = "←"
             contentDescription = context.getString(R.string.settings_back_cd)
-            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            setTextColor(UiColors.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minWidth = dp(44)
-            minHeight = dp(44)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            minWidth = context.dp(44)
+            minHeight = context.dp(44)
+            setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
             setOnClickListener { dismiss() }
         }
         val titleTv = TextView(context).apply {
             text = context.getString(R.string.settings_title)
-            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            setTextColor(UiColors.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(6), 0, 0, 0)
+            setPadding(context.dp(6), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         bar.addView(backBtn)
@@ -473,7 +470,7 @@ class SettingsScreenDialog(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = context.dp(10) }
         }
         placesListContainer = placesBox
         card.addView(placesBox)
@@ -492,7 +489,7 @@ class SettingsScreenDialog(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = context.dp(8) }
         }
         val debounceTitle = buildSettingTitle(context.getString(R.string.settings_auto_trip_delay_title)).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -520,7 +517,7 @@ class SettingsScreenDialog(
             }
         )
         debounceSelector.addRow(
-            MainActivity.WIFI_LOSS_DEBOUNCE_OPTIONS_SEC.map { sec ->
+            UiPreferences.WIFI_LOSS_DEBOUNCE_OPTIONS_SEC.map { sec ->
                 sec to context.getString(R.string.settings_option_seconds, sec)
             }
         )
@@ -532,10 +529,10 @@ class SettingsScreenDialog(
         // Reusable Segment Presets
         card.addView(buildSettingTitle(context.getString(R.string.settings_presets_title)))
         val presetsSummary = TextView(context).apply {
-            setTextColor(Color.parseColor(COLOR_TEXT_BODY))
+            setTextColor(UiColors.TEXT_BODY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setLineSpacing(dp(2).toFloat(), 1.0f)
-            setPadding(0, dp(4), 0, dp(10))
+            setLineSpacing(context.dp(2).toFloat(), 1.0f)
+            setPadding(0, context.dp(4), 0, context.dp(10))
         }
         presetsSummaryView = presetsSummary
         card.addView(presetsSummary)
@@ -649,7 +646,7 @@ class SettingsScreenDialog(
                 callbacks.onStopServiceAndExitRequested()
             }
         }.apply {
-            setTextColor(Color.parseColor(COLOR_DANGER_TEXT))
+            setTextColor(UiColors.DANGER)
         }
         card.addView(stopBtn)
 
@@ -726,10 +723,10 @@ class SettingsScreenDialog(
 
         card.addView(buildSettingTitle(context.getString(R.string.settings_threshold_alerts_title)))
         val alertsSummary = TextView(context).apply {
-            setTextColor(Color.parseColor(COLOR_TEXT_BODY))
+            setTextColor(UiColors.TEXT_BODY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setLineSpacing(dp(3).toFloat(), 1.0f)
-            setPadding(0, dp(6), 0, dp(10))
+            setLineSpacing(context.dp(3).toFloat(), 1.0f)
+            setPadding(0, context.dp(6), 0, context.dp(10))
         }
         alertsSummaryView = alertsSummary
         card.addView(alertsSummary)
@@ -751,30 +748,30 @@ class SettingsScreenDialog(
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(36)
+            minimumHeight = context.dp(36)
         }
         val headerTextCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = context.dp(8)
             }
         }
         headerTextCol.addView(buildSettingTitle(context.getString(R.string.settings_advanced_title)))
         val advSummary = TextView(context).apply {
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, 0)
+            setPadding(0, context.dp(2), 0, 0)
         }
         advancedSummaryView = advSummary
         headerTextCol.addView(advSummary)
 
         val chevron = TextView(context).apply {
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(6), dp(4), dp(2), dp(4))
+            setPadding(context.dp(6), context.dp(4), context.dp(2), context.dp(4))
         }
         advancedChevronView = chevron
 
@@ -797,7 +794,7 @@ class SettingsScreenDialog(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = context.dp(8) }
         }
         val keepAliveTitle = buildSettingTitle(
             context.getString(R.string.settings_keep_alive_title),
@@ -863,7 +860,7 @@ class SettingsScreenDialog(
 
         // Chart Gap Grace
         body.addView(buildSettingTitle(context.getString(R.string.settings_chart_gap_grace_title), textSizeSp = 14.5f).apply {
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, context.dp(8))
         })
         val currentGraceSec = normalizeDropoutGraceSelection(callbacks.getDropoutGracePeriodSec())
         val graceSubtitle = buildSubtitleText(dropoutGraceSubtitleFor(currentGraceSec), topDp = 8, bottomDp = 0)
@@ -914,31 +911,31 @@ class SettingsScreenDialog(
             syncDeveloperControlsVisibility(selectedStrategy)
             refreshAdvancedSummary()
         }
-        devRowContainer.setPadding(0, dp(12), 0, 0)
+        devRowContainer.setPadding(0, context.dp(12), 0, 0)
         devSwitch = devSw
         body.addView(devRowContainer)
 
         // Anonymized Wi-Fi SSID Override
         val fakeBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12), 0, 0)
+            setPadding(0, context.dp(12), 0, 0)
         }
         val fakeLabel = TextView(context).apply {
             text = context.getString(R.string.dev_settings_fake_wifi_label)
-            setTextColor(Color.parseColor(COLOR_TEXT_BODY))
+            setTextColor(UiColors.TEXT_BODY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, context.dp(6))
         }
         val fakeInput = EditText(context).apply {
             hint = context.getString(R.string.dev_settings_fake_wifi_hint)
             setText(service.fakeWifiSsidOverride ?: "")
             setSingleLine(true)
-            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-            setHintTextColor(Color.parseColor(COLOR_TEXT_MUTED))
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setHintTextColor(UiColors.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            background = roundedRect(COLOR_NESTED_BG, dp(8), COLOR_CARD_BORDER, dp(1))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect(UiColors.BAR_BG, context.dp(8), UiColors.CARD_BORDER, context.dp(1))
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
             setOnFocusChangeListener { _, hasFocus ->
                 if (!hasFocus) {
                     commitFakeWifiOverrideIfChanged()
@@ -967,7 +964,7 @@ class SettingsScreenDialog(
         parent.addView(buildSectionHeader(context.getString(R.string.settings_section_help_privacy)))
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedRect(COLOR_CARD_BG, dp(12), COLOR_CARD_BORDER, dp(1))
+            background = roundedRect(UiColors.CARD_BG, context.dp(12), UiColors.CARD_BORDER, context.dp(1))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -977,11 +974,11 @@ class SettingsScreenDialog(
         card.addView(buildNavigationRow(context.getString(R.string.settings_help_faq_row)) {
             callbacks.onShowHelpRequested()
         })
-        card.addView(buildThinSeparator(COLOR_CARD_BORDER))
+        card.addView(buildThinSeparator(UiColors.CARD_BORDER))
         card.addView(buildNavigationRow(context.getString(R.string.settings_share_diag_log_row)) {
             callbacks.onShareDiagnosticLogRequested()
         })
-        card.addView(buildThinSeparator(COLOR_CARD_BORDER))
+        card.addView(buildThinSeparator(UiColors.CARD_BORDER))
         card.addView(buildNavigationRow(context.getString(R.string.settings_clear_daily_summaries_row)) {
             AlertDialog.Builder(context)
                 .setTitle(R.string.settings_clear_daily_summaries_title)
@@ -992,12 +989,12 @@ class SettingsScreenDialog(
                 .setNegativeButton(R.string.dialog_cancel, null)
                 .show()
         })
-        card.addView(buildThinSeparator(COLOR_CARD_BORDER))
+        card.addView(buildThinSeparator(UiColors.CARD_BORDER))
         card.addView(buildNavigationRow(context.getString(R.string.settings_privacy_disclosure_row)) {
             callbacks.onShowPrivacyDisclosureRequested()
         })
 
-        val permDivider = buildThinSeparator(COLOR_CARD_BORDER)
+        val permDivider = buildThinSeparator(UiColors.CARD_BORDER)
         val permRow = buildNavigationRow(context.getString(R.string.settings_enable_permissions_row)) {
             callbacks.onEnablePermissionsRequested()
         }
@@ -1062,7 +1059,7 @@ class SettingsScreenDialog(
     private fun buildSectionHeader(title: String, topMarginDp: Int = 18): TextView =
         TextView(context).apply {
             text = title
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
             letterSpacing = 0.06f
@@ -1070,17 +1067,17 @@ class SettingsScreenDialog(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(topMarginDp)
-                bottomMargin = dp(6)
-                marginStart = dp(4)
+                topMargin = context.dp(topMarginDp)
+                bottomMargin = context.dp(6)
+                marginStart = context.dp(4)
             }
         }
 
     private fun buildCard(): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedRect(COLOR_CARD_BG, dp(12), COLOR_CARD_BORDER, dp(1))
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedRect(UiColors.CARD_BG, context.dp(12), UiColors.CARD_BORDER, context.dp(1))
+            setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1090,7 +1087,7 @@ class SettingsScreenDialog(
     private fun buildSettingTitle(title: String, textSizeSp: Float = 15f): TextView =
         TextView(context).apply {
             text = title
-            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            setTextColor(UiColors.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
             setTypeface(typeface, Typeface.BOLD)
         }
@@ -1098,29 +1095,29 @@ class SettingsScreenDialog(
     private fun buildSubtitleText(text: String, topDp: Int, bottomDp: Int): TextView =
         TextView(context).apply {
             this.text = text
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(topDp), 0, dp(bottomDp))
+            setPadding(0, context.dp(topDp), 0, context.dp(bottomDp))
         }
 
     private fun buildCardDivider(topMarginDp: Int = 14, bottomMarginDp: Int = 14): View =
         View(context).apply {
-            setBackgroundColor(Color.parseColor(COLOR_CARD_BORDER))
+            setBackgroundColor(UiColors.CARD_BORDER)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
+                context.dp(1)
             ).apply {
-                topMargin = dp(topMarginDp)
-                bottomMargin = dp(bottomMarginDp)
+                topMargin = context.dp(topMarginDp)
+                bottomMargin = context.dp(bottomMarginDp)
             }
         }
 
-    private fun buildThinSeparator(hexColor: String): View =
+    private fun buildThinSeparator(@ColorInt color: Int): View =
         View(context).apply {
-            setBackgroundColor(Color.parseColor(hexColor))
+            setBackgroundColor(color)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
+                context.dp(1)
             )
         }
 
@@ -1128,12 +1125,12 @@ class SettingsScreenDialog(
         TextView(context).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor(COLOR_ACCENT_TEXT))
+            setTextColor(UiColors.ACCENT_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(typeface, Typeface.BOLD)
-            background = roundedRect(COLOR_NESTED_BG, dp(8), COLOR_CARD_BORDER, dp(1))
-            minHeight = dp(40)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedRect(UiColors.BAR_BG, context.dp(8), UiColors.CARD_BORDER, context.dp(1))
+            minHeight = context.dp(40)
+            setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
@@ -1144,11 +1141,11 @@ class SettingsScreenDialog(
             text = "ⓘ"
             contentDescription = contentDesc
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            minWidth = dp(36)
-            minHeight = dp(32)
-            setPadding(dp(6), dp(2), dp(2), dp(2))
+            minWidth = context.dp(36)
+            minHeight = context.dp(32)
+            setPadding(context.dp(6), context.dp(2), context.dp(2), context.dp(2))
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
@@ -1167,7 +1164,7 @@ class SettingsScreenDialog(
         val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(12)
+                marginEnd = context.dp(12)
             }
         }
         textCol.addView(buildSettingTitle(title, textSizeSp = 14.5f))
@@ -1177,11 +1174,11 @@ class SettingsScreenDialog(
             isChecked = initialChecked
             thumbTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.parseColor(COLOR_ACCENT_TEXT), Color.parseColor(COLOR_TEXT_SECONDARY))
+                intArrayOf(UiColors.ACCENT_TEXT, UiColors.TEXT_SECONDARY)
             )
             trackTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.parseColor(COLOR_ACCENT), Color.parseColor(COLOR_CARD_BORDER))
+                intArrayOf(UiColors.ACCENT, UiColors.CARD_BORDER)
             )
             setOnCheckedChangeListener { _, checked -> onCheckedChanged(checked) }
         }
@@ -1195,21 +1192,21 @@ class SettingsScreenDialog(
         LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(48)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = context.dp(48)
+            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
             isClickable = true
             isFocusable = true
             val titleTv = TextView(context).apply {
                 text = title
-                setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+                setTextColor(UiColors.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(8)
+                    marginEnd = context.dp(8)
                 }
             }
             val chevronTv = TextView(context).apply {
                 text = "›"
-                setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                setTextColor(UiColors.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 setTypeface(typeface, Typeface.BOLD)
             }
@@ -1237,13 +1234,13 @@ class SettingsScreenDialog(
         fun addRow(options: List<Pair<T, String>>, topMarginDp: Int = 0): LinearLayout {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
-                background = roundedRect(COLOR_NESTED_BG, dp(8), COLOR_CARD_BORDER, dp(1))
-                setPadding(dp(3), dp(3), dp(3), dp(3))
+                background = roundedRect(UiColors.BAR_BG, context.dp(8), UiColors.CARD_BORDER, context.dp(1))
+                setPadding(context.dp(3), context.dp(3), context.dp(3), context.dp(3))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    if (topMarginDp > 0) topMargin = dp(topMarginDp)
+                    if (topMarginDp > 0) topMargin = context.dp(topMarginDp)
                 }
             }
 
@@ -1253,9 +1250,9 @@ class SettingsScreenDialog(
                     gravity = Gravity.CENTER
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    minHeight = dp(36)
+                    minHeight = context.dp(36)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                    setPadding(context.dp(6), context.dp(6), context.dp(6), context.dp(6))
                     isClickable = true
                     isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1281,12 +1278,12 @@ class SettingsScreenDialog(
                 val active = value == currentValue
                 pill.isSelected = active
                 if (active) {
-                    pill.background = roundedRect(COLOR_ACCENT, dp(6))
-                    pill.setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+                    pill.background = roundedRect(UiColors.ACCENT, context.dp(6))
+                    pill.setTextColor(UiColors.TEXT_PRIMARY)
                     pill.setTypeface(null, Typeface.BOLD)
                 } else {
                     pill.background = null
-                    pill.setTextColor(Color.parseColor(COLOR_TEXT_BODY))
+                    pill.setTextColor(UiColors.TEXT_BODY)
                     pill.setTypeface(null, Typeface.NORMAL)
                 }
             }
@@ -1309,7 +1306,7 @@ class SettingsScreenDialog(
     }
 
     private fun normalizeDebounceSelection(sec: Long): Long =
-        if (sec in MainActivity.WIFI_LOSS_DEBOUNCE_OPTIONS_SEC) sec else 30L
+        if (sec in UiPreferences.WIFI_LOSS_DEBOUNCE_OPTIONS_SEC) sec else 30L
 
     private fun debounceSubtitleFor(sec: Long): String = when (sec) {
         0L -> context.getString(R.string.settings_debounce_0s)
@@ -1339,42 +1336,5 @@ class SettingsScreenDialog(
         90L -> context.getString(R.string.settings_grace_90s)
         180L -> context.getString(R.string.settings_grace_180s)
         else -> context.getString(R.string.settings_grace_custom, sec)
-    }
-
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            context.resources.displayMetrics
-        ).toInt()
-
-    private fun roundedRect(
-        hexColor: String,
-        cornerRadiusPx: Int,
-        strokeHex: String? = null,
-        strokeWidthPx: Int = 0
-    ): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(Color.parseColor(hexColor))
-            cornerRadius = cornerRadiusPx.toFloat()
-            if (strokeHex != null && strokeWidthPx > 0) {
-                setStroke(strokeWidthPx, Color.parseColor(strokeHex))
-            }
-        }
-
-    companion object {
-        private const val COLOR_BAR_BG = "#0F172A"
-        private const val COLOR_SCREEN_BG = "#0B1120"
-        private const val COLOR_CARD_BG = "#1E293B"
-        private const val COLOR_NESTED_BG = "#0F172A"
-        private const val COLOR_CARD_BORDER = "#334155"
-        private const val COLOR_IDLE_PILL_BG = "#334155"
-        private const val COLOR_ACCENT = "#0284C7"
-        private const val COLOR_ACCENT_TEXT = "#38BDF8"
-        private const val COLOR_DANGER_TEXT = "#F87171"
-        private const val COLOR_TEXT_PRIMARY = "#F8FAFC"
-        private const val COLOR_TEXT_BODY = "#CBD5E1"
-        private const val COLOR_TEXT_SECONDARY = "#94A3B8"
-        private const val COLOR_TEXT_MUTED = "#64748B"
     }
 }
