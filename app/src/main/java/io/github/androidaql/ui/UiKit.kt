@@ -4,12 +4,23 @@ import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
 import android.util.TypedValue
+import android.view.View
 import android.view.Window
 import androidx.annotation.ColorInt
+import io.github.androidaql.service.AqlCollectorService
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+internal interface TabController {
+    fun getOrCreateView(): View
+    fun isViewCreated(): Boolean
+    fun onTabSelected(service: AqlCollectorService?)
+    fun saveState(outState: Bundle) {}
+    fun restoreState(savedInstanceState: Bundle) {}
+}
 
 internal object UiColors {
     @ColorInt const val BAR_BG = 0xFF0F172A.toInt()

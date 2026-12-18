@@ -148,8 +148,8 @@ internal class ScreenshotPresetRunner {
                 service.alertEvaluator.pm25WarningThresholdUgm3 = 25
                 service.alertEvaluator.pm25CriticalThresholdUgm3 = 55
                 val focusDate = service.seedDemoHistoryCalendar()
-                host.applyDemoHistoryCalendar(focusDate)
                 host.switchTab(2)
+                host.applyDemoHistoryCalendar(focusDate)
             }
         }
     }
