@@ -1,6 +1,7 @@
 package io.github.androidaql.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
@@ -173,6 +174,8 @@ class SettingsScreenDialog(
         installTouchOverlayIfEnabled(d.window)
     }
 
+    // Screenshot-automation helper invoked once on demand by ScreenshotPresetRunner.
+    @SuppressLint("ThreadConstraint")
     fun captureFullHeightPng(outputFile: File): Boolean = runCatching {
         val topBar = topBarView ?: return false
         val sep = topSeparatorView ?: return false
