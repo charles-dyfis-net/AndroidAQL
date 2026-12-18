@@ -1,14 +1,10 @@
 package io.github.androidaql.ui
 
-import android.Manifest
 import android.app.AlertDialog
-import android.companion.AssociationInfo
-import android.companion.CompanionDeviceManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -18,7 +14,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
-import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -38,6 +33,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -57,7 +53,6 @@ import io.github.androidaql.storage.HistogramMetric
 import io.github.androidaql.storage.MetadataDatabase
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
-import io.github.androidaql.util.TempUnitPreference
 import io.github.androidaql.util.TemperatureUnitFormatter
 import java.io.File
 import java.time.Instant
@@ -93,16 +88,9 @@ class MainActivity : AppCompatActivity() {
     private var lastViewportExcursionId: Long? = null
     private var lastViewportCustomWindow: Pair<Long, Long>? = null
 
-    private var pendingScreenshotPreset: String? = null
     private var pendingServiceStartIntent: Intent? = null
-    private var pendingCompanionLinkRequested: Boolean = false
-    private var pendingCompanionLinkBleAddress: String? = null
-    private var pendingBackgroundLocationRequest: Boolean = false
     private var activeSegmentModalDialog: AlertDialog? = null
-    private var activeDisclosureDialog: AlertDialog? = null
     private var activeExitConfirmDialog: AlertDialog? = null
-    private var activeBackgroundLocationDialog: AlertDialog? = null
-    private var lastBgLocationRequestStartMs: Long = 0L
     private var activeSettingsDialog: SettingsScreenDialog? = null
 
     private val dialogRegistry = DialogRegistry()
@@ -110,6 +98,25 @@ class MainActivity : AppCompatActivity() {
     private val xlsxShareCoordinator by lazy { XlsxShareCoordinator(this) }
     private val settingsActionDialogs by lazy { SettingsActionDialogs(this, dialogRegistry) }
     private val timelineNoteDialogs by lazy { TimelineNoteDialogs(this, timeFormatters, dialogRegistry) }
+    private val screenshotPresetRunner = ScreenshotPresetRunner()
+    private val permissionsCoordinator: PermissionsAndCompanionCoordinator by lazy {
+        PermissionsAndCompanionCoordinator(
+            activity = this,
+            dialogRegistry = dialogRegistry,
+            launchPermissions = { perms -> permissionLauncher.launch(perms) },
+            launchBackgroundLocation = { perm -> backgroundLocationLauncher.launch(perm) },
+            launchCompanionAssociation = { req -> companionAssociationLauncher.launch(req) },
+            callbacks = object : PermissionsAndCompanionCoordinator.Callbacks {
+                override fun getCollectorService(): AqlCollectorService? = collectorService
+                override fun isPendingScreenshotPreset(): Boolean = screenshotPresetRunner.pendingPreset != null
+                override fun onPermissionsOrCompanionStateChanged() {
+                    activeSettingsDialog?.refreshPermissionsState()
+                    activeSettingsDialog?.refreshBackgroundLocationState()
+                    activeSettingsDialog?.refreshCompanionAssociationState()
+                }
+            }
+        )
+    }
 
     private lateinit var topHeaderBar: LinearLayout
     private lateinit var bottomNavBar: LinearLayout
@@ -201,52 +208,22 @@ class MainActivity : AppCompatActivity() {
     private val exactTimeFmt get() = timeFormatters.exactTime
     private val dateShortTimeFmt get() = timeFormatters.dateShortTime
 
-    private val permissionLauncher = registerForActivityResult(
+    private val permissionLauncher: ActivityResultLauncher<Array<String>> = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        collectorService?.startBleScan()
-        collectorService?.onLocationPermissionStateChanged()
-        collectorService?.refreshStepSensorRegistration()
-        activeSettingsDialog?.refreshPermissionsState()
-        activeSettingsDialog?.refreshBackgroundLocationState()
+        permissionsCoordinator.onPermissionRequestResult()
     }
 
-    private val backgroundLocationLauncher = registerForActivityResult(
+    private val backgroundLocationLauncher: ActivityResultLauncher<String> = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            collectorService?.onLocationPermissionStateChanged()
-        } else if ((SystemClock.elapsedRealtime() - lastBgLocationRequestStartMs) < 350L &&
-            !AqlCollectorService.hasBackgroundLocationPermission(this)
-        ) {
-            runCatching {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", packageName, null)
-                    )
-                )
-            }
-            Toast.makeText(
-                this,
-                getString(R.string.toast_bg_location_open_app_settings, getBackgroundLocationOptionLabel()),
-                Toast.LENGTH_LONG
-            ).show()
-        }
-        activeSettingsDialog?.refreshPermissionsState()
-        activeSettingsDialog?.refreshBackgroundLocationState()
+        permissionsCoordinator.onBackgroundLocationPermissionResult(granted)
     }
 
-    private val companionAssociationLauncher = registerForActivityResult(
+    private val companionAssociationLauncher: ActivityResultLauncher<IntentSenderRequest> = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK) {
-            val assoc = result.data?.getParcelableExtra(
-                CompanionDeviceManager.EXTRA_ASSOCIATION,
-                AssociationInfo::class.java
-            )
-            onCompanionAssociated(assoc)
-        }
+        permissionsCoordinator.onCompanionAssociationResult(result.resultCode, result.data)
     }
 
     private fun launchXlsxImportPicker(timeShiftForDemo: Boolean) {
@@ -331,7 +308,7 @@ class MainActivity : AppCompatActivity() {
             }
             xlsxShareCoordinator.consumePendingImportIfReady(svc, ::onXlsxExcursionImported)
             tryApplyPendingScreenshotPreset()
-            maybeShowAutoBackgroundLocationPrompt(svc)
+            permissionsCoordinator.maybeShowAutoBackgroundLocationPrompt(svc)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -365,7 +342,7 @@ class MainActivity : AppCompatActivity() {
             savedInstanceState.getString("historySelectedDate")?.let { raw ->
                 runCatching { LocalDate.parse(raw) }.getOrNull()?.let { historySelectedDate = it }
             }
-            pendingScreenshotPreset = savedInstanceState.getString("pendingScreenshotPreset")
+            screenshotPresetRunner.restoreState(savedInstanceState)
             val savedExc = savedInstanceState.getLong("selectedExcursionId", -1L)
             if (savedExc > 0L) selectedExcursionId = savedExc
             val savedLatestExc = savedInstanceState.getLong("lastSeenLatestExcursionId", -1L)
@@ -387,21 +364,19 @@ class MainActivity : AppCompatActivity() {
                 savedViewEndEpochSec = savedVe
             }
         } else {
-            captureScreenshotPresetFromIntent(intent)
-            captureCompanionLinkRequestFromIntent(intent)
-            captureBackgroundLocationRequestFromIntent(intent)
+            screenshotPresetRunner.captureFromIntent(this, intent)
+            permissionsCoordinator.captureCompanionLinkRequestFromIntent(intent)
+            permissionsCoordinator.captureBackgroundLocationRequestFromIntent(intent)
         }
 
         val rootView = buildRootLayout()
         setContentView(rootView)
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(window)
-        }
+        installTouchOverlayIfEnabled(window)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-        requestRuntimePermissionsIfNeeded()
+        permissionsCoordinator.requestRuntimePermissionsIfNeeded()
 
         AqlCollectorService.cancelResumeRequiredNotification(this)
         pendingServiceStartIntent = buildServiceStartIntent(intent)
@@ -432,52 +407,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        AqlCollectorService.cancelResumeRequiredNotification(this)
-        if (AqlCollectorService.hasBackgroundLocationPermission(this)) {
-            AqlCollectorService.cancelRestrictedWifiTripInterruptedNotification(this)
-        }
-        CompanionDeviceHelper.ensureObservingAll(this)
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            setMovementDisclosureChoice(acceptedLocationAndActivity = true)
-        }
-        collectorService?.startBleScan()
-        collectorService?.onLocationPermissionStateChanged()
-        collectorService?.refreshStepSensorRegistration()
+        permissionsCoordinator.onActivityResume(collectorService)
         refreshLiveRecentGraph()
         refreshTripsTab()
         activeSettingsDialog?.refreshPermissionsState()
         activeSettingsDialog?.refreshBackgroundLocationState()
         activeSettingsDialog?.refreshCompanionAssociationState()
         tryApplyPendingScreenshotPreset()
-        if (pendingCompanionLinkRequested) {
-            val targetAddr = pendingCompanionLinkBleAddress
-            pendingCompanionLinkRequested = false
-            pendingCompanionLinkBleAddress = null
-            requestCompanionDeviceAssociation(preferredBleAddress = targetAddr)
-        } else if (pendingBackgroundLocationRequest) {
-            pendingBackgroundLocationRequest = false
-            collectorService?.consumeEncounteredBackgroundWifiRestriction()
-            AqlCollectorService.setBackgroundLocationAutoPromptSuppressed(this, true)
-            showBackgroundLocationUpgradeDialog()
-        } else {
-            maybeShowAutoBackgroundLocationPrompt(collectorService)
-        }
+        permissionsCoordinator.handlePendingResumePrompts(collectorService)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        captureCompanionLinkRequestFromIntent(intent)
-        captureBackgroundLocationRequestFromIntent(intent)
+        permissionsCoordinator.captureCompanionLinkRequestFromIntent(intent)
+        permissionsCoordinator.captureBackgroundLocationRequestFromIntent(intent)
         if (intent.action == AqlCollectorService.ACTION_DEV_COMMAND &&
             AqlCollectorService.isDevCommandAuthorized(this)
         ) {
             ContextCompat.startForegroundService(this, buildServiceStartIntent(intent))
-            captureScreenshotPresetFromIntent(intent)
+            screenshotPresetRunner.captureFromIntent(this, intent)
             if (::topHeaderBar.isInitialized) {
                 topHeaderBar.post { tryApplyPendingScreenshotPreset() }
             } else {
@@ -507,7 +456,7 @@ class MainActivity : AppCompatActivity() {
         outState.putInt("activeTabIndex", activeTabIndex)
         outState.putString("historyDisplayedMonth", historyDisplayedMonth.toString())
         outState.putString("historySelectedDate", historySelectedDate.toString())
-        pendingScreenshotPreset?.let { outState.putString("pendingScreenshotPreset", it) }
+        screenshotPresetRunner.saveState(outState)
         outState.putLong("selectedExcursionId", selectedExcursionId ?: -1L)
         outState.putLong("lastSeenLatestExcursionId", lastSeenLatestExcursionId ?: -1L)
         outState.putBoolean("isTripEditMode", isTripEditMode)
@@ -528,18 +477,18 @@ class MainActivity : AppCompatActivity() {
         outState.putLong("viewEndEpochSec", saveVe)
     }
 
-    override fun onDestroy() {
-        activeSettingsDialog?.dismiss()
-        activeSettingsDialog = null
-        activeSegmentModalDialog?.dismiss()
+    private fun dismissAllDialogs(includeSettings: Boolean = true) {
+        if (includeSettings) {
+            activeSettingsDialog?.dismiss()
+            activeSettingsDialog = null
+        }
         activeSegmentModalDialog = null
-        activeDisclosureDialog?.dismiss()
-        activeDisclosureDialog = null
-        activeExitConfirmDialog?.dismiss()
         activeExitConfirmDialog = null
-        activeBackgroundLocationDialog?.dismiss()
-        activeBackgroundLocationDialog = null
         dialogRegistry.dismissAll()
+    }
+
+    override fun onDestroy() {
+        dismissAllDialogs()
         unbindCollectorService()
         super.onDestroy()
     }
@@ -615,7 +564,7 @@ class MainActivity : AppCompatActivity() {
 
         val dialog = builder.create()
         activeExitConfirmDialog = dialog
-        dialog.setOnDismissListener {
+        dialogRegistry.track(dialog) {
             if (activeExitConfirmDialog === dialog) {
                 activeExitConfirmDialog = null
             }
@@ -625,226 +574,122 @@ class MainActivity : AppCompatActivity() {
 
     private fun completeAppExit() {
         isExitingApp = true
-        activeSettingsDialog?.dismiss()
-        activeSettingsDialog = null
-        activeSegmentModalDialog?.dismiss()
-        activeSegmentModalDialog = null
-        activeDisclosureDialog?.dismiss()
-        activeDisclosureDialog = null
-        activeExitConfirmDialog?.dismiss()
-        activeExitConfirmDialog = null
-        activeBackgroundLocationDialog?.dismiss()
-        activeBackgroundLocationDialog = null
-        dialogRegistry.dismissAll()
+        dismissAllDialogs()
         unbindCollectorService()
         finishAndRemoveTask()
     }
 
-    private fun captureCompanionLinkRequestFromIntent(sourceIntent: Intent?) {
-        if (sourceIntent?.action != AqlCollectorService.ACTION_LINK_COMPANION_MONITOR) return
-        val bleAddr = CompanionDeviceHelper.normalizeBluetoothMac(
-            sourceIntent.getStringExtra(AqlCollectorService.EXTRA_LINK_COMPANION_BLE_ADDRESS)
-        )
-        sourceIntent.action = null
-        AqlCollectorService.cancelCompanionLinkSuggestionNotification(this)
-        CompanionDeviceHelper.markLinkSuggestionDismissed(this)
-        if (CompanionDeviceHelper.hasAssociations(this)) {
-            Toast.makeText(this, getString(R.string.toast_monitor_already_linked), Toast.LENGTH_SHORT).show()
-            return
-        }
-        pendingCompanionLinkRequested = true
-        pendingCompanionLinkBleAddress = bleAddr
-    }
-
-    private fun captureBackgroundLocationRequestFromIntent(sourceIntent: Intent?) {
-        if (sourceIntent?.action != AqlCollectorService.ACTION_REQUEST_BACKGROUND_LOCATION) return
-        AqlCollectorService.cancelRestrictedWifiTripInterruptedNotification(this)
-        pendingBackgroundLocationRequest = true
-    }
-
-    private fun captureScreenshotPresetFromIntent(sourceIntent: Intent?) {
-        if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
-            AqlCollectorService.isDebugBuild(this) &&
-            sourceIntent.hasExtra("show_touch_overlay")
-        ) {
-            TouchIndicatorOverlay.isEnabled = sourceIntent.getBooleanExtra("show_touch_overlay", false)
-            if (TouchIndicatorOverlay.isEnabled) {
-                TouchIndicatorOverlay.installOnWindow(window)
-            }
-        }
-        if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
-            AqlCollectorService.isDevCommandAuthorized(this)
-        ) {
-            sourceIntent.getStringExtra("screenshot_preset")
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { preset ->
-                    pendingScreenshotPreset = preset
-                    setMovementDisclosureChoice(acceptedLocationAndActivity = false)
-                    UiPreferences.setScreenshotAutomationActive(this, true)
-                }
-        }
-    }
-
     private fun tryApplyPendingScreenshotPreset() {
-        val preset = pendingScreenshotPreset ?: return
-        val svc = collectorService ?: return
-        if (!AqlCollectorService.isDevCommandAuthorized(this)) {
-            pendingScreenshotPreset = null
-            return
-        }
-        pendingScreenshotPreset = null
-        activeSegmentModalDialog?.dismiss()
-        activeSegmentModalDialog = null
-        activeDisclosureDialog?.dismiss()
-        activeDisclosureDialog = null
-        activeExitConfirmDialog?.dismiss()
-        activeExitConfirmDialog = null
-        activeBackgroundLocationDialog?.dismiss()
-        activeBackgroundLocationDialog = null
-        dialogRegistry.dismissAll()
+        screenshotPresetRunner.tryApply(
+            activity = this,
+            service = collectorService,
+            host = object : ScreenshotPresetRunner.Host {
+                override fun dismissAllDialogs() {
+                    this@MainActivity.dismissAllDialogs(includeSettings = false)
+                }
 
-        fun prepareDemoExcursion(reseed: Boolean): Long {
-            if (svc.metadataDb.getKnownPlaces().isEmpty()) {
-                svc.metadataDb.createKnownPlaceWithWifi("Home", "ChicagoHome-5G", "AA:BB:CC:11:22:33")
-            }
-            val homePlaceId = svc.metadataDb.getKnownPlaces().first().id
-            svc.setManualKnownPlaceOverride(homePlaceId)
+                override fun setDeveloperModeEnabled(enabled: Boolean) {
+                    this@MainActivity.setDeveloperModeEnabled(enabled)
+                }
 
-            if (reseed) {
-                for (exc in svc.metadataDb.getExcursions()) {
-                    svc.detachActiveExcursionIfMatching(exc.id)
-                    svc.metadataDb.deleteExcursion(exc.id)
+                override fun setDemoDataEnabled(enabled: Boolean) {
+                    this@MainActivity.setDemoDataEnabled(enabled)
                 }
-                return svc.seedDemoChicagoExcursion()
-            }
 
-            for (exc in svc.metadataDb.getExcursions()) {
-                if (!exc.title.startsWith("Demo:")) {
-                    svc.detachActiveExcursionIfMatching(exc.id)
-                    svc.metadataDb.deleteExcursion(exc.id)
+                override fun switchTab(index: Int) {
+                    this@MainActivity.switchTab(index)
                 }
-            }
-            return svc.metadataDb.getExcursions()
-                .firstOrNull { it.title.startsWith("Demo:") }
-                ?.id
-                ?: svc.seedDemoChicagoExcursion()
-        }
 
-        fun selectDemoMode(reseed: Boolean, editMode: Boolean) {
-            setDeveloperModeEnabled(false)
-            TemperatureUnitFormatter.setPreference(this, TempUnitPreference.FAHRENHEIT)
-            customWindowStartEpochSec = null
-            customWindowEndEpochSec = null
-            savedViewStartEpochSec = null
-            savedViewEndEpochSec = null
-            lastViewportCustomWindow = null
-            if (::dualPaneSlicerView.isInitialized) {
-                dualPaneSlicerView.resetZoom(notify = false)
-            }
-            val demoId = prepareDemoExcursion(reseed)
-            selectedExcursionId = demoId
-            lastSeenLatestExcursionId = svc.metadataDb.getExcursions().firstOrNull()?.id ?: demoId
-            isTripEditMode = editMode
-            switchTab(1)
-        }
+                override fun openDemoTrip(excursionId: Long, latestExcursionId: Long, editMode: Boolean) {
+                    customWindowStartEpochSec = null
+                    customWindowEndEpochSec = null
+                    savedViewStartEpochSec = null
+                    savedViewEndEpochSec = null
+                    lastViewportCustomWindow = null
+                    if (::dualPaneSlicerView.isInitialized) {
+                        dualPaneSlicerView.resetZoom(notify = false)
+                    }
+                    selectedExcursionId = excursionId
+                    lastSeenLatestExcursionId = latestExcursionId
+                    isTripEditMode = editMode
+                }
 
-        when (preset) {
-            "seed_demo_view" -> {
-                selectDemoMode(reseed = true, editMode = false)
-                dualPaneSlicerView.selectedDividerIndex = -1
-                val slots = dualPaneSlicerView.slots
-                if (slots.isNotEmpty()) {
-                    dualPaneSlicerView.cursorEpochSec = slots[slots.size / 3].bucketEpochSec
+                override fun applySeedDemoView() {
+                    dualPaneSlicerView.selectedDividerIndex = -1
+                    val slots = dualPaneSlicerView.slots
+                    if (slots.isNotEmpty()) {
+                        dualPaneSlicerView.cursorEpochSec = slots[slots.size / 3].bucketEpochSec
+                    }
+                    updateEditModeUi()
+                    updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
+                    dualPaneSlicerView.invalidate()
+                    (tabContainers.getOrNull(1) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
                 }
-                updateEditModeUi()
-                updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
-                dualPaneSlicerView.invalidate()
-                (tabContainers.getOrNull(1) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
-            }
-            "demo_edit_divider" -> {
-                selectDemoMode(reseed = false, editMode = true)
-                val slices = dualPaneSlicerView.slices
-                val divIdx = when {
-                    slices.size >= 3 -> 1
-                    slices.size >= 2 -> 0
-                    else -> -1
+
+                override fun applyDemoEditDivider() {
+                    val slices = dualPaneSlicerView.slices
+                    val divIdx = when {
+                        slices.size >= 3 -> 1
+                        slices.size >= 2 -> 0
+                        else -> -1
+                    }
+                    dualPaneSlicerView.selectedDividerIndex = divIdx
+                    if (divIdx in slices.indices) {
+                        dualPaneSlicerView.cursorEpochSec = slices[divIdx].endEpochSec
+                    }
+                    updateEditModeUi()
+                    updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
+                    dualPaneSlicerView.invalidate()
+                    (tabContainers.getOrNull(1) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
                 }
-                dualPaneSlicerView.selectedDividerIndex = divIdx
-                if (divIdx in slices.indices) {
-                    dualPaneSlicerView.cursorEpochSec = slices[divIdx].endEpochSec
+
+                override fun applyDemoSegmentModal() {
+                    dualPaneSlicerView.selectedDividerIndex = -1
+                    updateEditModeUi()
+                    val slices = dualPaneSlicerView.slices
+                    if (slices.isNotEmpty()) {
+                        showSegmentEditModal(slices[0], slices.getOrNull(1), sliceIdx = 0)
+                    }
                 }
-                updateEditModeUi()
-                updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
-                dualPaneSlicerView.invalidate()
-                (tabContainers.getOrNull(1) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
-            }
-            "demo_segment_modal" -> {
-                selectDemoMode(reseed = false, editMode = false)
-                dualPaneSlicerView.selectedDividerIndex = -1
-                updateEditModeUi()
-                val slices = dualPaneSlicerView.slices
-                if (slices.isNotEmpty()) {
-                    showSegmentEditModal(slices[0], slices.getOrNull(1), sliceIdx = 0)
+
+                override fun applyDemoLandscapeEdit() {
+                    val slots = dualPaneSlicerView.slots
+                    dualPaneSlicerView.selectedDividerIndex = -1
+                    if (slots.isNotEmpty()) {
+                        dualPaneSlicerView.cursorEpochSec = slots[slots.size / 2].bucketEpochSec
+                    }
+                    updateEditModeUi()
+                    updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
+                    dualPaneSlicerView.invalidate()
+                }
+
+                override fun applyDemoNowDashboard(service: AqlCollectorService) {
+                    renderLiveSnapshot(service.buildSnapshot())
+                    refreshLiveRecentGraph()
+                    val slots = liveRecentHistoryView.slots
+                    if (slots.isNotEmpty()) {
+                        liveRecentHistoryView.cursorEpochSec = slots[slots.size / 2].bucketEpochSec
+                        liveRecentHistoryView.invalidate()
+                    }
+                    (tabContainers.getOrNull(0) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
+                }
+
+                override fun showSettingsModalAndCapture(outFile: File) {
+                    showSettingsModal()
+                    window.decorView.postDelayed({
+                        activeSettingsDialog?.captureFullHeightPng(outFile)
+                    }, 300L)
+                }
+
+                override fun applyDemoHistoryCalendar(focusDate: LocalDate) {
+                    historyMetric = HistoryMetric.PM25
+                    historyStat = HistoryStat.MEAN
+                    historyDisplayedMonth = YearMonth.from(focusDate)
+                    historySelectedDate = focusDate
+                    (tabContainers.getOrNull(2) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
                 }
             }
-            "demo_landscape_edit" -> {
-                selectDemoMode(reseed = false, editMode = true)
-                val slots = dualPaneSlicerView.slots
-                dualPaneSlicerView.selectedDividerIndex = -1
-                if (slots.isNotEmpty()) {
-                    dualPaneSlicerView.cursorEpochSec = slots[slots.size / 2].bucketEpochSec
-                }
-                updateEditModeUi()
-                updateSliceCardHighlights(dualPaneSlicerView.cursorEpochSec)
-                dualPaneSlicerView.invalidate()
-            }
-            "demo_now_dashboard" -> {
-                setDeveloperModeEnabled(false)
-                setDemoDataEnabled(false)
-                TemperatureUnitFormatter.setPreference(this, TempUnitPreference.FAHRENHEIT)
-                svc.seedDemoNowDashboard()
-                switchTab(0)
-                renderLiveSnapshot(svc.buildSnapshot())
-                refreshLiveRecentGraph()
-                val slots = liveRecentHistoryView.slots
-                if (slots.isNotEmpty()) {
-                    liveRecentHistoryView.cursorEpochSec = slots[slots.size / 2].bucketEpochSec
-                    liveRecentHistoryView.invalidate()
-                }
-                (tabContainers.getOrNull(0) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
-            }
-            "demo_settings" -> {
-                setDeveloperModeEnabled(false)
-                setDemoDataEnabled(false)
-                TemperatureUnitFormatter.setPreference(this, TempUnitPreference.FAHRENHEIT)
-                svc.seedDemoNowDashboard()
-                switchTab(0)
-                showSettingsModal()
-                window.decorView.postDelayed({
-                    activeSettingsDialog?.captureFullHeightPng(
-                        File(filesDir, "screenshot_settings_full.png")
-                    )
-                }, 300L)
-            }
-            "demo_history_calendar" -> {
-                setDeveloperModeEnabled(false)
-                setDemoDataEnabled(false)
-                TemperatureUnitFormatter.setPreference(this, TempUnitPreference.FAHRENHEIT)
-                svc.alertEvaluator.co2WarningThresholdPpm = 1000
-                svc.alertEvaluator.co2CriticalThresholdPpm = 2000
-                svc.alertEvaluator.pm25WarningThresholdUgm3 = 25
-                svc.alertEvaluator.pm25CriticalThresholdUgm3 = 55
-                val focusDate = svc.seedDemoHistoryCalendar()
-                historyMetric = HistoryMetric.PM25
-                historyStat = HistoryStat.MEAN
-                historyDisplayedMonth = YearMonth.from(focusDate)
-                historySelectedDate = focusDate
-                switchTab(2)
-                refreshHistoryTab()
-                (tabContainers.getOrNull(2) as? ScrollView)?.apply { post { scrollTo(0, 0) } }
-            }
-        }
+        )
     }
 
     private fun isLandscape(): Boolean =
@@ -894,90 +739,6 @@ class MainActivity : AppCompatActivity() {
                 switchTab(0)
             }
         }
-    }
-
-    private fun hasCompletedMovementDisclosure(): Boolean =
-        UiPreferences.hasCompletedMovementDisclosure(this)
-
-    private fun isBleOnlyModeChosen(): Boolean =
-        UiPreferences.isBleOnlyModeChosen(this)
-
-    private fun setMovementDisclosureChoice(acceptedLocationAndActivity: Boolean) {
-        UiPreferences.setMovementDisclosureChoice(this, acceptedLocationAndActivity)
-    }
-
-    private fun requestRuntimePermissionsIfNeeded(forcePrompt: Boolean = false) {
-        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
-        if (!forcePrompt && (pendingScreenshotPreset != null || screenshotActive)) return
-        val allPerms = listOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.ACTIVITY_RECOGNITION,
-            Manifest.permission.POST_NOTIFICATIONS
-        )
-        val missing = allPerms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) return
-
-        val missingLocationOrActivity = missing.contains(Manifest.permission.ACCESS_FINE_LOCATION) ||
-            missing.contains(Manifest.permission.ACCESS_COARSE_LOCATION) ||
-            missing.contains(Manifest.permission.ACTIVITY_RECOGNITION)
-
-        if (!forcePrompt && hasCompletedMovementDisclosure() && isBleOnlyModeChosen()) {
-            val bleOnlyPerms = missing.filter {
-                it != Manifest.permission.ACCESS_FINE_LOCATION &&
-                    it != Manifest.permission.ACCESS_COARSE_LOCATION &&
-                    it != Manifest.permission.ACTIVITY_RECOGNITION
-            }
-            if (bleOnlyPerms.isNotEmpty()) {
-                permissionLauncher.launch(bleOnlyPerms.toTypedArray())
-            }
-            return
-        }
-
-        if (missingLocationOrActivity && (forcePrompt || !hasCompletedMovementDisclosure())) {
-            showProminentLocationDisclosureDialog(
-                onAccept = {
-                    setMovementDisclosureChoice(acceptedLocationAndActivity = true)
-                    permissionLauncher.launch(missing.toTypedArray())
-                },
-                onDeclineLocation = {
-                    setMovementDisclosureChoice(acceptedLocationAndActivity = false)
-                    val bleOnlyPerms = missing.filter {
-                        it != Manifest.permission.ACCESS_FINE_LOCATION &&
-                            it != Manifest.permission.ACCESS_COARSE_LOCATION &&
-                            it != Manifest.permission.ACTIVITY_RECOGNITION
-                    }
-                    if (bleOnlyPerms.isNotEmpty()) {
-                        permissionLauncher.launch(bleOnlyPerms.toTypedArray())
-                    }
-                }
-            )
-        } else {
-            permissionLauncher.launch(missing.toTypedArray())
-        }
-    }
-
-    private fun showProminentLocationDisclosureDialog(
-        onAccept: (() -> Unit)? = null,
-        onDeclineLocation: (() -> Unit)? = null
-    ) {
-        val builder = AlertDialog.Builder(this)
-            .setTitle(R.string.disclosure_title)
-            .setMessage(R.string.disclosure_message)
-            .setCancelable(onAccept == null)
-
-        if (onAccept != null) {
-            builder.setPositiveButton(R.string.disclosure_continue_btn) { _, _ -> onAccept() }
-            builder.setNegativeButton(R.string.disclosure_decline_btn) { _, _ -> onDeclineLocation?.invoke() }
-        } else {
-            builder.setPositiveButton(R.string.dialog_close, null)
-        }
-        activeDisclosureDialog?.dismiss()
-        activeDisclosureDialog = builder.show()
     }
 
     private fun buildRootLayout(): View {
@@ -4023,15 +3784,13 @@ class MainActivity : AppCompatActivity() {
         }
         activeSegmentModalDialog?.dismiss()
         activeSegmentModalDialog = dialog
-        dialog.setOnDismissListener {
+        dialogRegistry.track(dialog) {
             if (activeSegmentModalDialog === dialog) {
                 activeSegmentModalDialog = null
             }
         }
         dialog.show()
-        if (TouchIndicatorOverlay.isEnabled) {
-            TouchIndicatorOverlay.installOnWindow(dialog.window)
-        }
+        installTouchOverlayIfEnabled(dialog.window)
     }
 
     // =========================================================================
@@ -4180,11 +3939,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onLinkCompanionDeviceRequested() {
-                    requestCompanionDeviceAssociation()
+                    permissionsCoordinator.requestCompanionDeviceAssociation()
                 }
 
                 override fun onUnlinkCompanionDeviceRequested() {
-                    unlinkCompanionDevices()
+                    permissionsCoordinator.unlinkCompanionDevices()
                 }
 
                 override fun onAddWifiPlaceRequested(onSaved: () -> Unit) {
@@ -4218,15 +3977,15 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onShowPrivacyDisclosureRequested() {
-                    showProminentLocationDisclosureDialog()
+                    permissionsCoordinator.showProminentLocationDisclosureDialog()
                 }
 
                 override fun onEnablePermissionsRequested() {
-                    requestRuntimePermissionsIfNeeded(forcePrompt = true)
+                    permissionsCoordinator.requestRuntimePermissionsIfNeeded(forcePrompt = true)
                 }
 
                 override fun onRequestBackgroundLocationRequested() {
-                    showBackgroundLocationUpgradeDialog()
+                    permissionsCoordinator.showBackgroundLocationUpgradeDialog()
                 }
 
                 override fun onStopServiceAndExitRequested() {
@@ -4251,181 +4010,11 @@ class MainActivity : AppCompatActivity() {
         settingsDialog.show()
     }
 
-    private fun requestCompanionDeviceAssociation(preferredBleAddress: String? = null) {
-        if (!CompanionDeviceHelper.isSupported(this)) {
-            Toast.makeText(this, getString(R.string.toast_companion_not_supported), Toast.LENGTH_LONG).show()
-            return
-        }
-        val cdm = CompanionDeviceHelper.getManager(this) ?: return
-        if (!AqlCollectorService.hasBluetoothScanPermission(this)) {
-            requestRuntimePermissionsIfNeeded(forcePrompt = true)
-            Toast.makeText(this, getString(R.string.toast_grant_bt_first), Toast.LENGTH_LONG).show()
-            return
-        }
-        val targetMac = CompanionDeviceHelper.normalizeBluetoothMac(preferredBleAddress)
-            ?: collectorService?.getRecentActiveLinkableMonitor()?.bleAddress
-        val usedSingleDevice = CompanionDeviceHelper.shouldUseSingleDeviceRequest(targetMac)
-        val request = CompanionDeviceHelper.buildAssociationRequest(
-            targetBleAddress = targetMac,
-            includeTestBeacons = AqlCollectorService.isDebugBuild(this)
-        )
-        try {
-            cdm.associate(
-                request,
-                mainExecutor,
-                object : CompanionDeviceManager.Callback() {
-                    override fun onAssociationPending(intentSender: android.content.IntentSender) {
-                        runOnUiThread {
-                            runCatching {
-                                companionAssociationLauncher.launch(
-                                    IntentSenderRequest.Builder(intentSender).build()
-                                )
-                            }.onFailure { err ->
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    getString(R.string.toast_companion_picker_failed, err.message ?: ""),
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
+    internal fun isBackgroundLocationDialogShowing(): Boolean =
+        permissionsCoordinator.isBackgroundLocationDialogShowing()
 
-                    override fun onAssociationCreated(associationInfo: AssociationInfo) {
-                        runOnUiThread {
-                            onCompanionAssociated(associationInfo)
-                        }
-                    }
-
-                    override fun onFailure(error: CharSequence?) {
-                        runOnUiThread {
-                            val msg = if (usedSingleDevice && targetMac != null) {
-                                getString(R.string.toast_companion_unreachable, targetMac)
-                            } else {
-                                error?.toString()?.takeIf { it.isNotBlank() }
-                                    ?: getString(R.string.toast_companion_cancelled)
-                            }
-                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }
-            )
-        } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                getString(R.string.toast_companion_start_failed, e.message ?: ""),
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    private fun onCompanionAssociated(associationInfo: AssociationInfo?) {
-        val assoc = associationInfo ?: CompanionDeviceHelper.getAssociations(this).lastOrNull()
-        val observing = assoc != null && CompanionDeviceHelper.startObservingPresence(this, assoc)
-        AqlCollectorService.cancelCompanionLinkSuggestionNotification(this)
-        CompanionDeviceHelper.markLinkSuggestionDismissed(this)
-        collectorService?.refreshCompanionAssociationCache()
-        activeSettingsDialog?.refreshCompanionAssociationState()
-        val label = assoc?.let {
-            CompanionDeviceHelper.formatAssociationLabel(it.displayName, it.deviceMacAddress?.toString())
-        } ?: getString(R.string.companion_default_monitor_label)
-        val msg = if (observing) {
-            getString(R.string.toast_companion_linked_observing, label)
-        } else {
-            getString(R.string.toast_companion_linked_no_presence, label)
-        }
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
-        if (observing &&
-            !screenshotActive &&
-            pendingScreenshotPreset == null &&
-            AqlCollectorService.needsBackgroundLocationUpgrade(
-                hasFineLocation = AqlCollectorService.hasFineLocationPermission(this),
-                hasBackgroundLocation = AqlCollectorService.hasBackgroundLocationPermission(this)
-            )
-        ) {
-            showBackgroundLocationUpgradeDialog()
-        }
-    }
-
-    private fun getBackgroundLocationOptionLabel(): String =
-        packageManager.backgroundPermissionOptionLabel
-            .toString()
-            .trim()
-            .takeIf { it.isNotEmpty() }
-            ?: getString(R.string.bg_location_option_fallback)
-
-    internal fun isBackgroundLocationDialogShowing(): Boolean = activeBackgroundLocationDialog?.isShowing == true
-
-    internal fun getBackgroundLocationDialogForTesting(): AlertDialog? = activeBackgroundLocationDialog
-
-    private fun showBackgroundLocationUpgradeDialog() {
-        if (!AqlCollectorService.hasFineLocationPermission(this)) {
-            requestRuntimePermissionsIfNeeded(forcePrompt = true)
-            return
-        }
-        if (AqlCollectorService.hasBackgroundLocationPermission(this)) {
-            Toast.makeText(this, getString(R.string.toast_bg_location_already_enabled), Toast.LENGTH_SHORT).show()
-            activeSettingsDialog?.refreshPermissionsState()
-            activeSettingsDialog?.refreshBackgroundLocationState()
-            return
-        }
-        if (activeBackgroundLocationDialog?.isShowing == true) return
-        val optionLabel = getBackgroundLocationOptionLabel()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.dialog_bg_location_title)
-            .setMessage(getString(R.string.dialog_bg_location_message, optionLabel))
-            .setPositiveButton(R.string.dialog_bg_location_continue_btn) { _, _ ->
-                lastBgLocationRequestStartMs = SystemClock.elapsedRealtime()
-                backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-            }
-            .setNegativeButton(R.string.dialog_bg_location_not_now_btn, null)
-            .create()
-        activeBackgroundLocationDialog = dialog
-        dialog.setOnDismissListener {
-            if (activeBackgroundLocationDialog === dialog) {
-                activeBackgroundLocationDialog = null
-            }
-        }
-        dialog.show()
-    }
-
-    private fun maybeShowAutoBackgroundLocationPrompt(svc: AqlCollectorService?) {
-        if (svc == null ||
-            pendingCompanionLinkRequested ||
-            pendingBackgroundLocationRequest ||
-            isBackgroundLocationDialogShowing() ||
-            activeDisclosureDialog?.isShowing == true
-        ) {
-            return
-        }
-        if (AqlCollectorService.hasBackgroundLocationPermission(this) ||
-            AqlCollectorService.isBackgroundLocationAutoPromptSuppressed(this)
-        ) {
-            svc.consumeEncounteredBackgroundWifiRestriction()
-            return
-        }
-        val screenshotActive = UiPreferences.isScreenshotAutomationActive(this)
-        val isDemoOrScreenshot = isDemoDataEnabled() || screenshotActive || pendingScreenshotPreset != null
-        if (AqlCollectorService.shouldShowAutoBackgroundLocationPrompt(
-                encounteredRestriction = svc.hasEncounteredBackgroundWifiRestriction(),
-                hasFineLocation = AqlCollectorService.hasFineLocationPermission(this),
-                hasBackgroundLocation = false,
-                isPromptSuppressed = false,
-                isDemoOrScreenshotMode = isDemoOrScreenshot
-            )
-        ) {
-            svc.consumeEncounteredBackgroundWifiRestriction()
-            AqlCollectorService.setBackgroundLocationAutoPromptSuppressed(this, true)
-            showBackgroundLocationUpgradeDialog()
-        }
-    }
-
-    private fun unlinkCompanionDevices() {
-        CompanionDeviceHelper.disassociateAll(this)
-        collectorService?.refreshCompanionAssociationCache()
-        activeSettingsDialog?.refreshCompanionAssociationState()
-        Toast.makeText(this, getString(R.string.toast_companion_unlinked), Toast.LENGTH_SHORT).show()
-    }
+    internal fun getBackgroundLocationDialogForTesting(): AlertDialog? =
+        permissionsCoordinator.getBackgroundLocationDialogForTesting()
 
     private fun showHelpDialog() {
         settingsActionDialogs.showHelpDialog(
