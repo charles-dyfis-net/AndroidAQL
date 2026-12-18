@@ -91,17 +91,35 @@ internal class DemoReplayAndSeeder(
      * with urban canyon GPS multipath -> Bookshop -> Return Transit) so the user can test
      * retrospective session slicing, shared dividers, and XLSX export immediately.
      */
-    fun toggleDemoStream(): Boolean {
-        isDemoStreamRunning = !isDemoStreamRunning
-        mainHandler.removeCallbacks(demoStreamRunnable)
-        if (isDemoStreamRunning) {
-            mainHandler.post(demoStreamRunnable)
+    fun startDemoStream(persist: Boolean = true): Boolean {
+        demoStreamIntervalMs = 3_000L
+        isDemoReplayContextOverrideActive = false
+        demoReplayForceOutsidePlace = false
+        demoReplaySpeedMps = null
+        demoReplayGpsAccuracyM = null
+        demoReplaySpeedSource = null
+        demoReplayIsLocationActive = false
+        demoReplayIsStepSensorActive = false
+        isDemoStreamRunning = true
+        if (persist) {
+            ServicePreferences.setDemoStreamEnabled(context, true)
         }
+        mainHandler.removeCallbacks(demoStreamRunnable)
+        mainHandler.post(demoStreamRunnable)
+        callbacks.refreshEffectiveSpeed()
+        callbacks.updateOngoingForegroundNotification(true)
         callbacks.notifyListeners()
-        return isDemoStreamRunning
+        return true
     }
 
-    fun stopDemoStream() {
+    fun toggleDemoStream(): Boolean = if (isDemoStreamRunning) {
+        stopDemoStream()
+        false
+    } else {
+        startDemoStream(persist = true)
+    }
+
+    fun stopDemoStream(clearPersisted: Boolean = true) {
         val wasRunning = isDemoStreamRunning
         val hadOverride = isDemoReplayContextOverrideActive || demoReplayForceOutsidePlace
         isDemoStreamRunning = false
@@ -113,6 +131,9 @@ internal class DemoReplayAndSeeder(
         demoReplaySpeedSource = null
         demoReplayIsLocationActive = false
         demoReplayIsStepSensorActive = false
+        if (clearPersisted) {
+            ServicePreferences.setDemoStreamEnabled(context, false)
+        }
         mainHandler.removeCallbacks(demoStreamRunnable)
         if (wasRunning || hadOverride) {
             callbacks.refreshEffectiveSpeed()

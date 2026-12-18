@@ -27,6 +27,7 @@ internal object ServicePreferences {
 
     const val KEY_DEVELOPER_MODE = "developer_mode"
     const val KEY_DEMO_DATA_ENABLED = "demo_data_enabled"
+    const val KEY_DEMO_STREAM_ENABLED = "demo_stream_enabled"
     const val KEY_SCREENSHOT_AUTOMATION_ACTIVE = "screenshot_automation_active"
 
     @Volatile
@@ -159,6 +160,13 @@ internal object ServicePreferences {
 
     fun isDemoDataEnabled(context: Context): Boolean =
         uiPrefs(context).getBoolean(KEY_DEMO_DATA_ENABLED, false)
+
+    fun isDemoStreamEnabled(context: Context): Boolean =
+        uiPrefs(context).getBoolean(KEY_DEMO_STREAM_ENABLED, false)
+
+    fun setDemoStreamEnabled(context: Context, enabled: Boolean) {
+        uiPrefs(context).edit().putBoolean(KEY_DEMO_STREAM_ENABLED, enabled).apply()
+    }
 
     fun isScreenshotAutomationActive(context: Context): Boolean =
         uiPrefs(context).getBoolean(KEY_SCREENSHOT_AUTOMATION_ACTIVE, false)

@@ -67,6 +67,16 @@ internal object CollectorPolicies {
 
     fun shouldAllowCompanionAutoWake(isUserStopped: Boolean): Boolean = !isUserStopped
 
+    fun shouldResumePersistedDemoStream(
+        isDemoDataEnabled: Boolean,
+        isDemoStreamPersisted: Boolean,
+        isDemoStreamRunning: Boolean,
+        isUserStopping: Boolean
+    ): Boolean = isDemoDataEnabled &&
+        isDemoStreamPersisted &&
+        !isDemoStreamRunning &&
+        !isUserStopping
+
     fun shouldSleepForAbsentCompanion(input: AqlCollectorService.CompanionIdleSleepInput): Boolean {
         if (!input.hasLinkedCompanionDevice) return false
         if (input.collectorState != ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) return false

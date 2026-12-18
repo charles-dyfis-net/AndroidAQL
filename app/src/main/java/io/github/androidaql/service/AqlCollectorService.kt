@@ -939,6 +939,19 @@ class AqlCollectorService : Service() {
         if (intent?.action == ACTION_DEV_COMMAND && isDevCommandAuthorized(this)) {
             devCommandHandler.handleDevCommandIntent(intent)
         }
+        val demoDataEnabled = hotUiPrefsCache.demoDataEnabled
+        val persistedDemoStream = ServicePreferences.isDemoStreamEnabled(this)
+        if (!demoDataEnabled && persistedDemoStream) {
+            ServicePreferences.setDemoStreamEnabled(this, false)
+        } else if (CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = demoDataEnabled,
+                isDemoStreamPersisted = persistedDemoStream,
+                isDemoStreamRunning = isDemoStreamRunning,
+                isUserStopping = isUserStopping
+            )
+        ) {
+            getOrCreateDemoSeeder().startDemoStream(persist = false)
+        }
         return START_STICKY
     }
 
@@ -1314,9 +1327,7 @@ class AqlCollectorService : Service() {
             resetActiveExcursionEndTracking()
         }
 
-        if (isDemoStreamRunning) {
-            stopDemoStream()
-        }
+        stopDemoStream()
         mainHandler.removeCallbacks(watchdogRunnable)
         bleScanController.stopBleScan()
         gattSessionController.disconnectGatt()
@@ -1908,7 +1919,8 @@ class AqlCollectorService : Service() {
     fun toggleDemoStream(): Boolean = getOrCreateDemoSeeder().toggleDemoStream()
 
     fun stopDemoStream() {
-        demoSeederInstance?.stopDemoStream()
+        ServicePreferences.setDemoStreamEnabled(this, false)
+        demoSeederInstance?.stopDemoStream(clearPersisted = false)
     }
 
     fun startLivePlaybackFromXlsx(

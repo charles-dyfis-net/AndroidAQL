@@ -8,6 +8,7 @@ internal object UiPreferences {
     const val PREFS_NAME = "aql_ui_prefs"
     const val KEY_DEVELOPER_MODE = "developer_mode"
     const val KEY_DEMO_DATA = "demo_data_enabled"
+    const val KEY_DEMO_STREAM = "demo_stream_enabled"
     const val KEY_DROPOUT_GRACE_SEC = "dropout_grace_period_sec"
     const val KEY_HISTORY_METRIC = "history_metric"
     const val KEY_HISTORY_STAT = "history_stat"
@@ -32,7 +33,11 @@ internal object UiPreferences {
         AqlCollectorService.isDemoDataEnabled(context)
 
     fun setDemoDataEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_DEMO_DATA, enabled).apply()
+        val editor = prefs(context).edit().putBoolean(KEY_DEMO_DATA, enabled)
+        if (!enabled) {
+            editor.putBoolean(KEY_DEMO_STREAM, false)
+        }
+        editor.apply()
     }
 
     fun getDropoutGracePeriodSec(context: Context): Long =

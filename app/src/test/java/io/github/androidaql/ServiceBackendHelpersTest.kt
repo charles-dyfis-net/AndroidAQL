@@ -4,6 +4,7 @@ import io.github.androidaql.ble.QingpingBleParser
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.service.BleScanController
+import io.github.androidaql.service.CollectorPolicies
 import io.github.androidaql.service.DemoReplayAndSeeder
 import io.github.androidaql.service.QingpingGattProtocol
 import io.github.androidaql.service.ServiceNotificationManager
@@ -351,5 +352,49 @@ class ServiceBackendHelpersTest {
         assertEquals(87, decoded.batteryPct)
         assertEquals(-61, decoded.rssiDbm)
         assertEquals(QingpingBleParser.fromHexString("582D3412ABCD").size, 6)
+    }
+
+    @Test
+    fun collectorPoliciesShouldResumePersistedDemoStreamEnforcesAllGuards() {
+        assertTrue(
+            CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = true,
+                isDemoStreamPersisted = true,
+                isDemoStreamRunning = false,
+                isUserStopping = false
+            )
+        )
+        assertFalse(
+            CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = false,
+                isDemoStreamPersisted = true,
+                isDemoStreamRunning = false,
+                isUserStopping = false
+            )
+        )
+        assertFalse(
+            CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = true,
+                isDemoStreamPersisted = false,
+                isDemoStreamRunning = false,
+                isUserStopping = false
+            )
+        )
+        assertFalse(
+            CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = true,
+                isDemoStreamPersisted = true,
+                isDemoStreamRunning = true,
+                isUserStopping = false
+            )
+        )
+        assertFalse(
+            CollectorPolicies.shouldResumePersistedDemoStream(
+                isDemoDataEnabled = true,
+                isDemoStreamPersisted = true,
+                isDemoStreamRunning = false,
+                isUserStopping = true
+            )
+        )
     }
 }
