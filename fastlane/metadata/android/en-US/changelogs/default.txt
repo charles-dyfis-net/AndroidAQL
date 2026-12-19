@@ -1,0 +1,4 @@
+v0.6.0:
+• New History view and rolling averages in the ongoing notification.
+• Battery & efficiency improvements: offloaded BLE scan batching, Battery Scan Profile option, deferred ring-buffer writes, batched trip step/GNSS updates, watchdog backoff, and hot-path caching.
+• Enabled R8 shrinking/obfuscation, updated dependencies, and internal refactors across the UI and service layers.
