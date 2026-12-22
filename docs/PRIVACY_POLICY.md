@@ -1,14 +1,14 @@
 # Privacy Policy for AirSlice: CO2 & PM2.5 Air Log (`net.dyfis.androidaql`)
 
-**Effective Date:** November 25, 2026
+**Effective Date:** December 21, 2026
 **Developer:** Charles Duffy (`charles-dyfis-net` / `dyfis.net`)
 
 ## 1. Overview — 100% Local On-Device Operation
 **AirSlice: CO2 & PM2.5 Air Log** (**AirSlice**) is an open-source, local-first Android application for recording, visualizing, slicing, and exporting environmental air quality telemetry (CO₂, PM2.5, PM10, temperature, and relative humidity) from a user-owned **Qingping Air Monitor Lite (`CGDN1`)** over Bluetooth Low Energy (BLE) strictly on-device.
 
-- **No Cloud Backend & No Data "Collected" Off-Device:** Under Google Play's Data Safety definition, no user data is "collected" or shared off-device—all sensor, Wi-Fi, location, and step processing and storage occur strictly locally on your phone, and AirSlice does not connect to any cloud server, Qingping Cloud, Xiaomi Home, or remote API.
+- **No Cloud Backend & No Data "Collected" Off-Device:** Under Google Play's Data Safety definition, no user data is "collected" or shared off-device—all sensor, Wi-Fi, location, and step processing occur strictly locally on your phone, and AirSlice does not connect to any cloud server, Qingping Cloud, Xiaomi Home, or remote API.
 - **No Analytics, Telemetry, or Ads:** AirSlice contains zero analytics SDKs, crash-reporting trackers, advertising identifiers, or third-party data trackers.
-- **No Automatic Data Transmission:** No data leaves your device unless you explicitly initiate a file export (XLSX workbook or diagnostic JSONL) via the Android system share sheet.
+- **No Internet Access:** AirSlice has no internet permission and never transmits your data.
 
 ---
 
@@ -41,7 +41,10 @@
 - **Automatic Rolling Expiration (15-Second Telemetry):** High-resolution 15-second telemetry (including scalar movement speed and Saved Place tags) is stored in a constant-size 14-day ring buffer that automatically overwrites slots older than 14 days, unless you explicitly **Pin** a trip.
 - **Long-Term Daily Environmental Summaries:** Compact daily environmental aggregate statistics and distribution histograms (`daily_summary`) are retained locally in SQLite beyond 14 days so multi-week and multi-month exposure trends remain visible on the **History** tab. Daily summaries contain **no** location, movement speed, Wi-Fi, or Saved Place data, and can be cleared at any time under **⚙️ Settings → Help & Privacy → Clear Daily Summaries** without affecting your 14-day ring buffer or pinned trips.
 - **User-Initiated Exports:** You may optionally export trip or segment workbooks as XLSX files or share a hardware diagnostic trace (JSONL) using the Android system share sheet. You control the recipient of any shared file.
-- **Complete Deletion:** You can delete individual trips, slices, Saved Wi-Fi Places, or daily summaries inside the app at any time, or erase all local data immediately by clearing app storage or uninstalling AirSlice in Android Settings.
+- **Complete Deletion:** You can delete individual trips, slices, Saved Wi-Fi Places, or daily summaries inside the app at any time, or erase all local data immediately by clearing app storage or uninstalling AirSlice in Android Settings. This does not delete copies already held in an Android backup, which may be restored if you reinstall; manage or delete those through your phone's backup settings.
+
+### Android Backup & Device Transfer
+AirSlice permits Android to back up its data, so that you can restore your history after reinstalling or moving to a new phone. If backup is enabled in your phone's settings, Android may copy AirSlice's app data to your backup account (for example, Google Drive) or directly to another device during setup. This includes recorded readings (with movement speed, GPS accuracy, and Saved Place tags), pinned trips and notes, daily summaries, Saved Wi-Fi Place names and SSIDs/BSSIDs, and app settings. Exported workbooks kept in app storage and diagnostic logs are excluded. These copies are managed by Android and your backup provider under your account settings; the developer has no access to them.
 
 ---
 

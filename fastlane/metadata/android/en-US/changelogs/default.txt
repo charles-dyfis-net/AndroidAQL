@@ -1,3 +1,5 @@
+v0.6.1:
+• Backups now skip exports and logs; privacy wording clarified.
 v0.6.0:
 • New History view and rolling averages in the ongoing notification.
 • Battery & efficiency improvements: offloaded BLE scan batching, Battery Scan Profile option, deferred ring-buffer writes, batched trip step/GNSS updates, watchdog backoff, and hot-path caching.

@@ -1,19 +1,19 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Everything not excluded here is included in Android cloud backup and device-to-device transfer.
+    Exported workbooks and diagnostic traces are excluded: they are not application state, and
+    they can push the app past Auto Backup's 25 MB cloud quota, which stops backup entirely.
+    See https://developer.android.com/identity/data/autobackup
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="file" path="exports/" />
+        <exclude domain="file" path="hw_bringup_trace.jsonl" />
+        <exclude domain="file" path="hw_bringup_trace.jsonl.prev" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="file" path="exports/" />
+        <exclude domain="file" path="hw_bringup_trace.jsonl" />
+        <exclude domain="file" path="hw_bringup_trace.jsonl.prev" />
     </device-transfer>
-    -->
 </data-extraction-rules>

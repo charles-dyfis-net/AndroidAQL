@@ -21,7 +21,7 @@ HARDWARE SUPPORT & DEMO MODE
 • No monitor yet? Enable built-in Demo Data Mode in Help or Settings to try live charts and a sample trip without hardware, or import a shared .xlsx trip.
 
 PRIVACY & OPEN SOURCE
-Everything stays on your phone—no accounts, cloud sync, analytics, or ads. Unpinned 14-day 15-second telemetry ages out automatically (while strictly non-location daily environmental summaries remain clearable anytime in Settings), and nothing leaves your device unless you share an .xlsx export or diagnostic log yourself.
+No accounts, analytics, or ads, and no internet permission: AirSlice never transmits your data. Unpinned 14-day 15-second telemetry ages out automatically (while strictly non-location daily environmental summaries remain clearable anytime in Settings).
 
 Open source: github.com/charles-dyfis-net/AndroidAQL
 Not affiliated with or endorsed by Qingping; the name is used only to identify compatible hardware.
