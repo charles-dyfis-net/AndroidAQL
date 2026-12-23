@@ -42,18 +42,18 @@ Queried over BLE GATT Services `0x1800` (Generic Access), `0x180A` (Device Infor
 1. **BLE's Role in Stock Firmware `4.8.5`:** In stock firmware, day-to-day sensor telemetry is designed to be published over **Wi-Fi / MQTT** (`type 13` message roughly once per minute). The stock BLE stack exists **solely for HomeKit and MiIO provisioning/pairing**, which is why an unpaired `CGDN1` is completely BLE-silent upon initial power-on.
 2. **Exact Touch-Slider Gesture (`7.2 s` Hold → "Trigger Network-Reset Operation"):**
    * Stock's `Touch_Task` (`FUN_400e2268`) samples the ATtiny814 touch slider at 100 Hz (`10 ms`). Holding a still finger (`max - min <= 37` slider units) while `FUN_400ea1ac` counts `40 × 180 ms` ticks (**`7.2 seconds`**) fires stock's **"触发重置网络操作" (*trigger network-reset operation*)**.
-   * This network-reset operation switches the OLED from its normal sensor-paging UI (which intentionally has **no** fixed Wi-Fi or battery status overlay in order to prevent OLED burn-in) into a **full-screen Wi-Fi setup / provisioning mode**, and simultaneously starts the dual-MAC BLE advertisement window (`0xFDCD` on `:BA` and `0xFE95` on `:BC`).
+   * This network-reset operation switches the OLED from its normal sensor-paging UI (which intentionally has **no** fixed Wi-Fi or battery status overlay in order to prevent OLED burn-in) into a **full-screen Wi-Fi setup / provisioning mode**, and simultaneously starts the BLE advertisement window from the ESP32's single over-the-air BLE MAC `:BC` (broadcasting both `0xFDCD` telemetry with base Wi-Fi MAC `:BA` embedded in the payload and `0xFE95` MiBeacon packets).
 
 ### 2.2 Three Distinct BLE Broadcast Timers on Stock Firmware `4.8.5`
 Across passive and active GATT bring-up traces, we measured three distinct timers governing how long the stock `4.8.5` BLE stack continues broadcasting after the 7.2-second touch-slider gesture:
 
 1. **Timer 0 — The ~60-Second (`58.98 s`) Unconnected Initial Window:**
-   * If no BLE central connects to the GATT server on `:BC` after the 7.2-second touch-slider wake, `:BA` and `:BC` broadcast for **`58.975 seconds` (`121` frames)** and then shut off completely.
+   * If no BLE central connects to the GATT server on `:BC` after the 7.2-second touch-slider wake, `:BC` broadcasts `0xFDCD` and `0xFE95` frames for **`58.975 seconds` (`121` frames)** and then shuts off completely.
 2. **Timer 1 — The 10-Minute (`609.8 s` = `10m 09.8s`) Post-GATT Inactivity Shutdown Timer:**
    * Once a BLE central connects to `:BC` and performs a valid custom command write on service `22210000-...` (such as `05 09 <epoch_le32>` `RTC_TIME_SYNC` or `11 01 <16B token>`), the ~60-second timer is replaced by a **`609.8 s` (`10m 09.8s`)** post-GATT inactivity timer counted from the end of the last GATT session.
-   * When `609.8 s` elapses after the last GATT disconnect without a qualifying write (`610.77 s` in Run 1; `609.76 s` in Run 2), `:BA` emits a single final `0xFDCD` frame with `frame_ctrl = 0x08` and all-zero sensor values (`0824BAAB12342D5801040000000012040000000013020000`, logged as `BLE_ADV_FDCD_SHUTDOWN_ZERO`) and powers down the BLE stack.
+   * When `609.8 s` elapses after the last GATT disconnect without a qualifying write (`610.77 s` in Run 1; `609.76 s` in Run 2), `:BC` emits a single final `0xFDCD` frame (with embedded payload MAC `:BA`) carrying `frame_ctrl = 0x08` and all-zero sensor values (`0824BAAB12342D5801040000000012040000000013020000`, logged as `BLE_ADV_FDCD_SHUTDOWN_ZERO`) and powers down the BLE stack.
 3. **Timer 2 — The Hard 30-Minute (`1,797.0 s` = `29m 57.0s`) Continuous `0x0A` Broadcast Ceiling:**
-   * Independently of the 10-minute post-GATT timer, stock `4.8.5` enforces a hard **`1,797.0 s` (`29 minutes 57.0 seconds`)** ceiling on continuous `0x0A` (`0xFDCD`) and `0xFE95` broadcasting from the start of a provisioning broadcast window:
+   * Independently of the 10-minute post-GATT timer, stock `4.8.5` enforces a hard **`1,797.0 s` (`29 minutes 57.0 seconds`)** ceiling on continuous `0x0A` (`0xFDCD`) and `0xFE95` broadcasting from `:BC` counted from the start of a provisioning broadcast window:
 
 | Run | Start of `0x0A` Window | Last GATT Session Before Silence | End of Continuous `0x0A` + `0xFE95` Advs | Elapsed `0x0A` Broadcast Duration | Final `0824...0000` (`SHUTDOWN_ZERO`) | Elapsed After Last GATT Session |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -64,27 +64,27 @@ Across passive and active GATT bring-up traces, we measured three distinct timer
 
 ---
 
-## 3. Dual-MAC Radio Architecture (`MAC` vs. `MAC + 2`)
+## 3. BLE Radio Address (`:BC`) vs. Embedded Payload MAC (`:BA`)
 
-The `CGDN1` (`Firmware 4.8.5`) transmits simultaneously from **two distinct Bluetooth MAC addresses** offset by `+2` in the final octet:
+The `CGDN1` (`Firmware 4.8.5`) uses a **single over-the-air BLE radio address**, `58:2D:34:12:AB:BC` (`MAC + 2`), to transmit **both** `0xFDCD` telemetry packets and `0xFE95` MiBeacon packets (consistent with §5.2). The base Wi-Fi MAC `58:2D:34:12:AB:BA` (`MAC`) is **not** a separate BLE transmitter; it appears only embedded inside the `0xFDCD` payload header (bytes `2..7`) and referenced by its lower 16 bits (`BA AB`) at the tail of `0xFE95`.
 
-### 3.1 `58:2D:34:12:AB:BA` (`MAC` — `0xFDCD` Telemetry Beacon)
-* **Role:** Broadcasts unencrypted **Qingping `0xFDCD` Service Data** containing live environmental sensor readings.
-* **Connectability:** **Non-connectable** (or rejects GATT connections with Android GATT status `147` / `0x93` timeout after 30s if `connectGatt` is attempted on `:BA`).
+### 3.1 `0xFDCD` Telemetry Beacon (Transmitted from `:BC`, Payload Embeds `:BA`)
+* **Role:** Broadcasts unencrypted **Qingping `0xFDCD` Service Data** containing live environmental sensor readings from `58:2D:34:12:AB:BC`, with base Wi-Fi MAC `58:2D:34:12:AB:BA` embedded inside bytes `2..7`.
+* **Connectability:** **Connectable (`ADV_IND`)**, as confirmed by the 12 November capture. Earlier 30 s Android GATT `status=147` (`0x93`) timeouts occurred when `connectGatt` was attempted against the non-existent BLE address `:BA` (the embedded Wi-Fi MAC) rather than the actual over-the-air BLE address `:BC`.
 * **Cadence:** Bursts of 2–3 advertisements spaced **`~315–350 ms`** apart, repeating every **`~1.0–1.7 seconds`**.
 * **Complete 31-Byte BLE Advertisement PDU:**
   ```text
   02 01 06                                         <-- AD Type 0x01 (Flags, 3 bytes)
   1B 16 CD FD                                      <-- AD Type 0x16 (16-bit Service Data 0xFDCD, 28 bytes total)
-     0A 24 BA AB 12 34 2D 58                       <-- 8-byte Header: Ctrl=0x0A, PID=0x24, Reversed MAC (:BA)
-     01 04 E7 00 A8 01                             <-- TLV 0x01 (Len 4): Temp = 23.1°C (0x00E7), RH = 42.4% (0x01A8)
+     0A 24 BA AB 12 34 2D 58                       <-- 8-byte Header: Ctrl=0x0A, PID=0x24, Reversed payload MAC (:BA)
+     01 04 E7 00 A8 01                             <-- TLV 0x01 (Len 4): Temp = 23.1 °C (0x00E7), RH = 42.4% (0x01A8)
      12 04 01 00 01 00                             <-- TLV 0x12 (Len 4): PM2.5 = 1 µg/m³, PM10 = 1 µg/m³
-     13 02 9B 02                                   <-- TLV 0x13 (Len 2): CO2 = 667 ppm (0x029B)
+     13 02 9B 02                                   <-- TLV 0x13 (Len 2): CO₂ = 667 ppm (0x029B)
   ```
 
-### 3.2 `58:2D:34:12:AB:BC` (`MAC + 2` — `0xFE95` MiBeacon & Connectable GATT Server)
-* **Role:** Broadcasts **Xiaomi MiBeacon (`0xFE95`)** discovery packets with the Complete Local Name `"Qingping Air Monitor Lite"` and hosts the **connectable BLE GATT server**.
-* **Cross-Reference to Telemetry MAC:** Notice that the last two bytes of the `0xFE95` Service Data (`BA AB`) embed the lower 16 bits of the companion `:BA` telemetry MAC address!
+### 3.2 `0xFE95` MiBeacon & Connectable GATT Server (`58:2D:34:12:AB:BC`)
+* **Role:** Broadcasts **Xiaomi MiBeacon (`0xFE95`)** discovery packets from the same `:BC` (`MAC + 2`) public address with the Complete Local Name `"Qingping Air Monitor Lite"` and hosts the **connectable BLE GATT server**.
+* **Cross-Reference to Payload MAC:** Notice that the last two bytes of the `0xFE95` Service Data (`BA AB`) embed the lower 16 bits of the base Wi-Fi MAC `:BA` also carried inside `0xFDCD`!
 * **Raw Advertisement + Scan Response Payload:**
   ```text
   02 01 06                                         <-- AD Type 0x01 (Flags)
