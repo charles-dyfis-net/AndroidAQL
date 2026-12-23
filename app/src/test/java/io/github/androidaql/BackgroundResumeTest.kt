@@ -2,10 +2,13 @@ package io.github.androidaql
 
 import android.bluetooth.le.ScanSettings
 import android.content.Intent
+import io.github.androidaql.ble.BleIdentifierMode
+import io.github.androidaql.ble.QingpingBleParser
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.engine.ExcursionStateMachine.CollectorState
 import io.github.androidaql.service.AqlAutoStartReceiver
 import io.github.androidaql.service.AqlCollectorService
+import io.github.androidaql.service.BleScanController
 import io.github.androidaql.service.CompanionDeviceHelper
 import io.github.androidaql.ui.MainActivity
 import io.github.androidaql.ui.MainActivity.Companion.ExitConfirmationMode
@@ -1511,26 +1514,125 @@ class BackgroundResumeTest {
     }
 
     @Test
-    fun testBeaconUuidsAreIncludedOnlyInDebugBuilds() {
-        assertFalse(AqlCollectorService.shouldAcceptTestBeacons(isDebugBuild = false))
-        assertTrue(AqlCollectorService.shouldAcceptTestBeacons(isDebugBuild = true))
+    fun bleIdentifierModesIsolateRealAndTestIdentifiersAcrossRuntimeHelpers() {
+        assertEquals(
+            BleIdentifierMode.REAL_ONLY,
+            BleIdentifierMode.fromBuildFlags(acceptRealBeacons = true, acceptTestBeacons = false)
+        )
+        assertEquals(
+            BleIdentifierMode.REAL_ONLY,
+            BleIdentifierMode.fromBuildFlags(acceptRealBeacons = false, acceptTestBeacons = false)
+        )
+        assertEquals(
+            BleIdentifierMode.TEST_ONLY,
+            BleIdentifierMode.fromBuildFlags(acceptRealBeacons = false, acceptTestBeacons = true)
+        )
+        assertEquals(
+            BleIdentifierMode.REAL_AND_TEST,
+            BleIdentifierMode.fromBuildFlags(acceptRealBeacons = true, acceptTestBeacons = true)
+        )
+        // Debug unit-test builds accept both real and test identifiers.
+        assertEquals(BleIdentifierMode.REAL_AND_TEST, AqlCollectorService.currentBleIdentifierMode())
 
-        val prodScanUuids = AqlCollectorService.telemetryScanServiceUuidStrings(allowTestBeacons = false)
-        assertTrue(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.QINGPING_SERVICE_UUID_STRING))
-        assertTrue(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING))
-        assertFalse(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
-        assertFalse(prodScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+        val realIds = setOf(
+            QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+            AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING
+        )
+        val testIds = setOf(
+            QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING
+        )
 
-        val debugScanUuids = AqlCollectorService.telemetryScanServiceUuidStrings(allowTestBeacons = true)
-        assertTrue(debugScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
-        assertTrue(debugScanUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+        // Scan filter specs preserve exact 1:1 filter counts between REAL_ONLY and TEST_ONLY.
+        for (includeFe95 in listOf(false, true)) {
+            val realSpec = BleScanController.buildScanFilterSpec(BleIdentifierMode.REAL_ONLY, includeFe95)
+            val testSpec = BleScanController.buildScanFilterSpec(BleIdentifierMode.TEST_ONLY, includeFe95)
+            val bothSpec = BleScanController.buildScanFilterSpec(BleIdentifierMode.REAL_AND_TEST, includeFe95)
 
-        val prodAssocUuids = CompanionDeviceHelper.associationFilterServiceUuidStrings(includeTestBeacons = false)
-        assertFalse(prodAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
-        assertFalse(prodAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+            assertEquals(realSpec.serviceDataUuids.size, testSpec.serviceDataUuids.size)
+            assertEquals(realSpec.deviceNames.size, testSpec.deviceNames.size)
 
-        val debugAssocUuids = CompanionDeviceHelper.associationFilterServiceUuidStrings(includeTestBeacons = true)
-        assertTrue(debugAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
-        assertTrue(debugAssocUuids.contains(io.github.androidaql.ble.QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+            assertTrue(realSpec.serviceDataUuids.contains(QingpingBleParser.QINGPING_SERVICE_UUID_STRING))
+            assertTrue(realSpec.serviceDataUuids.contains(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING))
+            assertEquals(includeFe95, realSpec.serviceDataUuids.contains(AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING))
+            assertTrue(realSpec.serviceDataUuids.none { it in testIds })
+            assertEquals(listOf(AqlCollectorService.QINGPING_AIR_MONITOR_LITE_NAME), realSpec.deviceNames)
+
+            assertTrue(testSpec.serviceDataUuids.contains(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING))
+            assertTrue(testSpec.serviceDataUuids.contains(QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING))
+            assertEquals(includeFe95, testSpec.serviceDataUuids.contains(QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING))
+            assertTrue(testSpec.serviceDataUuids.none { it in realIds })
+            assertEquals(listOf(QingpingBleParser.TEST_MONITOR_DEVICE_NAME), testSpec.deviceNames)
+
+            assertTrue(bothSpec.serviceDataUuids.containsAll(realSpec.serviceDataUuids))
+            assertTrue(bothSpec.serviceDataUuids.containsAll(testSpec.serviceDataUuids))
+            assertTrue(bothSpec.deviceNames.containsAll(realSpec.deviceNames))
+            assertTrue(bothSpec.deviceNames.containsAll(testSpec.deviceNames))
+        }
+
+        // Runtime telemetry & MiBeacon payload extraction honors each mode strictly.
+        val qingpingPayload = QingpingBleParser.fromHexString("88 24 BA AB 12 34 2D 58 01 04 E1 00 B0 01 12 04 0C 00 13 00 13 02 79 04")
+        val btHomePayload = QingpingBleParser.fromHexString("40 00 2A 01 5E 02 CA 08 03 E0 10 0D 0C 00 0E 13 00 12 79 04")
+        val fe95Payload = QingpingBleParser.fromHexString("30 58 3D 0C 43 BC AB 12 34 2D 58 1D BA AB")
+
+        val realOnlyQp = mapOf(QingpingBleParser.QINGPING_SERVICE_UUID_STRING to qingpingPayload)
+        val realOnlyBt = mapOf(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING to btHomePayload)
+        val realOnlyFe95 = mapOf(AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING to fe95Payload)
+        val testOnlyQp = mapOf(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING to qingpingPayload)
+        val testOnlyBt = mapOf(QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING to btHomePayload)
+        val testOnlyFe95 = mapOf(QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING to fe95Payload)
+
+        // REAL_ONLY accepts real, rejects test.
+        assertEquals(1145, QingpingBleParser.parseServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_ONLY) { realOnlyQp[it] }.first!!)?.co2Ppm)
+        assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_ONLY) { realOnlyBt[it] }.second!!)?.co2Ppm)
+        assertTrue(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.REAL_ONLY) { realOnlyFe95[it] } != null)
+        assertEquals(null to null, BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_ONLY) { testOnlyQp[it] })
+        assertEquals(null to null, BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_ONLY) { testOnlyBt[it] })
+        assertNull(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.REAL_ONLY) { testOnlyFe95[it] })
+
+        // TEST_ONLY accepts test, rejects real.
+        assertEquals(1145, QingpingBleParser.parseServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.TEST_ONLY) { testOnlyQp[it] }.first!!)?.co2Ppm)
+        assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.TEST_ONLY) { testOnlyBt[it] }.second!!)?.co2Ppm)
+        assertTrue(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.TEST_ONLY) { testOnlyFe95[it] } != null)
+        assertEquals(null to null, BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.TEST_ONLY) { realOnlyQp[it] })
+        assertEquals(null to null, BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.TEST_ONLY) { realOnlyBt[it] })
+        assertNull(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.TEST_ONLY) { realOnlyFe95[it] })
+
+        // REAL_AND_TEST accepts both.
+        assertEquals(1145, QingpingBleParser.parseServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_AND_TEST) { realOnlyQp[it] }.first!!)?.co2Ppm)
+        assertEquals(1145, QingpingBleParser.parseServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_AND_TEST) { testOnlyQp[it] }.first!!)?.co2Ppm)
+        assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_AND_TEST) { realOnlyBt[it] }.second!!)?.co2Ppm)
+        assertEquals(1145, QingpingBleParser.parseBtHomeV2ServiceData(BleScanController.extractTelemetryServiceDataPayloads(BleIdentifierMode.REAL_AND_TEST) { testOnlyBt[it] }.second!!)?.co2Ppm)
+        assertTrue(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.REAL_AND_TEST) { realOnlyFe95[it] } != null)
+        assertTrue(BleScanController.extractMiBeaconServiceData(BleIdentifierMode.REAL_AND_TEST) { testOnlyFe95[it] } != null)
+
+        // Companion association filters preserve bidirectional isolation and 1:1 count parity.
+        val realAssoc = CompanionDeviceHelper.associationFilterServiceUuidStrings(BleIdentifierMode.REAL_ONLY)
+        val testAssoc = CompanionDeviceHelper.associationFilterServiceUuidStrings(BleIdentifierMode.TEST_ONLY)
+        val bothAssoc = CompanionDeviceHelper.associationFilterServiceUuidStrings(BleIdentifierMode.REAL_AND_TEST)
+        assertEquals(realAssoc.size, testAssoc.size)
+        assertTrue(realAssoc.containsAll(realIds) && realAssoc.none { it in testIds })
+        assertTrue(testAssoc.containsAll(testIds) && testAssoc.none { it in realIds })
+        assertTrue(bothAssoc.containsAll(realIds) && bothAssoc.containsAll(testIds))
+
+        val realNames = CompanionDeviceHelper.associationFilterNamePatternStrings(BleIdentifierMode.REAL_ONLY)
+        val testNames = CompanionDeviceHelper.associationFilterNamePatternStrings(BleIdentifierMode.TEST_ONLY)
+        val bothNames = CompanionDeviceHelper.associationFilterNamePatternStrings(BleIdentifierMode.REAL_AND_TEST)
+        assertEquals(realNames.size, testNames.size)
+        assertTrue(realNames.all { it.contains("Qingping") } && realNames.none { it.contains("AirSlice") })
+        assertTrue(testNames.all { it.contains("AirSlice TestMonitor") } && testNames.none { it.contains("Qingping") })
+        assertEquals(2, bothNames.size)
+
+        // telemetryScanServiceUuidStrings helper delegates match the build spec.
+        assertEquals(
+            listOf(QingpingBleParser.QINGPING_SERVICE_UUID_STRING, QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING),
+            AqlCollectorService.telemetryScanServiceUuidStrings(BleIdentifierMode.REAL_ONLY)
+        )
+        assertEquals(
+            listOf(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING, QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING),
+            AqlCollectorService.telemetryScanServiceUuidStrings(BleIdentifierMode.TEST_ONLY)
+        )
     }
 }

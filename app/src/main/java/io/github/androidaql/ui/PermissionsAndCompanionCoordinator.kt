@@ -237,7 +237,7 @@ internal class PermissionsAndCompanionCoordinator(
         val usedSingleDevice = CompanionDeviceHelper.shouldUseSingleDeviceRequest(targetMac)
         val request = CompanionDeviceHelper.buildAssociationRequest(
             targetBleAddress = targetMac,
-            includeTestBeacons = AqlCollectorService.isDebugBuild(activity)
+            identifierMode = AqlCollectorService.currentBleIdentifierMode()
         )
         try {
             cdm.associate(

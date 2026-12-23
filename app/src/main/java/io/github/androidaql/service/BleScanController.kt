@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import io.github.androidaql.ble.BleIdentifierMode
 import io.github.androidaql.ble.QingpingBleParser
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.util.HardwareDiagnosticLogger
@@ -30,7 +31,7 @@ import java.util.Locale
 internal class BleScanController(
     private val context: Context,
     private val mainHandler: Handler,
-    private val acceptTestBeacons: Boolean,
+    private val identifierMode: BleIdentifierMode,
     private val callbacks: Callbacks
 ) {
 
@@ -183,21 +184,19 @@ internal class BleScanController(
     }
 
     /**
-     * OR'ed hardware scan filters matching CGDN1 (0xFDCD / optional 0xFE95), BTHome v2 (0xFCD2),
-     * and (in debuggable builds only) test beacon UUIDs (0xA050 / 0xA051).
+     * OR'ed hardware scan filters derived from [buildScanFilterSpec] according to [identifierMode]:
+     * - `REAL_ONLY` (`release`): `0xFDCD`, `0xFCD2`, optional `0xFE95`, and `"Qingping Air Monitor Lite"`.
+     * - `TEST_ONLY` (`benchmark`): `0xA050`, `0xA051`, optional `0xA095`, and `"AirSlice TestMonitor"`.
+     * - `REAL_AND_TEST` (`debug`): both real and test identifier sets.
      */
     private fun buildQingpingScanFilters(includeFe95: Boolean): List<ScanFilter> {
-        val filters = mutableListOf<ScanFilter>()
-        filters.add(ScanFilter.Builder().setServiceData(parcelUuidQingping, ByteArray(0)).build())
-        filters.add(ScanFilter.Builder().setServiceData(parcelUuidBtHomeV2, ByteArray(0)).build())
-        if (acceptTestBeacons) {
-            filters.add(ScanFilter.Builder().setServiceData(parcelUuidTestQingping, ByteArray(0)).build())
-            filters.add(ScanFilter.Builder().setServiceData(parcelUuidTestBtHomeV2, ByteArray(0)).build())
+        val spec = buildScanFilterSpec(identifierMode, includeFe95)
+        val filters = ArrayList<ScanFilter>(spec.serviceDataUuids.size + spec.deviceNames.size + 2)
+        for (uuid in spec.serviceDataUuids) {
+            filters.add(ScanFilter.Builder().setServiceData(parcelUuidFor(uuid), ByteArray(0)).build())
         }
-        filters.add(ScanFilter.Builder().setDeviceName(AqlCollectorService.QINGPING_AIR_MONITOR_LITE_NAME).build())
-        if (includeFe95) {
-            // :BC connectable MiBeacon + GATT server — 16-bit Service Data 0xFE95
-            filters.add(ScanFilter.Builder().setServiceData(parcelUuidFe95, ByteArray(0)).build())
+        for (deviceName in spec.deviceNames) {
+            filters.add(ScanFilter.Builder().setDeviceName(deviceName).build())
         }
         // Belt-and-braces: exact-address filters for any CGDN1 MACs already seen this session.
         listOfNotNull(lastSeenBleDevice?.address, lastConnectableQingpingDevice?.address)
@@ -368,20 +367,24 @@ internal class BleScanController(
     private val parcelUuidFe95: ParcelUuid by lazy(LazyThreadSafetyMode.NONE) {
         ParcelUuid.fromString(AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING)
     }
-
-    private fun extractServiceDataPayloads(record: ScanRecord): Pair<ByteArray?, ByteArray?> {
-        val qingping = record.getServiceData(parcelUuidQingping)
-        if (qingping != null) return qingping to null
-        val btHome = record.getServiceData(parcelUuidBtHomeV2)
-        if (btHome != null) return null to btHome
-        if (acceptTestBeacons) {
-            val testQingping = record.getServiceData(parcelUuidTestQingping)
-            if (testQingping != null) return testQingping to null
-            val testBtHome = record.getServiceData(parcelUuidTestBtHomeV2)
-            if (testBtHome != null) return null to testBtHome
-        }
-        return null to null
+    private val parcelUuidTestFe95: ParcelUuid by lazy(LazyThreadSafetyMode.NONE) {
+        ParcelUuid.fromString(QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING)
     }
+
+    private fun parcelUuidFor(uuidString: String): ParcelUuid = when (uuidString) {
+        QingpingBleParser.QINGPING_SERVICE_UUID_STRING -> parcelUuidQingping
+        QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING -> parcelUuidBtHomeV2
+        AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING -> parcelUuidFe95
+        QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING -> parcelUuidTestQingping
+        QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING -> parcelUuidTestBtHomeV2
+        QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING -> parcelUuidTestFe95
+        else -> ParcelUuid.fromString(uuidString)
+    }
+
+    private fun extractServiceDataPayloads(record: ScanRecord): Pair<ByteArray?, ByteArray?> =
+        extractTelemetryServiceDataPayloads(identifierMode) { uuid ->
+            record.getServiceData(parcelUuidFor(uuid))
+        }
 
     private val bleScanCallback = object : ScanCallback() {
         override fun onScanFailed(errorCode: Int) {
@@ -452,14 +455,12 @@ internal class BleScanController(
         if (serviceData == null && btHomeServiceData == null) {
             val nowMs = System.currentTimeMillis()
             val lastLoggedMs = lastNonFdcdLogMsByMac[mac] ?: 0L
-            val fe95Bytes = record.getServiceData(parcelUuidFe95)
+            val fe95Bytes = extractMiBeaconServiceData(identifierMode) { uuid ->
+                record.getServiceData(parcelUuidFor(uuid))
+            }
             val hasFe95ServiceData = fe95Bytes != null
             val fe95Header = QingpingBleParser.parseFe95Header(fe95Bytes)
-            val isQingpingNamed = hasFe95ServiceData ||
-                devName.contains("Qingping", ignoreCase = true) ||
-                devName.contains("ClearGrass", ignoreCase = true) ||
-                devName.contains("Air Monitor", ignoreCase = true) ||
-                devName.contains("CGDN1", ignoreCase = true)
+            val isQingpingNamed = hasFe95ServiceData || matchesMonitorDeviceName(identifierMode, devName)
 
             if (fe95Header != null) {
                 val prevCnt = lastFe95FrameCntByMac[mac]
@@ -674,21 +675,100 @@ internal class BleScanController(
             return null
         }
 
-        fun shouldAcceptTestBeacons(isDebugBuild: Boolean): Boolean = isDebugBuild
+        data class BleScanFilterSpec(
+            val serviceDataUuids: List<String>,
+            val deviceNames: List<String>
+        )
 
-        fun telemetryScanServiceUuidStrings(allowTestBeacons: Boolean): List<String> =
-            if (allowTestBeacons) {
-                listOf(
-                    QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
-                    QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
-                )
-            } else {
-                listOf(
-                    QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                    QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING
-                )
+        fun telemetryScanServiceUuidStrings(mode: BleIdentifierMode): List<String> = when (mode) {
+            BleIdentifierMode.REAL_ONLY -> listOf(
+                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING
+            )
+            BleIdentifierMode.TEST_ONLY -> listOf(
+                QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
+            )
+            BleIdentifierMode.REAL_AND_TEST -> listOf(
+                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+                QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+                QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
+            )
+        }
+
+        fun buildScanFilterSpec(mode: BleIdentifierMode, includeFe95: Boolean): BleScanFilterSpec {
+            val uuids = ArrayList<String>(6)
+            uuids.addAll(telemetryScanServiceUuidStrings(mode))
+            if (includeFe95) {
+                if (mode.acceptRealBeacons) {
+                    uuids.add(AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING)
+                }
+                if (mode.acceptTestBeacons) {
+                    uuids.add(QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING)
+                }
             }
+            val names = ArrayList<String>(2)
+            if (mode.acceptRealBeacons) {
+                names.add(AqlCollectorService.QINGPING_AIR_MONITOR_LITE_NAME)
+            }
+            if (mode.acceptTestBeacons) {
+                names.add(QingpingBleParser.TEST_MONITOR_DEVICE_NAME)
+            }
+            return BleScanFilterSpec(serviceDataUuids = uuids, deviceNames = names)
+        }
+
+        internal inline fun extractTelemetryServiceDataPayloads(
+            mode: BleIdentifierMode,
+            lookupServiceData: (String) -> ByteArray?
+        ): Pair<ByteArray?, ByteArray?> {
+            if (mode.acceptRealBeacons) {
+                val qingping = lookupServiceData(QingpingBleParser.QINGPING_SERVICE_UUID_STRING)
+                if (qingping != null) return qingping to null
+                val btHome = lookupServiceData(QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING)
+                if (btHome != null) return null to btHome
+            }
+            if (mode.acceptTestBeacons) {
+                val testQingping = lookupServiceData(QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING)
+                if (testQingping != null) return testQingping to null
+                val testBtHome = lookupServiceData(QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING)
+                if (testBtHome != null) return null to testBtHome
+            }
+            return null to null
+        }
+
+        internal inline fun extractMiBeaconServiceData(
+            mode: BleIdentifierMode,
+            lookupServiceData: (String) -> ByteArray?
+        ): ByteArray? {
+            if (mode.acceptRealBeacons) {
+                val fe95 = lookupServiceData(AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING)
+                if (fe95 != null) return fe95
+            }
+            if (mode.acceptTestBeacons) {
+                val testFe95 = lookupServiceData(QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING)
+                if (testFe95 != null) return testFe95
+            }
+            return null
+        }
+
+        internal fun matchesMonitorDeviceName(mode: BleIdentifierMode, deviceName: String): Boolean {
+            if (deviceName.isEmpty()) return false
+            if (mode.acceptRealBeacons && (
+                    deviceName.contains("Qingping", ignoreCase = true) ||
+                        deviceName.contains("ClearGrass", ignoreCase = true) ||
+                        deviceName.contains("Air Monitor", ignoreCase = true) ||
+                        deviceName.contains("CGDN1", ignoreCase = true)
+                    )
+            ) {
+                return true
+            }
+            if (mode.acceptTestBeacons &&
+                deviceName.contains(QingpingBleParser.TEST_MONITOR_DEVICE_NAME, ignoreCase = true)
+            ) {
+                return true
+            }
+            return false
+        }
     }
 }

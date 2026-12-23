@@ -20,7 +20,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
+import io.github.androidaql.BuildConfig
 import io.github.androidaql.R
+import io.github.androidaql.ble.BleIdentifierMode
 import io.github.androidaql.ble.QingpingBleParser
 import io.github.androidaql.ble.QingpingFrameAssembler
 import io.github.androidaql.engine.AlertEvaluator
@@ -587,7 +589,7 @@ class AqlCollectorService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        val acceptTestBeacons = shouldAcceptTestBeacons(isDebugBuild(this))
+        val identifierMode = currentBleIdentifierMode()
         val nowMs = System.currentTimeMillis()
         serviceStartedAtMs = nowMs
         idleOutOfRangeSinceMs = nowMs
@@ -613,7 +615,7 @@ class AqlCollectorService : Service() {
         bleScanController = BleScanController(
             context = this,
             mainHandler = mainHandler,
-            acceptTestBeacons = acceptTestBeacons,
+            identifierMode = identifierMode,
             callbacks = object : BleScanController.Callbacks {
                 override val hwLogger: HardwareDiagnosticLogger
                     get() = this@AqlCollectorService.hwLogger
@@ -2487,11 +2489,14 @@ class AqlCollectorService : Service() {
         fun isDebugBuild(context: Context): Boolean =
             (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
-        fun shouldAcceptTestBeacons(isDebugBuild: Boolean): Boolean =
-            BleScanController.shouldAcceptTestBeacons(isDebugBuild)
+        fun currentBleIdentifierMode(): BleIdentifierMode =
+            BleIdentifierMode.fromBuildFlags(
+                acceptRealBeacons = BuildConfig.ACCEPT_REAL_BLE_BEACONS,
+                acceptTestBeacons = BuildConfig.ACCEPT_TEST_BLE_BEACONS
+            )
 
-        fun telemetryScanServiceUuidStrings(allowTestBeacons: Boolean): List<String> =
-            BleScanController.telemetryScanServiceUuidStrings(allowTestBeacons)
+        fun telemetryScanServiceUuidStrings(mode: BleIdentifierMode): List<String> =
+            BleScanController.telemetryScanServiceUuidStrings(mode)
 
         fun isDevCommandAuthorized(context: Context): Boolean =
             isDebugBuild(context) || isDeveloperModeEnabled(context)

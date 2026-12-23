@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import io.github.androidaql.ble.BleIdentifierMode
 import io.github.androidaql.ble.QingpingBleParser
 import java.util.Locale
 import java.util.regex.Pattern
@@ -27,6 +28,8 @@ object CompanionDeviceHelper {
     const val PREF_COMPANION_LINK_SUGGESTION_DISMISSED = "companion_link_suggestion_dismissed"
 
     private val qingpingNamePattern: Pattern = Pattern.compile("Qingping.*")
+    private val testMonitorNamePattern: Pattern =
+        Pattern.compile("${Pattern.quote(QingpingBleParser.TEST_MONITOR_DEVICE_NAME)}.*")
     private val validMacRegex = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
     fun normalizeBluetoothMac(address: String?): String? {
@@ -52,26 +55,36 @@ object CompanionDeviceHelper {
     fun getManager(context: Context): CompanionDeviceManager? =
         context.getSystemService(CompanionDeviceManager::class.java)
 
-    fun associationFilterServiceUuidStrings(includeTestBeacons: Boolean = false): List<String> =
-        if (includeTestBeacons) {
-            listOf(
-                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
-                AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING,
-                QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
-                QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING
-            )
-        } else {
-            listOf(
-                QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
-                QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
-                AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING
-            )
-        }
+    fun associationFilterServiceUuidStrings(mode: BleIdentifierMode): List<String> = when (mode) {
+        BleIdentifierMode.REAL_ONLY -> listOf(
+            QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+            AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING
+        )
+        BleIdentifierMode.TEST_ONLY -> listOf(
+            QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING
+        )
+        BleIdentifierMode.REAL_AND_TEST -> listOf(
+            QingpingBleParser.QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.BTHOME_V2_SERVICE_UUID_STRING,
+            AqlCollectorService.XIAOMI_MIBEACON_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_QINGPING_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_BTHOME_V2_SERVICE_UUID_STRING,
+            QingpingBleParser.TEST_MIBEACON_SERVICE_UUID_STRING
+        )
+    }
+
+    fun associationFilterNamePatternStrings(mode: BleIdentifierMode): List<String> = when (mode) {
+        BleIdentifierMode.REAL_ONLY -> listOf(qingpingNamePattern.pattern())
+        BleIdentifierMode.TEST_ONLY -> listOf(testMonitorNamePattern.pattern())
+        BleIdentifierMode.REAL_AND_TEST -> listOf(qingpingNamePattern.pattern(), testMonitorNamePattern.pattern())
+    }
 
     fun buildAssociationRequest(
         targetBleAddress: String? = null,
-        includeTestBeacons: Boolean = false
+        identifierMode: BleIdentifierMode = AqlCollectorService.currentBleIdentifierMode()
     ): AssociationRequest {
         val builder = AssociationRequest.Builder()
         val normalizedMac = normalizeBluetoothMac(targetBleAddress)
@@ -88,7 +101,7 @@ object CompanionDeviceHelper {
             return builder.build()
         }
 
-        val serviceUuids = associationFilterServiceUuidStrings(includeTestBeacons)
+        val serviceUuids = associationFilterServiceUuidStrings(identifierMode)
         for (uuidString in serviceUuids) {
             val scanFilter = ScanFilter.Builder()
                 .setServiceData(ParcelUuid.fromString(uuidString), ByteArray(0))
@@ -99,11 +112,20 @@ object CompanionDeviceHelper {
                     .build()
             )
         }
-        builder.addDeviceFilter(
-            BluetoothLeDeviceFilter.Builder()
-                .setNamePattern(qingpingNamePattern)
-                .build()
-        )
+        if (identifierMode.acceptRealBeacons) {
+            builder.addDeviceFilter(
+                BluetoothLeDeviceFilter.Builder()
+                    .setNamePattern(qingpingNamePattern)
+                    .build()
+            )
+        }
+        if (identifierMode.acceptTestBeacons) {
+            builder.addDeviceFilter(
+                BluetoothLeDeviceFilter.Builder()
+                    .setNamePattern(testMonitorNamePattern)
+                    .build()
+            )
+        }
         return builder.build()
     }
 

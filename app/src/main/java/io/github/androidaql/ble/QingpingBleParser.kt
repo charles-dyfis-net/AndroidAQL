@@ -4,6 +4,27 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 
+/** Controls which BLE advertisement identifiers the scanner and companion picker accept. */
+enum class BleIdentifierMode(
+    val acceptRealBeacons: Boolean,
+    val acceptTestBeacons: Boolean
+) {
+    REAL_ONLY(acceptRealBeacons = true, acceptTestBeacons = false),
+    TEST_ONLY(acceptRealBeacons = false, acceptTestBeacons = true),
+    REAL_AND_TEST(acceptRealBeacons = true, acceptTestBeacons = true);
+
+    companion object {
+        fun fromBuildFlags(
+            acceptRealBeacons: Boolean,
+            acceptTestBeacons: Boolean
+        ): BleIdentifierMode = when {
+            acceptRealBeacons && acceptTestBeacons -> REAL_AND_TEST
+            !acceptRealBeacons && acceptTestBeacons -> TEST_ONLY
+            else -> REAL_ONLY
+        }
+    }
+}
+
 /**
  * Decoder for Qingping BLE Service Data advertisements (16-bit Service UUID 0xFDCD),
  * ported from Ernst79/bleparser `package/bleparser/qingping.py`.
@@ -25,43 +46,17 @@ object QingpingBleParser {
     const val BTHOME_V2_SERVICE_UUID_STRING = "0000fcd2-0000-1000-8000-00805f9b34fb"
     const val PRODUCT_ID_BTHOME_V2 = 0xB2
 
-    /** Test-only BLE Service Data UUIDs recognized solely in debuggable (non-production) builds. */
+    /** Test-only BLE identifiers used in `benchmark` (substituting real IDs) and `debug` (alongside real IDs). */
     const val TEST_QINGPING_SERVICE_UUID_16 = 0xA050
     const val TEST_QINGPING_SERVICE_UUID_STRING = "0000a050-0000-1000-8000-00805f9b34fb"
     const val TEST_BTHOME_V2_SERVICE_UUID_16 = 0xA051
     const val TEST_BTHOME_V2_SERVICE_UUID_STRING = "0000a051-0000-1000-8000-00805f9b34fb"
+    const val TEST_MIBEACON_SERVICE_UUID_16 = 0xA095
+    const val TEST_MIBEACON_SERVICE_UUID_STRING = "0000a095-0000-1000-8000-00805f9b34fb"
+    const val TEST_MONITOR_DEVICE_NAME = "AirSlice TestMonitor"
 
-    data class SelectedTelemetryServiceData(
-        val qingpingServiceData: ByteArray? = null,
-        val btHomeV2ServiceData: ByteArray? = null,
-        val isTestBeacon: Boolean = false
-    )
-
-    fun selectTelemetryServiceData(
-        serviceDataByUuid: Map<String, ByteArray>,
-        allowTestBeacons: Boolean
-    ): SelectedTelemetryServiceData? {
-        if (serviceDataByUuid.isEmpty()) return null
-        val lowerMap = LinkedHashMap<String, ByteArray>(serviceDataByUuid.size)
-        for ((k, v) in serviceDataByUuid) {
-            lowerMap[k.lowercase(Locale.US)] = v
-        }
-        lowerMap.entries.firstOrNull { it.key.startsWith("0000fdcd") }?.let {
-            return SelectedTelemetryServiceData(qingpingServiceData = it.value, isTestBeacon = false)
-        }
-        lowerMap.entries.firstOrNull { it.key.startsWith("0000fcd2") }?.let {
-            return SelectedTelemetryServiceData(btHomeV2ServiceData = it.value, isTestBeacon = false)
-        }
-        if (allowTestBeacons) {
-            lowerMap.entries.firstOrNull { it.key.startsWith("0000a050") }?.let {
-                return SelectedTelemetryServiceData(qingpingServiceData = it.value, isTestBeacon = true)
-            }
-            lowerMap.entries.firstOrNull { it.key.startsWith("0000a051") }?.let {
-                return SelectedTelemetryServiceData(btHomeV2ServiceData = it.value, isTestBeacon = true)
-            }
-        }
-        return null
-    }
+    /** Xiaomi MiBeacon (`0xFE95`) product ID for the Qingping Air Monitor Lite (`CGDN1`). */
+    const val XIAOMI_MIBEACON_CGDN1_PRODUCT_ID = 0x0C3D
 
     /** Qingping proprietary 128-bit GATT service and characteristics for active keep-alive / RF-privacy modes. */
     const val QINGPING_GATT_SERVICE_UUID = "22210000-554a-4546-5542-46534450464d"
@@ -160,6 +155,7 @@ object QingpingBleParser {
 
     data class Fe95MiBeaconHeader(
         val frameCtrlHex: String,
+        val productId: Int,
         val productIdHex: String,
         val frameCounter: Int
     )
@@ -171,6 +167,7 @@ object QingpingBleParser {
         val cnt = fe95ServiceData[4].toInt() and 0xFF
         return Fe95MiBeaconHeader(
             frameCtrlHex = String.format(Locale.US, "0x%04X", ctrl),
+            productId = pid,
             productIdHex = String.format(Locale.US, "0x%04X", pid),
             frameCounter = cnt
         )

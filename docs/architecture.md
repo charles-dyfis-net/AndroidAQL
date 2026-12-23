@@ -13,7 +13,7 @@ For product behavior and feature requirements, see [`docs/requirements_spec.md`]
 Three architectural choices shape the codebase:
 
 - **100% local & cloud-free:** The manifest requests zero `INTERNET` or network-upload permissions and includes no cloud SDKs or Google Play Services dependencies (`LocationManager` and `SensorManager` are used directly).
-- **Minimal 3-dependency runtime:** Runtime libraries are limited to `androidx.appcompat`, `androidx.core:core-ktx`, and `com.google.android.material` (with R8 optimization enabled on release builds). There is no Compose, Fragment navigation, dependency-injection framework, or Coroutines/Flow runtime.
+- **Minimal 3-dependency runtime:** Runtime libraries are limited to `androidx.appcompat`, `androidx.core:core-ktx`, and `com.google.android.material` (with R8 optimization enabled on `release` and debug-signed non-debuggable `benchmark` builds; `BuildConfig` selects real-only, test-only, or dual BLE identifiers per build type). There is no Compose, Fragment navigation, dependency-injection framework, or Coroutines/Flow runtime.
 - **Pure-Kotlin domain core + thin Android shells:** Protocol decoding, state transitions, movement filtering, threshold alerts, binary ring math, daily histogram aggregation, and OOXML `.xlsx` serialization live in plain-Kotlin/JVM classes under `ble/`, `engine/`, `AqlRingBufferStore`, `DailySummaryEngine`, `export/`, and pure protocol/policy helpers in `service/` and `ui/`, while `MetadataDatabase` wraps Android `SQLiteOpenHelper` and `MainActivity` / `AqlCollectorService` act as thin OS lifecycle shells.
 
 ---

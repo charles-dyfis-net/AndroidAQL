@@ -200,7 +200,15 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     buildTypes {
+        debug {
+            buildConfigField("boolean", "ACCEPT_REAL_BLE_BEACONS", "true")
+            buildConfigField("boolean", "ACCEPT_TEST_BLE_BEACONS", "true")
+        }
         release {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
@@ -208,6 +216,19 @@ android {
             optimization {
                 enable = true
             }
+            buildConfigField("boolean", "ACCEPT_REAL_BLE_BEACONS", "true")
+            buildConfigField("boolean", "ACCEPT_TEST_BLE_BEACONS", "false")
+        }
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            isDebuggable = false
+            optimization {
+                enable = true
+            }
+            buildConfigField("boolean", "ACCEPT_REAL_BLE_BEACONS", "false")
+            buildConfigField("boolean", "ACCEPT_TEST_BLE_BEACONS", "true")
         }
     }
     compileOptions {
