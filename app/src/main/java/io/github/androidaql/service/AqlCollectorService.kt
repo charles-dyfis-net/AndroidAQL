@@ -542,6 +542,7 @@ class AqlCollectorService : Service() {
             if (maybeSleepForAbsentCompanion(nowMs)) {
                 return
             }
+            bleScanController.flushPendingBatchIfStale(nowMs)
             bleScanController.syncBleScanModeIfNeeded()
             movementCollector.syncGpsRequestParamsIfNeeded()
             movementCollector.syncStepSensorBatchLatencyIfNeeded()
@@ -2442,11 +2443,23 @@ class AqlCollectorService : Service() {
             isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
         )
 
+        fun shouldFlushPendingBatchResults(
+            isScanning: Boolean,
+            activeReportDelayMs: Long,
+            msSinceAnyResult: Long,
+            msSinceLastFlush: Long
+        ): Boolean = BleScanController.shouldFlushPendingBatchResults(
+            isScanning = isScanning,
+            activeReportDelayMs = activeReportDelayMs,
+            msSinceAnyResult = msSinceAnyResult,
+            msSinceLastFlush = msSinceLastFlush
+        )
+
         fun reconstructBatchPacketWallTimeMs(
             batchReceivedWallMs: Long,
             nowElapsedNanos: Long,
             resultTimestampNanos: Long,
-            maxAgeMs: Long = 60_000L
+            maxAgeMs: Long = BleScanController.DEFAULT_BATCH_PACKET_MAX_AGE_MS
         ): Long = BleScanController.reconstructBatchPacketWallTimeMs(
             batchReceivedWallMs = batchReceivedWallMs,
             nowElapsedNanos = nowElapsedNanos,
@@ -2459,13 +2472,15 @@ class AqlCollectorService : Service() {
             strictFdcdFilterEnabled: Boolean,
             collectorState: ExcursionStateMachine.CollectorState,
             msSinceStart: Long,
-            msSinceAnyResult: Long
+            msSinceAnyResult: Long,
+            activeReportDelayMs: Long = 0L
         ): String? = BleScanController.shouldRestartBleScan(
             isScanning = isScanning,
             strictFdcdFilterEnabled = strictFdcdFilterEnabled,
             collectorState = collectorState,
             msSinceStart = msSinceStart,
-            msSinceAnyResult = msSinceAnyResult
+            msSinceAnyResult = msSinceAnyResult,
+            activeReportDelayMs = activeReportDelayMs
         )
 
         fun buildResumeNotificationCopy(reason: String): Pair<String, String> =

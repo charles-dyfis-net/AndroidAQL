@@ -89,6 +89,7 @@ internal class BleScanController(
 
     @Volatile
     private var lastAnyScanResultMs: Long = 0L
+    private var lastBatchFlushMs: Long = 0L
 
     var strictFdcdFilterEnabled: Boolean = true
         private set
@@ -252,7 +253,8 @@ internal class BleScanController(
             strictFdcdFilterEnabled = strictFdcdFilterEnabled,
             collectorState = callbacks.stateMachine.currentState,
             msSinceStart = sinceStart,
-            msSinceAnyResult = sinceResult
+            msSinceAnyResult = sinceResult,
+            activeReportDelayMs = activeScanReportDelayMs
         ) ?: return
 
         callbacks.hwLogger.logEvent(
@@ -266,6 +268,38 @@ internal class BleScanController(
         )
         stopBleScan()
         startBleScan()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun flushPendingBatchIfStale(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val msSinceResult = nowMs - lastAnyScanResultMs
+        val msSinceFlush = nowMs - lastBatchFlushMs
+        if (!shouldFlushPendingBatchResults(
+                isScanning = isScanning,
+                activeReportDelayMs = activeScanReportDelayMs,
+                msSinceAnyResult = msSinceResult,
+                msSinceLastFlush = msSinceFlush
+            )
+        ) {
+            return false
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        lastBatchFlushMs = nowMs
+        val flushed = runCatching { bleScanner?.flushPendingScanResults(bleScanCallback) }.isSuccess
+        callbacks.hwLogger.logEvent(
+            "BLE_BATCH_STALE_FLUSH",
+            mapOf(
+                "flushed" to flushed,
+                "report_delay_ms" to activeScanReportDelayMs,
+                "ms_since_any_result" to msSinceResult,
+                "ms_since_last_flush" to msSinceFlush
+            )
+        )
+        return flushed
     }
 
     @SuppressLint("MissingPermission")
@@ -307,6 +341,7 @@ internal class BleScanController(
             activeScanReportDelayMs = desiredReportDelayMs
             lastScanStartMs = System.currentTimeMillis()
             lastAnyScanResultMs = lastScanStartMs
+            lastBatchFlushMs = lastScanStartMs
             callbacks.hwLogger.logEvent(
                 "BLE_SCAN_STARTED",
                 mapOf(
@@ -323,11 +358,13 @@ internal class BleScanController(
             isScanning = false
             activeScanMode = -1
             activeScanReportDelayMs = 0L
+            lastBatchFlushMs = 0L
             callbacks.hwLogger.logEvent("BLE_SCAN_SECURITY_ERROR", mapOf("error" to se.message))
         } catch (e: Exception) {
             isScanning = false
             activeScanMode = -1
             activeScanReportDelayMs = 0L
+            lastBatchFlushMs = 0L
             callbacks.hwLogger.logEvent("BLE_SCAN_ERROR", mapOf("error" to e.message))
         }
     }
@@ -349,6 +386,7 @@ internal class BleScanController(
             isScanning = false
             activeScanMode = -1
             activeScanReportDelayMs = 0L
+            lastBatchFlushMs = 0L
         }
     }
 
@@ -391,6 +429,7 @@ internal class BleScanController(
             isScanning = false
             activeScanMode = -1
             activeScanReportDelayMs = 0L
+            lastBatchFlushMs = 0L
             callbacks.hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
             // SCAN_FAILED_ALREADY_STARTED = 1: unconditionally clear any stale registration before retrying
             mainHandler.postDelayed({
@@ -644,11 +683,28 @@ internal class BleScanController(
             return if (eligible) AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS else 0L
         }
 
+        const val DEFAULT_BATCH_PACKET_MAX_AGE_MS = 600_000L
+        const val BATCH_STALE_FLUSH_THRESHOLD_MS = 45_000L
+        const val BATCH_FLUSH_MIN_INTERVAL_MS = 30_000L
+        const val BATCHED_NO_RESULTS_RESTART_MS = 180_000L
+        const val BATCHED_NO_RESULTS_MIN_RUN_MS = 240_000L
+
+        fun shouldFlushPendingBatchResults(
+            isScanning: Boolean,
+            activeReportDelayMs: Long,
+            msSinceAnyResult: Long,
+            msSinceLastFlush: Long
+        ): Boolean =
+            isScanning &&
+                activeReportDelayMs > 0L &&
+                msSinceAnyResult >= BATCH_STALE_FLUSH_THRESHOLD_MS &&
+                msSinceLastFlush >= BATCH_FLUSH_MIN_INTERVAL_MS
+
         fun reconstructBatchPacketWallTimeMs(
             batchReceivedWallMs: Long,
             nowElapsedNanos: Long,
             resultTimestampNanos: Long,
-            maxAgeMs: Long = 60_000L
+            maxAgeMs: Long = DEFAULT_BATCH_PACKET_MAX_AGE_MS
         ): Long {
             val ageMs = ((nowElapsedNanos - resultTimestampNanos) / 1_000_000L).coerceIn(0L, maxAgeMs)
             return batchReceivedWallMs - ageMs
@@ -659,7 +715,8 @@ internal class BleScanController(
             strictFdcdFilterEnabled: Boolean,
             collectorState: ExcursionStateMachine.CollectorState,
             msSinceStart: Long,
-            msSinceAnyResult: Long
+            msSinceAnyResult: Long,
+            activeReportDelayMs: Long = 0L
         ): String? {
             if (!isScanning) return null
             if (!strictFdcdFilterEnabled && msSinceStart >= 4 * 60_000L) {
@@ -668,7 +725,9 @@ internal class BleScanController(
             if (strictFdcdFilterEnabled && collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) {
                 return if (msSinceStart >= AqlCollectorService.IDLE_HARDWARE_SCAN_REFRESH_MS) "idle_refresh" else null
             }
-            if (msSinceAnyResult >= 60_000L && msSinceStart >= 120_000L) {
+            val noResultsThresholdMs = if (activeReportDelayMs > 0L) BATCHED_NO_RESULTS_RESTART_MS else 60_000L
+            val minRunMs = if (activeReportDelayMs > 0L) BATCHED_NO_RESULTS_MIN_RUN_MS else 120_000L
+            if (msSinceAnyResult >= noResultsThresholdMs && msSinceStart >= minRunMs) {
                 return "no_results"
             }
             return null

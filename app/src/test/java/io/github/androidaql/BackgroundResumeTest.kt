@@ -676,6 +676,38 @@ class BackgroundResumeTest {
                 msSinceAnyResult = 59_000L
             )
         )
+        // Batched scans tolerate Deep Doze alarm deferrals up to 180s before restarting.
+        assertNull(
+            AqlCollectorService.shouldRestartBleScan(
+                isScanning = true,
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                msSinceStart = 240_000L,
+                msSinceAnyResult = 60_000L,
+                activeReportDelayMs = 10_000L
+            )
+        )
+        assertNull(
+            AqlCollectorService.shouldRestartBleScan(
+                isScanning = true,
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                msSinceStart = 240_000L,
+                msSinceAnyResult = 179_000L,
+                activeReportDelayMs = 10_000L
+            )
+        )
+        assertEquals(
+            "no_results",
+            AqlCollectorService.shouldRestartBleScan(
+                isScanning = true,
+                strictFdcdFilterEnabled = true,
+                collectorState = CollectorState.STATIONARY_KNOWN_AP,
+                msSinceStart = 240_000L,
+                msSinceAnyResult = 180_000L,
+                activeReportDelayMs = 10_000L
+            )
+        )
     }
 
     @Test
@@ -1340,7 +1372,8 @@ class BackgroundResumeTest {
                 resultTimestampNanos = 43_000_000_000L
             )
         )
-        // Clamps future timestamps to batchReceivedWallMs and stale > 60s timestamps to -60s
+        // Clamps future timestamps to batchReceivedWallMs, preserves 3m Deep Doze deferrals,
+        // and clamps stale > 10m timestamps to -600s.
         assertEquals(
             1_000_000L,
             AqlCollectorService.reconstructBatchPacketWallTimeMs(
@@ -1350,11 +1383,61 @@ class BackgroundResumeTest {
             )
         )
         assertEquals(
-            940_000L,
+            820_000L,
             AqlCollectorService.reconstructBatchPacketWallTimeMs(
                 batchReceivedWallMs = 1_000_000L,
-                nowElapsedNanos = 120_000_000_000L,
-                resultTimestampNanos = 10_000_000_000L
+                nowElapsedNanos = 200_000_000_000L,
+                resultTimestampNanos = 20_000_000_000L
+            )
+        )
+        assertEquals(
+            400_000L,
+            AqlCollectorService.reconstructBatchPacketWallTimeMs(
+                batchReceivedWallMs = 1_000_000L,
+                nowElapsedNanos = 720_000_000_000L,
+                resultTimestampNanos = 20_000_000_000L
+            )
+        )
+
+        // Non-destructive stale-batch flushing gates on active batching, staleness, and rate limit.
+        assertFalse(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 0L,
+                msSinceAnyResult = 60_000L,
+                msSinceLastFlush = 60_000L
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = false,
+                activeReportDelayMs = 10_000L,
+                msSinceAnyResult = 60_000L,
+                msSinceLastFlush = 60_000L
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 10_000L,
+                msSinceAnyResult = 44_999L,
+                msSinceLastFlush = 60_000L
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 10_000L,
+                msSinceAnyResult = 45_000L,
+                msSinceLastFlush = 29_999L
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 10_000L,
+                msSinceAnyResult = 45_000L,
+                msSinceLastFlush = 30_000L
             )
         )
     }
