@@ -1,6 +1,9 @@
+v0.6.2:
+• Cut background battery drain by fixing Deep Doze BLE batching and redundant scan restarts.
+• Narrowed MiBeacon matching to CGDN1 monitors.
 v0.6.1:
 • Backups now skip exports and logs; privacy wording clarified.
 v0.6.0:
 • New History view and rolling averages in the ongoing notification.
-• Battery & efficiency improvements: offloaded BLE scan batching, Battery Scan Profile option, deferred ring-buffer writes, batched trip step/GNSS updates, watchdog backoff, and hot-path caching.
-• Enabled R8 shrinking/obfuscation, updated dependencies, and internal refactors across the UI and service layers.
+• Battery & efficiency pass: offloaded BLE batching, Battery Scan Profile, deferred writes, and batched trip updates.
+• Enabled R8 shrinking and internal refactors.
