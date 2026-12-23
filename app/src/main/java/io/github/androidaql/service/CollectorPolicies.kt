@@ -67,6 +67,15 @@ internal object CollectorPolicies {
 
     fun shouldAllowCompanionAutoWake(isUserStopped: Boolean): Boolean = !isUserStopped
 
+    fun shouldApplyCompanionWakeBoost(
+        wasSleepingForAbsentCompanion: Boolean,
+        isBleScanning: Boolean,
+        collectorState: ExcursionStateMachine.CollectorState
+    ): Boolean =
+        wasSleepingForAbsentCompanion ||
+            !isBleScanning ||
+            collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE
+
     fun shouldResumePersistedDemoStream(
         isDemoDataEnabled: Boolean,
         isDemoStreamPersisted: Boolean,

@@ -915,7 +915,14 @@ class AqlCollectorService : Service() {
             }
         }
         if (startReason == "companion_device_appeared" || startReason == "companion_presence_event") {
-            lastCompanionAppearedMs = nowMs
+            if (shouldApplyCompanionWakeBoost(
+                    wasSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+                    isBleScanning = bleScanController.isScanning,
+                    collectorState = stateMachine.currentState
+                )
+            ) {
+                lastCompanionAppearedMs = nowMs
+            }
             companionDisappearedAtMs = null
         }
         hwLogger.logEvent(
@@ -1182,19 +1189,40 @@ class AqlCollectorService : Service() {
 
     private fun onCompanionPresenceChanged(appeared: Boolean, reason: String) {
         val nowMs = System.currentTimeMillis()
+        val applyWakeBoost = if (appeared) {
+            shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+                isBleScanning = bleScanController.isScanning,
+                collectorState = stateMachine.currentState
+            )
+        } else {
+            false
+        }
+        val eventMap = LinkedHashMap<String, Any?>(3)
+        eventMap["reason"] = reason
+        eventMap["state"] = stateMachine.currentState.name
+        if (appeared) {
+            eventMap["wake_boost_applied"] = applyWakeBoost
+        }
         hwLogger.logEvent(
             if (appeared) "COMPANION_DEVICE_APPEARED" else "COMPANION_DEVICE_DISAPPEARED",
-            mapOf("reason" to reason, "state" to stateMachine.currentState.name)
+            eventMap
         )
         if (appeared) {
-            lastCompanionAppearedMs = nowMs
+            if (applyWakeBoost) {
+                lastCompanionAppearedMs = nowMs
+            }
             companionDisappearedAtMs = null
             isSleepingForAbsentCompanion = false
             cancelResumeRequiredNotification(this)
             ensureWatchdogScheduled()
             if (hasBluetoothScanPermission(this)) {
-                startBleScan()
-                bleScanController.syncBleScanModeIfNeeded()
+                if (!bleScanController.isScanning) {
+                    startBleScan()
+                }
+                if (applyWakeBoost) {
+                    bleScanController.syncBleScanModeIfNeeded()
+                }
             }
         } else {
             companionDisappearedAtMs = nowMs
@@ -2142,6 +2170,16 @@ class AqlCollectorService : Service() {
             hasActiveGattOrOta = hasActiveGattOrOta,
             isRecentCompanionWake = isRecentCompanionWake,
             isPendingPostUnbindTransition = isPendingPostUnbindTransition
+        )
+
+        fun shouldApplyCompanionWakeBoost(
+            wasSleepingForAbsentCompanion: Boolean,
+            isBleScanning: Boolean,
+            collectorState: ExcursionStateMachine.CollectorState
+        ): Boolean = CollectorPolicies.shouldApplyCompanionWakeBoost(
+            wasSleepingForAbsentCompanion = wasSleepingForAbsentCompanion,
+            isBleScanning = isBleScanning,
+            collectorState = collectorState
         )
 
         fun shouldPersistOngoingExcursionEnd(

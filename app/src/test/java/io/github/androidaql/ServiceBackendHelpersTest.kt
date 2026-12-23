@@ -444,4 +444,50 @@ class ServiceBackendHelpersTest {
         assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_AND_TEST, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, null))
         assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.TEST_ONLY, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, cgdn1Header))
     }
+
+    @Test
+    fun shouldApplyCompanionWakeBoostOnlyTriggersOnColdOrIdleWakes() {
+        assertTrue(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = true,
+                isBleScanning = true,
+                collectorState = ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = false,
+                isBleScanning = false,
+                collectorState = ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = false,
+                isBleScanning = true,
+                collectorState = ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = false,
+                isBleScanning = true,
+                collectorState = ExcursionStateMachine.CollectorState.STATIONARY_KNOWN_AP
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = false,
+                isBleScanning = true,
+                collectorState = ExcursionStateMachine.CollectorState.FIELD_EXCURSION_ACTIVE
+            )
+        )
+        assertFalse(
+            AqlCollectorService.shouldApplyCompanionWakeBoost(
+                wasSleepingForAbsentCompanion = false,
+                isBleScanning = true,
+                collectorState = ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED
+            )
+        )
+    }
 }
