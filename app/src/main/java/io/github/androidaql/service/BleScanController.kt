@@ -458,11 +458,10 @@ internal class BleScanController(
             val fe95Bytes = extractMiBeaconServiceData(identifierMode) { uuid ->
                 record.getServiceData(parcelUuidFor(uuid))
             }
-            val hasFe95ServiceData = fe95Bytes != null
             val fe95Header = QingpingBleParser.parseFe95Header(fe95Bytes)
-            val isQingpingNamed = hasFe95ServiceData || matchesMonitorDeviceName(identifierMode, devName)
+            val isQingpingNamed = isMatchingNonFdcdMonitor(identifierMode, devName, fe95Header)
 
-            if (fe95Header != null) {
+            if (fe95Header != null && isQingpingNamed) {
                 val prevCnt = lastFe95FrameCntByMac[mac]
                 lastFe95FrameCntByMac[mac] = fe95Header.frameCounter
                 if (isFe95FrameCounterReset(prevCnt, fe95Header.frameCounter)) {
@@ -769,6 +768,15 @@ internal class BleScanController(
                 return true
             }
             return false
+        }
+
+        internal fun isMatchingNonFdcdMonitor(
+            mode: BleIdentifierMode,
+            deviceName: String,
+            miBeaconHeader: QingpingBleParser.Fe95MiBeaconHeader?
+        ): Boolean {
+            val isCgdn1MiBeacon = miBeaconHeader?.productId == QingpingBleParser.XIAOMI_MIBEACON_CGDN1_PRODUCT_ID
+            return isCgdn1MiBeacon || matchesMonitorDeviceName(mode, deviceName)
         }
     }
 }

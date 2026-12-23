@@ -1,5 +1,6 @@
 package io.github.androidaql
 
+import io.github.androidaql.ble.BleIdentifierMode
 import io.github.androidaql.ble.QingpingBleParser
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.service.AqlCollectorService
@@ -396,5 +397,51 @@ class ServiceBackendHelpersTest {
                 isUserStopping = true
             )
         )
+    }
+
+    @Test
+    fun parseFe95HeaderAndNonFdcdMonitorMatchingIgnoreUnrelatedXiaomiDevices() {
+        val cgdn1Fe95 = QingpingBleParser.fromHexString("30 58 3D 0C 43 BC AB 12 34 2D 58 1D BA AB")
+        val cgdn1Header = QingpingBleParser.parseFe95Header(cgdn1Fe95)
+        assertNotNull(cgdn1Header)
+        assertEquals("0x5830", cgdn1Header!!.frameCtrlHex)
+        assertEquals(0x0C3D, cgdn1Header.productId)
+        assertEquals("0x0C3D", cgdn1Header.productIdHex)
+        assertEquals(0x43, cgdn1Header.frameCounter)
+
+        val unrelatedHeader = QingpingBleParser.Fe95MiBeaconHeader(
+            frameCtrlHex = "0x5830",
+            productId = 0x055B,
+            productIdHex = "0x055B",
+            frameCounter = 12
+        )
+        val unknownCgdn1RevHeader = QingpingBleParser.Fe95MiBeaconHeader(
+            frameCtrlHex = "0x5830",
+            productId = 0x0C3E,
+            productIdHex = "0x0C3E",
+            frameCounter = 1
+        )
+
+        // Unrelated Xiaomi MiBeacon (e.g. LYWSD03MMC) is rejected in every mode.
+        for (mode in BleIdentifierMode.entries) {
+            assertFalse(BleScanController.isMatchingNonFdcdMonitor(mode, "", unrelatedHeader))
+            assertFalse(BleScanController.isMatchingNonFdcdMonitor(mode, "LYWSD03MMC", unrelatedHeader))
+        }
+
+        // Accepted CGDN1 MiBeacon PID (0x0C3D) matches even without a local name.
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_ONLY, "", cgdn1Header))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.TEST_ONLY, "", cgdn1Header))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_AND_TEST, "", cgdn1Header))
+
+        // Unseen CGDN1 revisions still match when their advertised name identifies Qingping.
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_ONLY, "Qingping Air Monitor Lite", unknownCgdn1RevHeader))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_AND_TEST, "Qingping Air Monitor Lite", unknownCgdn1RevHeader))
+        assertFalse(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.TEST_ONLY, "Qingping Air Monitor Lite", unknownCgdn1RevHeader))
+
+        // Test monitor alias matches only in TEST_ONLY / REAL_AND_TEST modes.
+        assertFalse(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_ONLY, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, null))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.TEST_ONLY, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, null))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.REAL_AND_TEST, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, null))
+        assertTrue(BleScanController.isMatchingNonFdcdMonitor(BleIdentifierMode.TEST_ONLY, QingpingBleParser.TEST_MONITOR_DEVICE_NAME, cgdn1Header))
     }
 }
