@@ -55,20 +55,25 @@ In the common case, you only need the **Day-to-Day** lanes—they invoke asset c
 
 3. **Build and upload a release `.aab` (and ProGuard/R8 mapping) to a Play track:**
 
+   For tagged releases, prefer deploying to `internal` first (so the odd exact-tag `versionCode`, `.aab`, `mapping.txt`, and `default.txt` changelog are uploaded once), then promoting upward through `alpha` → `beta` → `production`:
+
    ```bash
    # Default track is "internal"; metadata/images are skipped unless upload_metadata:true
    nix develop --command fastlane android deploy track:internal
-   nix develop --command fastlane android deploy track:alpha upload_metadata:true
+   nix develop --command fastlane android deploy track:internal upload_metadata:true
    ```
 
 4. **Promote an existing release between Play tracks without rebuilding:**
 
    ```bash
    nix develop --command fastlane android promote from:internal to:alpha
-   nix develop --command fastlane android promote from:alpha to:production rollout:0.25
+   nix develop --command fastlane android promote from:alpha to:beta
+   nix develop --command fastlane android promote from:beta to:production rollout:0.25
    ```
 
-To attach release notes for a build, add `fastlane/metadata/android/en-US/changelogs/default.txt` (or `<versionCode>.txt`).
+   Fastlane `promote` copies the release (including its `versionCode` and release notes) to the destination track without modifying or deactivating the source track, keeping lower tester tracks aligned.
+
+To attach release notes for a build, update `fastlane/metadata/android/en-US/changelogs/default.txt` (or `<versionCode>.txt`) — strictly ≤ 500 characters/bytes per Google Play's limit. **Update and commit `default.txt` before creating the `vX.Y.Z` tag**, because `fastlane android deploy` uploads `default.txt` by default (even when `upload_metadata` is omitted/false) and enforces a clean working tree on an exact tag for `alpha`/`beta`/`production`.
 
 ### Explicit / Standalone Lanes
 
@@ -92,10 +97,10 @@ To attach release notes for a build, add `fastlane/metadata/android/en-US/change
 
 ### Track Policy & Tag Guardrail
 
-* **`internal` (default):** Used for snapshot (`tag+<commits>`) builds (even `versionCode`, low bit `0`).
+* **`internal` (default):** Accepts untagged snapshot (`tag+<commits>`) builds (even `versionCode`, low bit `0`), and is also the preferred initial upload target for clean exact-tag releases before promoting upward so `internal`, `alpha`, and `beta` stay aligned.
 * **`alpha` (and `beta` / `production`):** Reserved for clean exact-tag builds (odd `versionCode`, low bit `1`, `versionName` with no `+<commits>` or `-dirty` suffix).
 * **`deploy`** checks for a clean working tree on an exact git tag before invoking GPG or Gradle when targeting `alpha`, `beta`, or `production` (`skip_tag_check:true` overrides for pre-built tagged `.aab` uploads).
-* **`promote`** moves an already-uploaded artifact between tracks without rebuilding (recommended when advancing an identical build from `internal` → `alpha` → `production`) and refuses to promote an even (untagged/dirty) `versionCode` into `alpha`/`beta`/`production` unless `skip_tag_check:true` is passed (e.g., for legacy pre-tag-bit builds).
+* **`promote`** copies an already-uploaded release between tracks without rebuilding or deactivating the source track (recommended when advancing an identical exact-tag build from `internal` → `alpha` → `beta` → `production`) and refuses to promote an even (untagged/dirty) `versionCode` into `alpha`/`beta`/`production` unless `skip_tag_check:true` is passed (e.g., for legacy pre-tag-bit builds).
 * **`validate_metadata` / `upload_metadata`** automatically probe `production`, `beta`, `alpha`, `internal` via `google_play_track_version_codes` and select the latest `version_code` on the first populated track—no manual `track:` or `version_code:` required (though both can still be passed explicitly).
 
 ### Screenshots & Play Store Assets

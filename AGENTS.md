@@ -7,7 +7,10 @@
 | Area / Task | Document |
 | :--- | :--- |
 | High-level package map, runtime data flow & manifest/permission boundaries | `docs/architecture.md` |
-| `ui/` & `service/` module maps, coding patterns & hot-path guardrails | `docs/implementation_guidelines.md` |
+| Runtime stack principles & modularization patterns | `docs/implementation/patterns.md` |
+| `ui/` module map & UI performance guardrails | `docs/implementation/ui.md` |
+| `service/` module map & service/BLE guardrails | `docs/implementation/service.md` |
+| Real-hardware battery & `.aqlring` coverage benchmarking | `docs/implementation/battery_benchmarking.md` |
 | Product requirements, state machine, data model, alerts & UI workflows | `docs/requirements_spec.md` |
 | `.aqlring` binary ring buffer & `AQLP` pinned trip payload layout | `docs/binary_storage_format.md` |
 | 4-sheet OOXML `.xlsx` export/import schema | `docs/xlsx_export_schema.md` |

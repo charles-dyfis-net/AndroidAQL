@@ -2,7 +2,7 @@
 
 Product requirements, behavioral state rules, data model, UI/UX workflows, and privacy contracts for **`AirSlice: CO2 & PM2.5 Air Log`** (`net.dyfis.androidaql`).
 
-For the codebase package layout, runtime boundaries, and manifest configuration, see [`docs/architecture.md`](architecture.md); for module-level refactoring patterns and performance guardrails, see [`docs/implementation_guidelines.md`](implementation_guidelines.md).
+For the codebase package layout, runtime boundaries, and manifest configuration, see [`docs/architecture.md`](architecture.md); for module-level refactoring patterns and performance/benchmarking guardrails, see [`docs/implementation/patterns.md`](implementation/patterns.md).
 
 ---
 
@@ -353,7 +353,7 @@ flowchart TD
 ## 9. Documentation Deliverables
 Alongside the application code, the repository maintains:
 1. [`docs/architecture.md`](architecture.md) — High-level 7-package architecture, runtime data flow, and Android process/permission boundaries.
-2. [`docs/implementation_guidelines.md`](implementation_guidelines.md) — UI/Service collaborator maps, refactoring patterns, and hot-path allocation/battery guardrails.
+2. [`docs/implementation/`](implementation/patterns.md) — Focused implementation guides: [`patterns.md`](implementation/patterns.md), [`ui.md`](implementation/ui.md), [`service.md`](implementation/service.md), and [`battery_benchmarking.md`](implementation/battery_benchmarking.md).
 3. [`docs/binary_storage_format.md`](binary_storage_format.md) — Byte-level specification of `.aqlring` files (`AQLRING1`) and pinned trip blobs (`AQLP`).
 4. [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) — Contract for 4-sheet `.xlsx` trip export/import workbooks (`Trip`, `Segments`, `Notes`, `Samples`).
 5. [`docs/hardware_observations.md`](hardware_observations.md) — Empirical `CGDN1` hardware, timer, and GATT protocol reference.

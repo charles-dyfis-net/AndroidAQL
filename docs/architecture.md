@@ -2,7 +2,7 @@
 
 High-level overview of how **`AirSlice: CO2 & PM2.5 Air Log`** (`net.dyfis.androidaql` / `io.github.androidaql`) is organized in code.
 
-For product behavior and feature requirements, see [`docs/requirements_spec.md`](requirements_spec.md); for coding conventions, module maps, and hot-path performance guardrails, see [`docs/implementation_guidelines.md`](implementation_guidelines.md).
+For product behavior and feature requirements, see [`docs/requirements_spec.md`](requirements_spec.md); for coding conventions, module maps, and performance/benchmarking guardrails, see [`docs/implementation/`](implementation/patterns.md) ([`patterns.md`](implementation/patterns.md), [`ui.md`](implementation/ui.md), [`service.md`](implementation/service.md), [`battery_benchmarking.md`](implementation/battery_benchmarking.md)).
 
 ---
 
@@ -88,7 +88,10 @@ All application code resides under `app/src/main/java/io/github/androidaql/`:
 | Document | Scope |
 | :--- | :--- |
 | [`docs/requirements_spec.md`](requirements_spec.md) | Product requirements, state machine rules, filtering math, and UI workflows |
-| [`docs/implementation_guidelines.md`](implementation_guidelines.md) | Refactoring patterns, collaborator module maps, and UI/Service performance guardrails |
+| [`docs/implementation/patterns.md`](implementation/patterns.md) | Runtime stack principles and app-wide modularization patterns |
+| [`docs/implementation/ui.md`](implementation/ui.md) | `ui/` collaborator map and UI performance/correctness guardrails |
+| [`docs/implementation/service.md`](implementation/service.md) | `service/` collaborator map and service/BLE battery guardrails |
+| [`docs/implementation/battery_benchmarking.md`](implementation/battery_benchmarking.md) | Real-hardware battery and `.aqlring` slot-coverage benchmarking playbook |
 | [`docs/binary_storage_format.md`](binary_storage_format.md) | Byte-level layout of `.aqlring` binary ring buffers and `AQLP` pinned blobs |
 | [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) | Contract for 4-sheet OOXML `.xlsx` trip exports and imports |
 | [`docs/hardware_observations.md`](hardware_observations.md) | `CGDN1` radio, BLE advertisement, and GATT protocol observations |
