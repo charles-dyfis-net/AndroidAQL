@@ -373,7 +373,7 @@ Built for **Android 13+ (`minSdk = 33`, `compileSdk = 37`, `targetSdk = 37`)** u
 3. **Foreground Service Type Policy:**
    * `AqlCollectorService` requests `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE | FOREGROUND_SERVICE_TYPE_LOCATION` upfront when location permission + start-reason policy permits (so Android 14+ allows background Wi-Fi/GPS transitions later), falling back cleanly to `CONNECTED_DEVICE` alone otherwise.
 4. **Battery Scan Profiles & Explicit Stop Controls:**
-   * **Scanning on Battery** offers **`Battery Saver`**, **`Balanced`** *(default)*, and **`Max Samples`**, pairing `SCAN_MODE_*` tuning with hardware-offloaded BLE batching when backgrounded on battery, while switching to low-latency continuous capture when plugged in or viewing live UI. Users can stop monitoring anytime via **`Stop & Exit AirSlice`** or the notification **`Stop`** action.
+   * **Scanning on Battery** offers **`Battery Saver`**, **`Balanced`** *(default)*, and **`Max Samples`**, pairing `SCAN_MODE_*` tuning with hardware-offloaded BLE batching when backgrounded on battery (`10 s` in `Balanced` and during active GPS trips, extended to `60 s` in `Battery Saver` when GPS is inactive), while switching to low-latency continuous capture when plugged in or viewing live UI. Users can stop monitoring anytime via **`Stop & Exit AirSlice`** or the notification **`Stop`** action.
 5. **Two-Mode BLE Collection Strategy (`BleCollectionMode`):**
 
    | Mode (`BleCollectionMode`) | Behavior | Primary Use Case |

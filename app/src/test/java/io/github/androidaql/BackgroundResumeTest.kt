@@ -1322,7 +1322,8 @@ class BackgroundResumeTest {
             batteryScanProfile: AqlCollectorService.BatteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED,
             hasBoundUiClients: Boolean = false,
             msSinceLastUiUnbind: Long = 20_000L,
-            isConfirmedPassiveBroadcast: Boolean = true
+            isConfirmedPassiveBroadcast: Boolean = true,
+            isLocationActive: Boolean = false
         ): Long = AqlCollectorService.chooseBleScanReportDelayMs(
             isOffloadedBatchingSupported = isOffloadedBatchingSupported,
             strictFdcdFilterEnabled = strictFdcdFilterEnabled,
@@ -1334,19 +1335,38 @@ class BackgroundResumeTest {
             batteryScanProfile = batteryScanProfile,
             hasBoundUiClients = hasBoundUiClients,
             msSinceLastUiUnbind = msSinceLastUiUnbind,
-            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
+            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast,
+            isLocationActive = isLocationActive
         )
 
-        // Enabled for both BALANCED and BATTERY_SAVER when backgrounded & passive
+        // BALANCED stays at 10s regardless of location state; BATTERY_SAVER uses 60s when GPS is off
+        // and falls back to 10s when active GPS is already waking the AP.
         assertEquals(
             AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS,
-            delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED)
+            delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED, isLocationActive = false)
+        )
+        assertEquals(
+            AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS,
+            delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.BALANCED, isLocationActive = true)
+        )
+        assertEquals(
+            AqlCollectorService.BATTERY_SAVER_BLE_BATCH_REPORT_DELAY_MS,
+            delayFor(batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER, isLocationActive = false)
+        )
+        assertEquals(
+            AqlCollectorService.BATTERY_SAVER_BLE_BATCH_REPORT_DELAY_MS,
+            delayFor(
+                collectorState = CollectorState.FIELD_EXCURSION_ACTIVE,
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+                isLocationActive = false
+            )
         )
         assertEquals(
             AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS,
             delayFor(
                 collectorState = CollectorState.FIELD_EXCURSION_ACTIVE,
-                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER
+                batteryScanProfile = AqlCollectorService.BatteryScanProfile.BATTERY_SAVER,
+                isLocationActive = true
             )
         )
 
@@ -1439,6 +1459,38 @@ class BackgroundResumeTest {
                 msSinceAnyResult = 45_000L,
                 msSinceLastFlush = 30_000L
             )
+        )
+        // Stale-batch flush threshold scales with longer Battery Saver report delay (60s -> 90s).
+        assertFalse(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 60_000L,
+                msSinceAnyResult = 89_999L,
+                msSinceLastFlush = 60_000L
+            )
+        )
+        assertTrue(
+            AqlCollectorService.shouldFlushPendingBatchResults(
+                isScanning = true,
+                activeReportDelayMs = 60_000L,
+                msSinceAnyResult = 90_000L,
+                msSinceLastFlush = 60_000L
+            )
+        )
+        // BLE freshness grace prevents a 60s Battery Saver batch window from flapping to IDLE_OUT_OF_RANGE.
+        val sm = ExcursionStateMachine(gpsPauseTimeoutSec = 90L)
+        sm.onBleAdvertisement(
+            timestampEpochSec = 100L,
+            connectedKnownPlaceId = 1,
+            hasConfiguredKnownPlaces = true
+        )
+        assertEquals(
+            CollectorState.STATIONARY_KNOWN_AP,
+            sm.onTimerTick(220L, bleFreshnessGraceSec = 60L).currentState
+        )
+        assertEquals(
+            CollectorState.IDLE_OUT_OF_RANGE,
+            sm.onTimerTick(251L, bleFreshnessGraceSec = 60L).currentState
         )
     }
 

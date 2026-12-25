@@ -153,18 +153,23 @@ class ExcursionStateMachine(
     }
 
     @Synchronized
-    fun onTimerTick(timestampEpochSec: Long): TransitionOutput {
-        return evaluate(timestampEpochSec)
+    fun onTimerTick(
+        timestampEpochSec: Long,
+        bleFreshnessGraceSec: Long = 0L
+    ): TransitionOutput {
+        return evaluate(timestampEpochSec, bleFreshnessGraceSec = bleFreshnessGraceSec)
     }
 
     private fun evaluate(
         nowEpochSec: Long,
         forceClose: Boolean = false,
-        previousKnownPlaceId: Int = currentKnownPlaceId
+        previousKnownPlaceId: Int = currentKnownPlaceId,
+        bleFreshnessGraceSec: Long = 0L
     ): TransitionOutput {
         val prev = currentState
         val bleAgeSec = if (lastBlePacketEpochSec < 0L) Long.MAX_VALUE else (nowEpochSec - lastBlePacketEpochSec)
-        val isBleFresh = bleAgeSec <= gpsPauseTimeoutSec
+        val effectiveBleTimeoutSec = gpsPauseTimeoutSec + bleFreshnessGraceSec.coerceAtLeast(0L)
+        val isBleFresh = bleAgeSec <= effectiveBleTimeoutSec
         if (!forceClose && (currentKnownPlaceId > 0 || !isBleFresh)) {
             manualEndHoldUntilKnownPlaceOrBleTimeout = false
         }

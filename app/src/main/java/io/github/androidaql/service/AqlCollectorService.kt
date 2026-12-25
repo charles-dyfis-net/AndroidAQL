@@ -531,7 +531,12 @@ class AqlCollectorService : Service() {
         override fun run() {
             val nowMs = System.currentTimeMillis()
             val nowSec = nowMs / 1000L
-            val transition = stateMachine.onTimerTick(nowSec)
+            val batchGraceSec = if (bleScanController.activeScanReportDelayMs > BACKGROUND_BLE_BATCH_REPORT_DELAY_MS) {
+                bleScanController.activeScanReportDelayMs / 1_000L
+            } else {
+                0L
+            }
+            val transition = stateMachine.onTimerTick(nowSec, bleFreshnessGraceSec = batchGraceSec)
             applyStateTransition(transition, nowSec)
             val cleanupAt = pendingBlipCleanupAfterEpochSec
             if (cleanupAt != null && nowSec >= cleanupAt) {
@@ -641,6 +646,8 @@ class AqlCollectorService : Service() {
                 override fun isDeveloperModeEnabled(): Boolean = hotUiPrefsCache.developerModeEnabled
 
                 override fun isConfirmedPassiveBroadcast(): Boolean = isPassiveBroadcastConfirmed
+
+                override fun isLocationActive(): Boolean = movementCollector.isLocationActive
 
                 override fun hasActiveGattSession(): Boolean =
                     gattSessionController.hasActiveGattSession()
@@ -787,6 +794,7 @@ class AqlCollectorService : Service() {
                     this@AqlCollectorService.demoReplaySpeedSource
 
                 override fun onGpsCollectionStateChanged() {
+                    bleScanController.syncBleScanModeIfNeeded()
                     notificationManager.updateOngoingForegroundNotification()
                 }
 
@@ -2128,6 +2136,7 @@ class AqlCollectorService : Service() {
         const val WIFI_CONTEXT_TRANSIENT_RETRY_INTERVAL_MS = 5_000L
         const val SILENT_ALERT_UPDATE_MIN_INTERVAL_MS = 10_000L
         const val BACKGROUND_BLE_BATCH_REPORT_DELAY_MS = 10_000L
+        const val BATTERY_SAVER_BLE_BATCH_REPORT_DELAY_MS = 60_000L
         const val BLE_BATCH_POST_UNBIND_GRACE_MS = 15_000L
         const val BLE_BATCH_DEDUP_WINDOW_MS = 1_000L
         const val STEP_SENSOR_BACKGROUND_BATCH_LATENCY_US = 3_000_000
@@ -2428,7 +2437,8 @@ class AqlCollectorService : Service() {
             batteryScanProfile: BatteryScanProfile,
             hasBoundUiClients: Boolean,
             msSinceLastUiUnbind: Long,
-            isConfirmedPassiveBroadcast: Boolean
+            isConfirmedPassiveBroadcast: Boolean,
+            isLocationActive: Boolean = false
         ): Long = BleScanController.chooseBleScanReportDelayMs(
             isOffloadedBatchingSupported = isOffloadedBatchingSupported,
             strictFdcdFilterEnabled = strictFdcdFilterEnabled,
@@ -2440,7 +2450,8 @@ class AqlCollectorService : Service() {
             batteryScanProfile = batteryScanProfile,
             hasBoundUiClients = hasBoundUiClients,
             msSinceLastUiUnbind = msSinceLastUiUnbind,
-            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast
+            isConfirmedPassiveBroadcast = isConfirmedPassiveBroadcast,
+            isLocationActive = isLocationActive
         )
 
         fun shouldFlushPendingBatchResults(

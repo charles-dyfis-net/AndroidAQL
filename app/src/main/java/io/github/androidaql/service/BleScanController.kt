@@ -47,6 +47,7 @@ internal class BleScanController(
         fun getLastCompanionAppearedMs(): Long
         fun isDeveloperModeEnabled(): Boolean
         fun isConfirmedPassiveBroadcast(): Boolean
+        fun isLocationActive(): Boolean
         fun hasActiveGattSession(): Boolean
         fun hasActiveGattOrPendingOps(): Boolean
         fun needsActiveUnprovisionedGattDiscovery(): Boolean
@@ -72,7 +73,8 @@ internal class BleScanController(
         val batteryScanProfile: AqlCollectorService.BatteryScanProfile,
         val hasBoundUiClients: Boolean,
         val msSinceLastUiUnbind: Long,
-        val isConfirmedPassiveBroadcast: Boolean
+        val isConfirmedPassiveBroadcast: Boolean,
+        val isLocationActive: Boolean
     )
 
     private var bluetoothAdapter: BluetoothAdapter? =
@@ -119,7 +121,8 @@ internal class BleScanController(
             batteryScanProfile = callbacks.getBatteryScanProfile(),
             hasBoundUiClients = callbacks.hasBoundUiClients(),
             msSinceLastUiUnbind = msSinceLastUiUnbind,
-            isConfirmedPassiveBroadcast = callbacks.isConfirmedPassiveBroadcast()
+            isConfirmedPassiveBroadcast = callbacks.isConfirmedPassiveBroadcast(),
+            isLocationActive = callbacks.isLocationActive()
         )
     }
 
@@ -155,7 +158,8 @@ internal class BleScanController(
             batteryScanProfile = ctx.batteryScanProfile,
             hasBoundUiClients = ctx.hasBoundUiClients,
             msSinceLastUiUnbind = ctx.msSinceLastUiUnbind,
-            isConfirmedPassiveBroadcast = ctx.isConfirmedPassiveBroadcast
+            isConfirmedPassiveBroadcast = ctx.isConfirmedPassiveBroadcast,
+            isLocationActive = ctx.isLocationActive
         )
 
     /**
@@ -667,7 +671,8 @@ internal class BleScanController(
             batteryScanProfile: AqlCollectorService.BatteryScanProfile,
             hasBoundUiClients: Boolean,
             msSinceLastUiUnbind: Long,
-            isConfirmedPassiveBroadcast: Boolean
+            isConfirmedPassiveBroadcast: Boolean,
+            isLocationActive: Boolean = false
         ): Long {
             val eligible = isOffloadedBatchingSupported &&
                 strictFdcdFilterEnabled &&
@@ -680,7 +685,14 @@ internal class BleScanController(
                 msSinceLastUiUnbind >= AqlCollectorService.BLE_BATCH_POST_UNBIND_GRACE_MS &&
                 collectorState != ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE &&
                 isConfirmedPassiveBroadcast
-            return if (eligible) AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS else 0L
+            if (!eligible) return 0L
+            return if (batteryScanProfile == AqlCollectorService.BatteryScanProfile.BATTERY_SAVER &&
+                !isLocationActive
+            ) {
+                AqlCollectorService.BATTERY_SAVER_BLE_BATCH_REPORT_DELAY_MS
+            } else {
+                AqlCollectorService.BACKGROUND_BLE_BATCH_REPORT_DELAY_MS
+            }
         }
 
         const val DEFAULT_BATCH_PACKET_MAX_AGE_MS = 600_000L
@@ -694,11 +706,13 @@ internal class BleScanController(
             activeReportDelayMs: Long,
             msSinceAnyResult: Long,
             msSinceLastFlush: Long
-        ): Boolean =
-            isScanning &&
+        ): Boolean {
+            val staleThresholdMs = maxOf(BATCH_STALE_FLUSH_THRESHOLD_MS, activeReportDelayMs + 30_000L)
+            return isScanning &&
                 activeReportDelayMs > 0L &&
-                msSinceAnyResult >= BATCH_STALE_FLUSH_THRESHOLD_MS &&
+                msSinceAnyResult >= staleThresholdMs &&
                 msSinceLastFlush >= BATCH_FLUSH_MIN_INTERVAL_MS
+        }
 
         fun reconstructBatchPacketWallTimeMs(
             batchReceivedWallMs: Long,
@@ -725,8 +739,16 @@ internal class BleScanController(
             if (strictFdcdFilterEnabled && collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE) {
                 return if (msSinceStart >= AqlCollectorService.IDLE_HARDWARE_SCAN_REFRESH_MS) "idle_refresh" else null
             }
-            val noResultsThresholdMs = if (activeReportDelayMs > 0L) BATCHED_NO_RESULTS_RESTART_MS else 60_000L
-            val minRunMs = if (activeReportDelayMs > 0L) BATCHED_NO_RESULTS_MIN_RUN_MS else 120_000L
+            val noResultsThresholdMs = if (activeReportDelayMs > 0L) {
+                maxOf(BATCHED_NO_RESULTS_RESTART_MS, activeReportDelayMs * 3L)
+            } else {
+                60_000L
+            }
+            val minRunMs = if (activeReportDelayMs > 0L) {
+                maxOf(BATCHED_NO_RESULTS_MIN_RUN_MS, activeReportDelayMs * 4L)
+            } else {
+                120_000L
+            }
             if (msSinceAnyResult >= noResultsThresholdMs && msSinceStart >= minRunMs) {
                 return "no_results"
             }

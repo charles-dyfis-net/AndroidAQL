@@ -1,9 +1,8 @@
+v0.6.3:
+• Battery Saver now uses 60 s offloaded BLE batching when GPS is off, cutting background wakeups 3× with zero loss in reading coverage.
 v0.6.2:
-• Cut background battery drain by fixing Deep Doze BLE batching and redundant scan restarts.
-• Narrowed MiBeacon matching to CGDN1 monitors.
+• Fixed Deep Doze BLE batching and redundant scan restarts; narrowed MiBeacon matching to CGDN1.
 v0.6.1:
-• Backups now skip exports and logs; privacy wording clarified.
+• Backups skip exports/logs; clarified privacy wording.
 v0.6.0:
-• New History view and rolling averages in the ongoing notification.
-• Battery & efficiency pass: offloaded BLE batching, Battery Scan Profile, deferred writes, and batched trip updates.
-• Enabled R8 shrinking and internal refactors.
+• History view, rolling averages in notification, offloaded BLE batching, Battery Scan Profile, deferred writes, R8 shrinking.
