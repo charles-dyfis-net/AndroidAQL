@@ -1249,17 +1249,56 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         )
     }
 
+    /**
+     * Reads `raw_samples_payload` for a single `pinned_slice_data` row safely even when a legacy
+     * pre-split row exceeds Android's 2 MB `CursorWindow` ceiling. Rows `<= SAFE_DIRECT_BLOB_READ_BYTES`
+     * are supplied inline via [inlineBlob] with zero extra queries; larger rows are assembled in
+     * `BLOB_CHUNK_READ_BYTES` pieces via `substr(...)` inside the caller's active transaction.
+     */
+    private fun resolvePinnedRowBlob(
+        db: SQLiteDatabase,
+        rowId: Long,
+        inlineBlob: ByteArray?,
+        totalBytes: Int
+    ): ByteArray? {
+        if (inlineBlob != null) return inlineBlob
+        if (totalBytes <= 0 || totalBytes > MAX_SAFE_PINNED_BLOB_BYTES) return null
+        val out = ByteArray(totalBytes)
+        var offset = 0
+        while (offset < totalBytes) {
+            val toRead = minOf(BLOB_CHUNK_READ_BYTES, totalBytes - offset)
+            val piece = db.rawQuery(
+                "SELECT substr(raw_samples_payload, ?, ?) FROM pinned_slice_data WHERE id = ?",
+                arrayOf((offset + 1).toString(), toRead.toString(), rowId.toString())
+            ).use { c ->
+                if (c.moveToFirst()) c.getBlob(0) else null
+            } ?: return null
+            if (piece.size != toRead) return null
+            System.arraycopy(piece, 0, out, offset, toRead)
+            offset += toRead
+        }
+        return out
+    }
+
     private fun getPinnedSlotsForExcursionStrict(
         db: SQLiteDatabase,
         excursionId: Long
     ): PinnedSliceCodec.DecodeResult {
         val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
         db.rawQuery(
-            "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+            """
+            SELECT id,
+                   CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                   length(raw_samples_payload)
+            FROM pinned_slice_data
+            WHERE excursion_id = ?
+            ORDER BY id ASC
+            """.trimIndent(),
             arrayOf(excursionId.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val blob = c.getBlob(0) ?: return PinnedSliceCodec.DecodeResult.Unreadable
+                val blob = resolvePinnedRowBlob(db, c.getLong(0), c.getBlob(1), c.getInt(2))
+                    ?: return PinnedSliceCodec.DecodeResult.Unreadable
                 when (val decoded = PinnedSliceCodec.decodeStrict(blob)) {
                     PinnedSliceCodec.DecodeResult.Unreadable -> return PinnedSliceCodec.DecodeResult.Unreadable
                     is PinnedSliceCodec.DecodeResult.Success -> {
@@ -1282,7 +1321,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
         db.rawQuery(
             """
-            SELECT raw_samples_payload
+            SELECT id,
+                   CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                   length(raw_samples_payload)
             FROM pinned_slice_data
             WHERE excursion_id = ? AND end_epoch_sec >= ? AND start_epoch_sec <= ?
             ORDER BY id ASC
@@ -1290,7 +1331,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             arrayOf(excursionId.toString(), startEpochSec.toString(), endEpochSec.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val blob = c.getBlob(0) ?: return PinnedSliceCodec.DecodeResult.Unreadable
+                val blob = resolvePinnedRowBlob(db, c.getLong(0), c.getBlob(1), c.getInt(2))
+                    ?: return PinnedSliceCodec.DecodeResult.Unreadable
                 when (val decoded = PinnedSliceCodec.decodeRangeStrict(blob, startEpochSec, endEpochSec)) {
                     PinnedSliceCodec.DecodeResult.Unreadable -> return PinnedSliceCodec.DecodeResult.Unreadable
                     is PinnedSliceCodec.DecodeResult.Success -> {
@@ -1337,7 +1379,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         }
         db.rawQuery(
             """
-            SELECT id, raw_samples_payload
+            SELECT id,
+                   CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                   length(raw_samples_payload)
             FROM pinned_slice_data
             WHERE excursion_id = ?
               AND (start_epoch_sec < ? OR end_epoch_sec > ?$upgradeLegacySql)
@@ -1346,8 +1390,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             arrayOf(excursionId.toString(), newStartSec.toString(), newEndSec.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val blob = c.getBlob(1) ?: return false
-                boundaryRows.add(c.getLong(0) to blob)
+                val rowId = c.getLong(0)
+                val blob = resolvePinnedRowBlob(db, rowId, c.getBlob(1), c.getInt(2)) ?: return false
+                boundaryRows.add(rowId to blob)
             }
         }
         for ((rowId, blob) in boundaryRows) {
@@ -1488,7 +1533,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             if (excSnap?.first == true) {
                 db.rawQuery(
                     """
-                    SELECT id, start_epoch_sec, end_epoch_sec, raw_samples_payload
+                    SELECT id, start_epoch_sec, end_epoch_sec,
+                           CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                           length(raw_samples_payload)
                     FROM pinned_slice_data
                     WHERE excursion_id = ?
                     ORDER BY id ASC
@@ -1499,7 +1546,7 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                         val rowId = c.getLong(0)
                         val rowStart = c.getLong(1)
                         val rowEnd = c.getLong(2)
-                        val blob = c.getBlob(3)
+                        val blob = resolvePinnedRowBlob(db, rowId, c.getBlob(3), c.getInt(4))
                         if (blob == null) {
                             unreadable = true
                             break
@@ -1728,12 +1775,19 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         db.beginTransaction()
         try {
             db.rawQuery(
-                "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+                """
+                SELECT id,
+                       CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                       length(raw_samples_payload)
+                FROM pinned_slice_data
+                WHERE excursion_id = ?
+                ORDER BY id ASC
+                """.trimIndent(),
                 arrayOf(excursionId.toString())
             ).use { c ->
                 while (c.moveToNext()) {
                     found = true
-                    val blob = c.getBlob(0)
+                    val blob = resolvePinnedRowBlob(db, c.getLong(0), c.getBlob(1), c.getInt(2))
                     if (blob != null) {
                         AqlRingBufferStore.decodePinnedBlob(blob).forEach { slot ->
                             mergedByEpoch[slot.bucketEpochSec] = slot
@@ -1767,7 +1821,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         try {
             db.rawQuery(
                 """
-                SELECT raw_samples_payload
+                SELECT id,
+                       CASE WHEN length(raw_samples_payload) <= $SAFE_DIRECT_BLOB_READ_BYTES THEN raw_samples_payload ELSE NULL END,
+                       length(raw_samples_payload)
                 FROM pinned_slice_data
                 WHERE excursion_id = ? AND end_epoch_sec >= ? AND start_epoch_sec <= ?
                 ORDER BY id ASC
@@ -1775,7 +1831,7 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 arrayOf(excursionId.toString(), startEpochSec.toString(), endEpochSec.toString())
             ).use { c ->
                 while (c.moveToNext()) {
-                    val blob = c.getBlob(0)
+                    val blob = resolvePinnedRowBlob(db, c.getLong(0), c.getBlob(1), c.getInt(2))
                     if (blob != null) {
                         PinnedSliceCodec.decodeRange(blob, startEpochSec, endEpochSec).forEach { slot ->
                             mergedByEpoch[slot.bucketEpochSec] = slot
@@ -2139,6 +2195,9 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         private const val TAG = "MetadataDatabase"
+        private const val SAFE_DIRECT_BLOB_READ_BYTES = 1_000_000
+        private const val BLOB_CHUNK_READ_BYTES = 512 * 1024
+        private const val MAX_SAFE_PINNED_BLOB_BYTES = 64 * 1024 * 1024
         const val DB_NAME = "android_aql_metadata.db"
         const val DB_VERSION = 4
         const val MICRO_EXCURSION_COALESCE_GAP_SEC = 90L

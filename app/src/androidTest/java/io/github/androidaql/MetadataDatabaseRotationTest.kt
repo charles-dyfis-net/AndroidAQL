@@ -1178,4 +1178,161 @@ class MetadataDatabaseRotationTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testOversizedPreSplitLegacyAqlpRowOver2MbReadsCoalescesTrimsAndCompactsSafely() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_oversized_aqlp_${System.nanoTime()}.db"
+        val tmpDir = Files.createTempDirectory("aql_oversized_aqlp").toFile()
+        val db = MetadataDatabase(context, dbName)
+        val ringStore = AqlRingBufferStore(File(tmpDir, "ring.aqlring"), 1L, compactSpecs())
+        try {
+            val dev = db.upsertMonitorDevice("EC:4D:3E:7D:79:BC", "CGDN1", "Monitor")
+            val baseTs = (1_795_000_000L / 15L) * 15L
+            val slotCount = 75_000 // ~2.40 MB single legacy AQLP row (> 2 MB Android CursorWindow ceiling)
+            val slots = List(slotCount) { i ->
+                AqlRingBufferStore.RingSlotRecord(
+                    bucketEpochSec = baseTs + i * 15L,
+                    sampleCount = 2,
+                    knownPlaceId = 0,
+                    co2PpmMean = 580 + (i % 100),
+                    co2PpmMin = 578 + (i % 100),
+                    co2PpmMax = 582 + (i % 100),
+                    pm25MeanX10 = 35,
+                    pm25Max = 4,
+                    pm10MeanX10 = 45,
+                    pm10Max = 5,
+                    tempCMeanX10 = 212,
+                    humidityMeanX10 = 435,
+                    batteryPctLast = 86,
+                    rssiDbmLast = -57,
+                    speedMpsX100 = 130,
+                    gpsAccuracyMX10 = 95
+                )
+            }
+            val startTs = slots.first().bucketEpochSec
+            val endTs = slots.last().bucketEpochSec
+            val oversizedAqlp = PinnedSliceCodec.encodeLegacyAqlp(slots)
+            assertTrue("Expected > 2 MB single AQLP blob, got ${oversizedAqlp.size}", oversizedAqlp.size > 2 * 1024 * 1024)
+
+            fun insertOversizedTrip(title: String, excursionEndTs: Long = endTs): Long {
+                val excId = db.createImportedExcursion(
+                    deviceId = dev.id,
+                    startEpochSec = startTs,
+                    endEpochSec = excursionEndTs,
+                    title = title,
+                    notes = "",
+                    isPinned = true,
+                    slices = listOf(ImportedSliceSpec(startTs, excursionEndTs, "Full", "", true)),
+                    pinnedSlots = null
+                )
+                db.writableDatabase.insertOrThrow(
+                    "pinned_slice_data",
+                    null,
+                    ContentValues().apply {
+                        put("excursion_id", excId)
+                        putNull("slice_id")
+                        put("start_epoch_sec", startTs)
+                        put("end_epoch_sec", endTs)
+                        put("raw_samples_payload", oversizedAqlp)
+                    }
+                )
+                return excId
+            }
+
+            fun readRowSizes(excId: Long): List<Int> {
+                val sizes = ArrayList<Int>()
+                db.readableDatabase.rawQuery(
+                    "SELECT length(raw_samples_payload) FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+                    arrayOf(excId.toString())
+                ).use { c ->
+                    while (c.moveToNext()) sizes.add(c.getInt(0))
+                }
+                return sizes
+            }
+
+            // 1. Direct read, range read, and in-place trim on a 2.4 MB single-row legacy AQLP trip
+            val tripId = insertOversizedTrip("Legacy 2.4MB Direct & In-Place Trim")
+            assertEquals(slotCount, db.getPinnedSlotCountForExcursion(tripId))
+
+            val fullRead = db.getPinnedSlotsForExcursion(tripId)!!
+            assertEquals(slotCount, fullRead.size)
+            assertEquals(slots.first(), fullRead.first())
+            assertEquals(slots.last(), fullRead.last())
+
+            val rangeRead = db.getPinnedSlotsForExcursionInRange(
+                tripId,
+                slots[10_000].bucketEpochSec,
+                slots[10_099].bucketEpochSec
+            )
+            assertEquals(slots.subList(10_000, 10_100), rangeRead)
+
+            val trimmedStartTs = slots[50].bucketEpochSec
+            assertEquals(
+                TrimExcursionResult.TRIMMED,
+                db.trimExcursionStartWithResult(tripId, trimmedStartTs, ringStore)
+            )
+            assertEquals(slotCount - 50, db.getPinnedSlotCountForExcursion(tripId))
+            val inPlaceSizes = readRowSizes(tripId)
+            assertTrue("Expected split AQLP rows <= 512 KiB, got $inPlaceSizes", inPlaceSizes.size >= 4)
+            assertTrue(inPlaceSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            val trimmedRead = db.getPinnedSlotsForExcursion(tripId)!!
+            assertEquals(slotCount - 50, trimmedRead.size)
+            assertEquals(slots[50], trimmedRead.first())
+            assertEquals(slots.last(), trimmedRead.last())
+            db.deleteExcursion(tripId)
+
+            // 2. Coalesce re-pin path on a 2.4 MB single-row trip: write an actual new ring slot at
+            //    endTs + 15s inside the excursion bounds so resolvedSlots.size > pinnedCount forces
+            //    setExcursionPinned -> getPinnedSlotsForExcursionStrict to read and rewrite the 2.4 MB row
+            val extraTs = endTs + 15L
+            for (k in (slotCount - 5) until slotCount) {
+                writeRingSample(ringStore, slots[k].bucketEpochSec, slots[k].co2PpmMean)
+            }
+            writeRingSample(ringStore, extraTs, 912)
+            val repinId = insertOversizedTrip("Legacy 2.4MB Coalesce Re-Pin", excursionEndTs = extraTs)
+            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = extraTs + 60L)
+            assertEquals(slotCount + 1, db.getPinnedSlotCountForExcursion(repinId))
+            val repinSizes = readRowSizes(repinId)
+            assertTrue("Expected coalesce re-pin to split oversized row, got $repinSizes", repinSizes.size >= 4)
+            assertTrue(repinSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            val repinRead = db.getPinnedSlotsForExcursion(repinId)!!
+            assertEquals(slotCount + 1, repinRead.size)
+            assertEquals(extraTs, repinRead.last().bucketEpochSec)
+            assertEquals(912, repinRead.last().co2PpmMean)
+            db.deleteExcursion(repinId)
+
+            // 3. Trim fallback path (getPinnedSlotsForExcursionStrictInRange + ring merge) on a 2.4 MB
+            //    single-row trip: ring holds extraTs beyond pinned row endTs, forcing canTrimPinnedInPlace=false
+            val fallbackId = insertOversizedTrip("Legacy 2.4MB Trim Fallback", excursionEndTs = extraTs)
+            assertEquals(
+                TrimExcursionResult.TRIMMED,
+                db.trimExcursionStartWithResult(fallbackId, trimmedStartTs, ringStore)
+            )
+            assertEquals(slotCount + 1 - 50, db.getPinnedSlotCountForExcursion(fallbackId))
+            val fallbackSizes = readRowSizes(fallbackId)
+            assertTrue("Expected trim fallback to split oversized row, got $fallbackSizes", fallbackSizes.size >= 4)
+            assertTrue(fallbackSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            val fallbackRead = db.getPinnedSlotsForExcursion(fallbackId)!!
+            assertEquals(slotCount + 1 - 50, fallbackRead.size)
+            assertEquals(slots[50], fallbackRead.first())
+            assertEquals(extraTs, fallbackRead.last().bucketEpochSec)
+            assertEquals(912, fallbackRead.last().co2PpmMean)
+            db.deleteExcursion(fallbackId)
+
+            // 4. Background/explicit compaction on a 2.4 MB single-row legacy AQLP trip succeeds cleanly
+            val compId = insertOversizedTrip("Legacy 2.4MB Compaction")
+            assertEquals(1, db.compactSingleLegacyExcursionForTesting(compId))
+            assertEquals(slotCount, db.getPinnedSlotCountForExcursion(compId))
+            val compactedRead = db.getPinnedSlotsForExcursion(compId)!!
+            assertEquals(slotCount, compactedRead.size)
+            assertEquals(slots.first(), compactedRead.first())
+            assertEquals(slots.last(), compactedRead.last())
+        } finally {
+            ringStore.close()
+            db.close()
+            context.deleteDatabase(dbName)
+            tmpDir.deleteRecursively()
+        }
+    }
 }
