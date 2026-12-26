@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
@@ -316,6 +317,7 @@ class AqlCollectorService : Service() {
         get() = if (::wifiContextResolver.isInitialized) wifiContextResolver.fakeWifiSsidOverride else null
     @Volatile private var hasLocationForegroundCapability: Boolean = false
     private var lastLoggedLocationFgsFallbackReason: String? = null
+    private var abortedForIncompatibleStorage: Boolean = false
 
     private var activeExcursionId: Long? = null
     private var activeExcursionLatestSampleEpochSec: Long = 0L
@@ -595,13 +597,35 @@ class AqlCollectorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val incompatible = findIncompatibleNewerStorage(applicationContext)
+        if (incompatible != null) {
+            lastIncompatibleStorageState = incompatible
+            abortedForIncompatibleStorage = true
+            Log.w(TAG, "Aborting service startup due to newer storage format: $incompatible")
+            return
+        }
+        val db = MetadataDatabase(applicationContext)
+        try {
+            db.writableDatabase
+        } catch (e: MetadataDatabase.UnsupportedNewerDatabaseVersionException) {
+            runCatching { db.close() }
+            val state = IncompatibleStorageState(
+                dbSchemaVersion = e.onDiskVersion,
+                ringFormatVersion = null
+            )
+            lastIncompatibleStorageState = state
+            abortedForIncompatibleStorage = true
+            Log.w(TAG, "Aborting service startup due to newer SQLite schema: $state")
+            return
+        }
+        lastIncompatibleStorageState = null
         instance = this
         val identifierMode = currentBleIdentifierMode()
         val nowMs = System.currentTimeMillis()
         serviceStartedAtMs = nowMs
         idleOutOfRangeSinceMs = nowMs
-        metadataDb = MetadataDatabase(applicationContext)
-        val ringFile = File(filesDir, "device_1.aqlring")
+        metadataDb = db
+        val ringFile = File(filesDir, DEFAULT_RING_FILE_NAME)
         ringStore = AqlRingBufferStore(ringFile, deviceId = 1L)
         metadataDb.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore)
         DailySummaryEngine.finalizeCompletedRingDays(ringStore, metadataDb, deviceId = 1L)
@@ -909,6 +933,17 @@ class AqlCollectorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (abortedForIncompatibleStorage) {
+            runCatching {
+                startForeground(
+                    NOTIFICATION_ID_FOREGROUND,
+                    ServiceNotificationManager.buildIncompatibleStorageStoppingNotification(this),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val startReason = intent?.getStringExtra(EXTRA_START_REASON)
             ?: if (intent == null) "sticky_restart" else "activity"
         val nowMs = System.currentTimeMillis()
@@ -1023,12 +1058,14 @@ class AqlCollectorService : Service() {
         gattSessionController.triggerImmediateKeepAlivePoke(reason)
     }
 
-    override fun onBind(intent: Intent?): IBinder {
+    override fun onBind(intent: Intent?): IBinder? {
+        if (abortedForIncompatibleStorage) return null
         onClientBound()
         return binder
     }
 
     override fun onRebind(intent: Intent?) {
+        if (abortedForIncompatibleStorage) return
         onClientBound()
     }
 
@@ -1090,6 +1127,7 @@ class AqlCollectorService : Service() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        if (abortedForIncompatibleStorage) return false
         boundClientCount = (boundClientCount - 1).coerceAtLeast(0)
         if (boundClientCount == 0) {
             lastUiUnbindMs = System.currentTimeMillis()
@@ -1101,6 +1139,11 @@ class AqlCollectorService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         isWatchdogScheduled = false
+        if (abortedForIncompatibleStorage) {
+            if (instance === this) instance = null
+            super.onDestroy()
+            return
+        }
         if (::notificationManager.isInitialized) {
             notificationManager.clearAllState()
             notificationManager.cancelManualTripStopSuggestionNotification()
@@ -2105,7 +2148,15 @@ class AqlCollectorService : Service() {
         }
     }
 
+    data class IncompatibleStorageState(
+        val dbSchemaVersion: Int? = null,
+        val ringFormatVersion: Int? = null,
+        val ringLayoutIncompatible: Boolean = false
+    )
+
     companion object {
+        private const val TAG = "AqlCollectorService"
+        const val DEFAULT_RING_FILE_NAME = "device_1.aqlring"
         const val CHANNEL_STATUS = "aql_live_status"
         const val CHANNEL_ALERTS = "aql_threshold_alerts"
         const val CHANNEL_LIFECYCLE = "aql_lifecycle_status"
@@ -2339,12 +2390,43 @@ class AqlCollectorService : Service() {
             canReadWifiIdentityInCurrentState = canReadWifiIdentityInCurrentState
         )
 
+        @Volatile
+        var lastIncompatibleStorageState: IncompatibleStorageState? = null
+            private set
+
+        internal fun clearLastIncompatibleStorageStateForTesting() {
+            lastIncompatibleStorageState = null
+        }
+
+        fun findIncompatibleNewerStorage(
+            context: Context,
+            dbName: String = MetadataDatabase.DB_NAME,
+            ringFile: File = File(context.filesDir, DEFAULT_RING_FILE_NAME)
+        ): IncompatibleStorageState? {
+            val newerDb = MetadataDatabase.findUnsupportedNewerSchemaVersion(context, dbName)
+            val incompatibleRing = AqlRingBufferStore.findIncompatibleRingHeader(ringFile)
+            val newerRingVersion = incompatibleRing?.takeIf { !it.isUnsupportedLayout }?.formatVersion
+            val ringLayoutIncompatible = incompatibleRing?.isUnsupportedLayout == true
+            return if (newerDb != null || newerRingVersion != null || ringLayoutIncompatible) {
+                IncompatibleStorageState(
+                    dbSchemaVersion = newerDb,
+                    ringFormatVersion = newerRingVersion,
+                    ringLayoutIncompatible = ringLayoutIncompatible
+                )
+            } else {
+                null
+            }
+        }
+
         fun buildAutoStartIntent(context: Context, reason: String): Intent =
             Intent(context, AqlCollectorService::class.java).apply {
                 putExtra(EXTRA_START_REASON, reason)
             }
 
         fun tryAutoStartService(context: Context, reason: String): Boolean {
+            if (findIncompatibleNewerStorage(context) != null || lastIncompatibleStorageState != null) {
+                return false
+            }
             val current = instance
             if (current != null && !current.isSleepingForAbsentCompanion) return true
             if (!hasBluetoothScanPermission(context)) return false
@@ -2376,6 +2458,7 @@ class AqlCollectorService : Service() {
             CollectorPolicies.shouldAllowCompanionAutoWake(isUserStopped)
 
         fun onCompanionDeviceAppeared(context: Context, reason: String) {
+            if (findIncompatibleNewerStorage(context) != null || lastIncompatibleStorageState != null) return
             if (!shouldAllowCompanionAutoWake(isUserStoppedService(context))) return
             val active = instance
             if (active != null && !active.isSleepingForAbsentCompanion) {

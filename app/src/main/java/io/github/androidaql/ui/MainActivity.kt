@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -34,6 +35,7 @@ import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.service.CompanionDeviceHelper
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.ExcursionRecord
+import io.github.androidaql.storage.MetadataDatabase
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
 import java.io.File
@@ -45,11 +47,15 @@ class MainActivity : AppCompatActivity() {
     private var isBound = false
     private var isBindRequested = false
     private var isExitingApp = false
+    private var isBlockedByIncompatibleStorage = false
+    internal val isBlockedByIncompatibleStorageForTesting: Boolean
+        get() = isBlockedByIncompatibleStorage
     private var activeTabIndex = 0
     private var lastObservedActiveExcursionId: Long? = null
 
     private var pendingServiceStartIntent: Intent? = null
     private var activeExitConfirmDialog: AlertDialog? = null
+    private var activeIncompatibleStorageDialog: AlertDialog? = null
     private var activeSettingsDialog: SettingsScreenDialog? = null
 
     private val dialogRegistry = DialogRegistry()
@@ -299,6 +305,20 @@ class MainActivity : AppCompatActivity() {
             collectorService = null
             isBound = false
         }
+
+        override fun onNullBinding(name: ComponentName?) {
+            unbindCollectorService()
+            val incompatible = AqlCollectorService.lastIncompatibleStorageState
+                ?: AqlCollectorService.findIncompatibleNewerStorage(this@MainActivity)
+            if (incompatible != null) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        dismissAllDialogs()
+                        enterIncompatibleStorageBlockedState(incompatible)
+                    }
+                }
+            }
+        }
     }
 
     private fun buildServiceStartIntent(sourceIntent: Intent?): Intent =
@@ -313,6 +333,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isBlockedByIncompatibleStorage) {
+                    finish()
+                    return
+                }
+                if (isExitingApp || isFinishing) return
+                showExitConfirmationDialog()
+            }
+        })
+
+        val incompatibleStorage = AqlCollectorService.findIncompatibleNewerStorage(this)
+            ?: AqlCollectorService.lastIncompatibleStorageState
+        if (incompatibleStorage != null) {
+            enterIncompatibleStorageBlockedState(incompatibleStorage)
+            return
+        }
 
         if (savedInstanceState != null) {
             activeTabIndex = savedInstanceState.getInt("activeTabIndex", 0)
@@ -337,18 +375,96 @@ class MainActivity : AppCompatActivity() {
 
         AqlCollectorService.cancelResumeRequiredNotification(this)
         pendingServiceStartIntent = buildServiceStartIntent(intent)
+    }
 
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (isExitingApp || isFinishing) return
-                showExitConfirmationDialog()
-            }
+    private fun enterIncompatibleStorageBlockedState(
+        state: AqlCollectorService.IncompatibleStorageState
+    ) {
+        isBlockedByIncompatibleStorage = true
+        pendingServiceStartIntent = null
+        setContentView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#0F172A"))
         })
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        showIncompatibleStorageDialog(state)
+    }
+
+    private fun formatIncompatibleStorageDetail(
+        state: AqlCollectorService.IncompatibleStorageState
+    ): String {
+        val dbVersion = state.dbSchemaVersion
+        val ringVersion = state.ringFormatVersion
+        return when {
+            dbVersion != null && ringVersion != null -> getString(
+                R.string.incompatible_storage_detail_both,
+                dbVersion,
+                MetadataDatabase.DB_VERSION,
+                ringVersion,
+                AqlRingBufferStore.FORMAT_VERSION
+            )
+            dbVersion != null && state.ringLayoutIncompatible -> getString(
+                R.string.incompatible_storage_detail_db_and_ring_layout,
+                dbVersion,
+                MetadataDatabase.DB_VERSION
+            )
+            dbVersion != null -> getString(
+                R.string.incompatible_storage_detail_db,
+                dbVersion,
+                MetadataDatabase.DB_VERSION
+            )
+            ringVersion != null -> getString(
+                R.string.incompatible_storage_detail_ring,
+                ringVersion,
+                AqlRingBufferStore.FORMAT_VERSION
+            )
+            state.ringLayoutIncompatible -> getString(
+                R.string.incompatible_storage_detail_ring_layout
+            )
+            else -> getString(
+                R.string.incompatible_storage_detail_db,
+                MetadataDatabase.DB_VERSION + 1,
+                MetadataDatabase.DB_VERSION
+            )
+        }
+    }
+
+    private fun showIncompatibleStorageDialog(
+        state: AqlCollectorService.IncompatibleStorageState
+    ) {
+        if (activeIncompatibleStorageDialog?.isShowing == true) return
+        val detail = formatIncompatibleStorageDetail(state)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.incompatible_storage_title))
+            .setMessage(getString(R.string.incompatible_storage_body, detail))
+            .setCancelable(false)
+            .setPositiveButton(getString(R.string.incompatible_storage_open_app_info), null)
+            .setNegativeButton(getString(R.string.incompatible_storage_close)) { _, _ ->
+                finish()
+            }
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val appInfoIntent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+            runCatching { startActivity(appInfoIntent) }.onFailure {
+                Toast.makeText(
+                    this,
+                    getString(R.string.incompatible_storage_app_info_unavailable),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        activeIncompatibleStorageDialog = dialog
     }
 
     override fun onStart() {
         super.onStart()
-        if (isExitingApp) return
+        if (isBlockedByIncompatibleStorage || isExitingApp) return
         AqlCollectorService.setUserStoppedService(this, false)
         val startIntent = pendingServiceStartIntent ?: Intent(this, AqlCollectorService::class.java)
         pendingServiceStartIntent = null
@@ -364,6 +480,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (isBlockedByIncompatibleStorage) {
+            val current = AqlCollectorService.findIncompatibleNewerStorage(this)
+                ?: AqlCollectorService.lastIncompatibleStorageState
+            if (current != null && activeIncompatibleStorageDialog?.isShowing != true) {
+                showIncompatibleStorageDialog(current)
+            }
+            return
+        }
         permissionsCoordinator.onActivityResume(collectorService)
         tabControllers[activeTabIndex].onTabSelected(collectorService)
         activeSettingsDialog?.refreshPermissionsState()
@@ -376,6 +500,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isBlockedByIncompatibleStorage) return
         permissionsCoordinator.captureCompanionLinkRequestFromIntent(intent)
         permissionsCoordinator.captureBackgroundLocationRequestFromIntent(intent)
         if (intent.action == AqlCollectorService.ACTION_DEV_COMMAND &&
@@ -409,6 +534,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        if (isBlockedByIncompatibleStorage) return
         outState.putInt("activeTabIndex", activeTabIndex)
         screenshotPresetRunner.saveState(outState)
         for (controller in tabControllers) {
@@ -422,6 +548,8 @@ class MainActivity : AppCompatActivity() {
             activeSettingsDialog = null
         }
         activeExitConfirmDialog = null
+        activeIncompatibleStorageDialog?.dismiss()
+        activeIncompatibleStorageDialog = null
         dialogRegistry.dismissAll()
     }
 

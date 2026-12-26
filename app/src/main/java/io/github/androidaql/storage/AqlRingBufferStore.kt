@@ -2,6 +2,7 @@ package io.github.androidaql.storage
 
 import java.io.Closeable
 import java.io.File
+import java.io.FileInputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -903,6 +904,132 @@ class AqlRingBufferStore(
         const val SLOT_SIZE_BYTES = 32
         const val SENTINEL_UINT16 = 0xFFFF
         const val HEADER_PERSIST_INTERVAL_SEC = 300L
+        private val MAGIC_PREFIX_BYTES = "AQLRING".toByteArray(Charsets.US_ASCII)
+        private const val FORMAT_HEADER_PROBE_BYTES = 16
+        private const val MAX_SANE_ARCHIVE_COUNT = 16
+
+        data class IncompatibleRingHeader(
+            val formatVersion: Int,
+            val isUnsupportedLayout: Boolean = false,
+            val stepSec: Int? = null,
+            val slotCount: Int? = null,
+            val slotSizeBytes: Int? = null
+        )
+
+        /**
+         * Reads the `.aqlring` format version directly from the first 16 bytes on disk without
+         * opening the file read-write or re-initializing it. Recognizes both bumped `version`
+         * fields under `"AQLRING1"` and future magic suffixes `"AQLRING2"`..`"AQLRING9"`.
+         * Returns `null` when the file is absent, truncated, or does not have an `AQLRING` header.
+         */
+        fun readOnDiskFormatVersion(ringFile: File): Int? {
+            if (!ringFile.isFile || ringFile.length() < FORMAT_HEADER_PROBE_BYTES) return null
+            return try {
+                val header = ByteArray(FORMAT_HEADER_PROBE_BYTES)
+                FileInputStream(ringFile).use { input ->
+                    var offset = 0
+                    while (offset < header.size) {
+                        val read = input.read(header, offset, header.size - offset)
+                        if (read <= 0) return null
+                        offset += read
+                    }
+                }
+                for (i in MAGIC_PREFIX_BYTES.indices) {
+                    if (header[i] != MAGIC_PREFIX_BYTES[i]) return null
+                }
+                val magicDigit = header[7].toInt().toChar()
+                val headerVersion = ByteBuffer.wrap(header, 8, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .int
+                when {
+                    magicDigit == '1' -> headerVersion.takeIf { it >= 1 }
+                    magicDigit in '2'..'9' -> {
+                        val magicVersion = magicDigit - '0'
+                        maxOf(
+                            magicVersion,
+                            if (headerVersion > FORMAT_VERSION) headerVersion else FORMAT_VERSION + 1
+                        )
+                    }
+                    else -> null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Returns the on-disk `.aqlring` format version when it exceeds [FORMAT_VERSION], or
+         * `null` when the file is absent, corrupted/empty, or supported by this build.
+         */
+        fun findUnsupportedNewerFormatVersion(ringFile: File): Int? {
+            val version = readOnDiskFormatVersion(ringFile) ?: return null
+            return version.takeIf { it > FORMAT_VERSION }
+        }
+
+        /**
+         * Probes [ringFile] read-only for either a newer `.aqlring` format version or a valid
+         * `AQLRING1` header whose Archive 0 geometry (`stepSec`, `slotCount`, `slotSizeBytes`)
+         * differs from [expectedArchives] (so a future longer/re-stepped ring under version 1
+         * is preserved rather than wiped by [initializeNewFile]). Legacy multi-archive files
+         * whose Archive 0 matches [expectedArchives] still return `null` so in-place migration
+         * continues to work, and truncated/zeroed headers return `null` so corrupt files heal.
+         */
+        fun findIncompatibleRingHeader(
+            ringFile: File,
+            expectedArchives: List<ArchiveSpec> = DEFAULT_ARCHIVES
+        ): IncompatibleRingHeader? {
+            val newerVersion = findUnsupportedNewerFormatVersion(ringFile)
+            if (newerVersion != null) {
+                return IncompatibleRingHeader(
+                    formatVersion = newerVersion,
+                    isUnsupportedLayout = false
+                )
+            }
+            val expected0 = expectedArchives.firstOrNull() ?: return null
+            val probeSize = HEADER_SIZE + ARCHIVE_DESC_SIZE
+            if (!ringFile.isFile || ringFile.length() < probeSize) return null
+            return try {
+                val bufBytes = ByteArray(probeSize)
+                FileInputStream(ringFile).use { input ->
+                    var offset = 0
+                    while (offset < bufBytes.size) {
+                        val read = input.read(bufBytes, offset, bufBytes.size - offset)
+                        if (read <= 0) return null
+                        offset += read
+                    }
+                }
+                val buf = ByteBuffer.wrap(bufBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val magicBytes = ByteArray(8)
+                buf.get(magicBytes)
+                if (String(magicBytes, Charsets.US_ASCII) != MAGIC_HEADER) return null
+                val version = buf.int
+                val archiveCount = buf.int
+                if (version != FORMAT_VERSION || archiveCount !in 1..MAX_SANE_ARCHIVE_COUNT) {
+                    return null
+                }
+                buf.position(HEADER_SIZE)
+                val stepSec = buf.int
+                val slotCount = buf.int
+                val slotSizeBytes = buf.int
+                if (stepSec <= 0 || slotCount <= 0 || slotSizeBytes <= 0) return null
+                if (stepSec != expected0.stepSec ||
+                    slotCount != expected0.slotCount ||
+                    slotSizeBytes != SLOT_SIZE_BYTES
+                ) {
+                    IncompatibleRingHeader(
+                        formatVersion = version,
+                        isUnsupportedLayout = true,
+                        stepSec = stepSec,
+                        slotCount = slotCount,
+                        slotSizeBytes = slotSizeBytes
+                    )
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         val DEFAULT_ARCHIVES = listOf(
             ArchiveSpec(stepSec = 15, slotCount = 80_640) // 14 days @ 15s

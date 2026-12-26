@@ -580,4 +580,17 @@
     <string name="dev_hw_packet_meta_format">Device: %1$s [0x%2$s]\nMAC: %3$s  |  RSSI: %4$d dBm  |  Δt: %5$s\nFrameCtrl: 0x%6$s (binding=%7$s)</string>
     <string name="dev_hw_ble_mode_status_format">Configured Excursion Mode: %1$s (Effective: %2$s)\nActive Keep-Alive [epoch=%3$d]: %4$s • every %5$ds • dedup=%6$s</string>
     <string name="dev_hw_raw_log_waiting">(Waiting for 0xFDCD packets...)</string>
+
+    <!-- Incompatible Newer Storage Version Guard -->
+    <string name="incompatible_storage_title">Update AirSlice to read saved data</string>
+    <string name="incompatible_storage_body">The saved AirSlice data on this device was created by a newer version of the app (%1$s).\n\nYour data has been left untouched so nothing is lost. Update AirSlice (or rejoin the beta) to open it, or open App Info → Storage &amp; cache → Clear storage to start fresh (which permanently deletes saved trips on this device and may overwrite your cloud backup).</string>
+    <string name="incompatible_storage_detail_db">database schema v%1$d; this version supports up to v%2$d</string>
+    <string name="incompatible_storage_detail_ring">ring buffer v%1$d; this version supports up to v%2$d</string>
+    <string name="incompatible_storage_detail_both">database schema v%1$d (max v%2$d), ring buffer v%3$d (max v%4$d)</string>
+    <string name="incompatible_storage_detail_ring_layout">unfamiliar ring buffer layout</string>
+    <string name="incompatible_storage_detail_db_and_ring_layout">database schema v%1$d (max v%2$d), unfamiliar ring buffer layout</string>
+    <string name="incompatible_storage_open_app_info">App Info</string>
+    <string name="incompatible_storage_close">Close</string>
+    <string name="incompatible_storage_app_info_unavailable">Open Android Settings → Apps → AirSlice to clear app data.</string>
+    <string name="incompatible_storage_notif_body">Saved data requires a newer version of AirSlice.</string>
 </resources>

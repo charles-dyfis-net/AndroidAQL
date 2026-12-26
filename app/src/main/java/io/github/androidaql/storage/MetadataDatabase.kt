@@ -6,6 +6,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
+import java.io.File
+import java.io.FileInputStream
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -98,6 +100,11 @@ enum class TrimExcursionResult {
  */
 class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION) {
+
+    class UnsupportedNewerDatabaseVersionException(
+        val onDiskVersion: Int,
+        val supportedVersion: Int
+    ) : SQLiteException("Can't downgrade database from version $onDiskVersion to $supportedVersion")
 
     private val cacheLock = Any()
     private var knownPlacesCache: List<KnownPlace>? = null
@@ -271,6 +278,13 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 4) {
             createDailySummaryTable(db)
         }
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        throw UnsupportedNewerDatabaseVersionException(
+            onDiskVersion = oldVersion,
+            supportedVersion = newVersion
+        )
     }
 
     private fun createDailySummaryTable(db: SQLiteDatabase) {
@@ -2200,6 +2214,48 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         private const val MAX_SAFE_PINNED_BLOB_BYTES = 64 * 1024 * 1024
         const val DB_NAME = "android_aql_metadata.db"
         const val DB_VERSION = 4
+        private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+        private const val SQLITE_USER_VERSION_OFFSET = 60
+        private const val SQLITE_HEADER_PROBE_BYTES = 64
+
+        /**
+         * Reads SQLite's big-endian `user_version` (`PRAGMA user_version`) directly from the
+         * on-disk 64-byte file header without opening SQLite or creating journal/WAL files.
+         * Returns `null` when the file is absent, unreadable, truncated, or not a SQLite 3 file.
+         */
+        fun readOnDiskSchemaVersion(dbFile: File): Int? {
+            if (!dbFile.isFile || dbFile.length() < SQLITE_HEADER_PROBE_BYTES) return null
+            return try {
+                val header = ByteArray(SQLITE_HEADER_PROBE_BYTES)
+                FileInputStream(dbFile).use { input ->
+                    var offset = 0
+                    while (offset < header.size) {
+                        val read = input.read(header, offset, header.size - offset)
+                        if (read <= 0) return null
+                        offset += read
+                    }
+                }
+                for (i in SQLITE_HEADER_MAGIC.indices) {
+                    if (header[i] != SQLITE_HEADER_MAGIC[i]) return null
+                }
+                val o = SQLITE_USER_VERSION_OFFSET
+                ((header[o].toInt() and 0xFF) shl 24) or
+                    ((header[o + 1].toInt() and 0xFF) shl 16) or
+                    ((header[o + 2].toInt() and 0xFF) shl 8) or
+                    (header[o + 3].toInt() and 0xFF)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Returns the on-disk SQLite schema version when it exceeds [DB_VERSION], or `null`
+         * when the database is absent or supported by this build.
+         */
+        fun findUnsupportedNewerSchemaVersion(context: Context, dbName: String = DB_NAME): Int? {
+            val version = readOnDiskSchemaVersion(context.getDatabasePath(dbName)) ?: return null
+            return version.takeIf { it > DB_VERSION }
+        }
         const val MICRO_EXCURSION_COALESCE_GAP_SEC = 90L
         const val AUTO_TRIP_MIN_DURATION_SEC = 180L
         const val AUTO_TRIP_MIN_RECORDED_SLOTS = 3

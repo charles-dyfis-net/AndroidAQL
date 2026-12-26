@@ -672,6 +672,37 @@ internal class ServiceNotificationManager(
             isDemoOrScreenshotMode: Boolean
         ): Boolean = !hasBackgroundLocation && hasNotificationPermission && !isDemoOrScreenshotMode
 
+        fun buildIncompatibleStorageStoppingNotification(context: Context): Notification {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (nm != null) {
+                val statusChannel = NotificationChannel(
+                    AqlCollectorService.CHANNEL_STATUS,
+                    context.getString(R.string.notif_channel_status_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = context.getString(R.string.notif_channel_status_desc)
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(statusChannel)
+            }
+            val openIntent = PendingIntent.getActivity(
+                context,
+                AqlCollectorService.NOTIFICATION_ID_FOREGROUND,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            return NotificationCompat.Builder(context, AqlCollectorService.CHANNEL_STATUS)
+                .setSmallIcon(R.drawable.ic_stat_aql)
+                .setContentTitle(context.getString(R.string.incompatible_storage_title))
+                .setContentText(context.getString(R.string.incompatible_storage_notif_body))
+                .setContentIntent(openIntent)
+                .setOngoing(false)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+        }
+
         fun ensureLifecycleNotificationChannel(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val channel = NotificationChannel(

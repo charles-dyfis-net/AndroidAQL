@@ -380,6 +380,9 @@ Built for **Android 13+ (`minSdk = 33`, `compileSdk = 37`, `targetSdk = 37`)** u
    | :--- | :--- | :--- |
    | **`PERIODIC_GATT_KEEPALIVE`** *(Default via `AUTO_OFFLINE_SETUP`)* | Passively listens for `0xFDCD` and `0xFCD2` frames; when an unconfigured `CGDN1` in Setup Mode (`0x0A`/`0x8A`) is detected, executes a ~5-second offline `0x88` setup on `MAC+2`, then remains strictly passive. | Hands-free continuous logging with stock firmware and multi-hour external USB-C power banks. |
    | **`PASSIVE_ONLY`** *(Opt-In via `NONE_PASSIVE`)* | Listens passively to `0xFDCD` and `0xFCD2` frames and never initiates GATT connections. | Custom ESPHome BTHome v2 firmware, external hubs, or mains-powered passive monitoring. |
+6. **Backup Restore & Incompatible-Storage Startup Guard:**
+   * `AndroidManifest.xml` enables `android:allowBackup="true"` and `android:restoreAnyVersion="true"` so users rolling back from a newer release or beta still receive their Android Auto Backup instead of silently starting empty and overwriting their cloud backup.
+   * Before opening SQLite or `.aqlring`, `MainActivity` and `AqlCollectorService` probe the on-disk SQLite `user_version` header and `.aqlring` format version/layout header (with an `onDowngrade` fallback for uncheckpointed WAL upgrades). When on-disk storage requires a newer app version, the app leaves all files untouched, suppresses background auto-start, and shows a blocking dialog advising the user to update AirSlice (or rejoin the beta) or clear app storage in App Info.
 
 ---
 
