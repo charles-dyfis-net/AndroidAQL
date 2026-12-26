@@ -41,12 +41,15 @@ object PinnedSliceCodec {
 
     /**
      * Two-phase rollout gate for `AQL2` writes and automatic `AQLP -> AQL2` compaction:
-     * - `false` (`0.6.x` read-ready phase): decodes `AQL2` and `AQLP` transparently so `0.7.0`
-     *   backups restore safely onto `0.6.x`, while new writes stay legacy `AQLP`.
-     * - `true` (`0.7.0+`): writes compressed chunked `AQL2` blobs by default and opportunistically
-     *   compacts legacy `AQLP` rows on startup.
+     * - `false` (`0.6.4` read-ready phase): decodes `AQL2` and `AQLP` transparently (with
+     *   `android:restoreAnyVersion="true"` and the startup storage-version/layout guard) so a
+     *   `0.7.0` Auto Backup, data-preserving downgrade, or manual database copy restores cleanly
+     *   onto `0.6.4`, while new writes stay legacy `AQLP`.
+     * - `true` (`0.7.0+`, active): writes compressed chunked `AQL2` blobs by default, retains
+     *   `android:restoreAnyVersion="true"` with the startup storage guard, and opportunistically
+     *   compacts legacy `AQLP` rows off-thread on startup.
      */
-    const val ENABLE_AQL2_WRITES: Boolean = false
+    const val ENABLE_AQL2_WRITES: Boolean = true
 
     private const val SLOT_SIZE = AqlRingBufferStore.SLOT_SIZE_BYTES
     private const val MAX_SAFE_DECODE_SLOTS = 2_000_000
@@ -92,9 +95,8 @@ object PinnedSliceCodec {
     }
 
     /**
-     * Encodes [slots] into the legacy uncompressed `AQLP` format (the active writer while
-     * [ENABLE_AQL2_WRITES] is false in `0.6.x`, and retained for interoperability/testing
-     * once `AQL2` writes are enabled).
+     * Encodes [slots] into the legacy uncompressed `AQLP` format (retained for interoperability
+     * and testing now that [ENABLE_AQL2_WRITES] is enabled in `0.7.0+`).
      */
     fun encodeLegacyAqlp(slots: List<AqlRingBufferStore.RingSlotRecord>): ByteArray {
         val buf = ByteBuffer.allocate(8 + slots.size * SLOT_SIZE).order(ByteOrder.LITTLE_ENDIAN)

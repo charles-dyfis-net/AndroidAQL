@@ -1,4 +1,5 @@
+v0.7.0:
+• Enabled lossless compressed AQL2 storage for pinned trips (typically 5–6× smaller), fitting years of pinned history inside Android's 25 MB Auto Backup quota.
+• Existing pinned trips automatically compact in the background on upgrade with zero interruption to viewing or editing.
 v0.6.4:
-• Added forward-compatible read support for the upcoming compact pinned-trip archive format so backups from newer versions open safely.
-• Fixed crashes when opening, trimming, or restarting with very large (11+ day / >2 MB) pinned trips.
-• Preserved all samples when merging adjacent or overlapping pinned trips, and added storage-error safeguards for pinning and trimming.
+• Fixed crashes with very large (11+ day / >2 MB) pinned trips, preserved both trips' samples on merge, and added pinned-storage error guards.

@@ -360,138 +360,141 @@ class MetadataDatabaseRotationTest {
                     gpsAccuracyMX10 = if (i % 4 == 0) AqlRingBufferStore.SENTINEL_UINT16 else 120
                 )
             }
-            // 1. Phase 1 (0.6.x read-ready): new pinned writes default to legacy AQLP and stay
-            //    uncompacted during coalesce when ENABLE_AQL2_WRITES is false.
-            assertFalse(PinnedSliceCodec.ENABLE_AQL2_WRITES)
+            // 1. Phase 2 (0.7.0+): new pinned writes default to compressed AQL2 (>5x smaller than raw),
+            //    support header-only counts, cross-chunk range queries, and boundary-only trimming.
+            assertTrue(PinnedSliceCodec.ENABLE_AQL2_WRITES)
             val startTs = slots.first().bucketEpochSec
             val endTs = slots.last().bucketEpochSec
             val importedId = db.createImportedExcursion(
                 deviceId = dev.id,
                 startEpochSec = startTs,
                 endEpochSec = endTs,
-                title = "Phase 1 Legacy-Write Trip",
+                title = "Compressed AQL2 Trip",
                 notes = "",
                 isPinned = true,
                 slices = listOf(ImportedSliceSpec(startTs, endTs, "Full", "", true)),
                 pinnedSlots = slots
             )
 
-            val phase1Blob = db.readableDatabase.rawQuery(
+            val storedAql2Blob = db.readableDatabase.rawQuery(
                 "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ?",
                 arrayOf(importedId.toString())
             ).use { c ->
                 assertTrue(c.moveToFirst())
                 c.getBlob(0)
             }
-            assertTrue(PinnedSliceCodec.isLegacyAqlpBlob(phase1Blob))
+            assertTrue(PinnedSliceCodec.isAql2Blob(storedAql2Blob))
+            assertTrue(
+                "Expected > 5x AQL2 compression ratio, got ${storedAql2Blob.size} B for ${slots.size * 32} B raw",
+                storedAql2Blob.size * 5 < slots.size * AqlRingBufferStore.SLOT_SIZE_BYTES
+            )
             assertEquals(slots.size, db.getPinnedSlotCountForExcursion(importedId))
             assertEquals(slots, db.getPinnedSlotsForExcursion(importedId))
 
-            // Coalesce must leave AQLP untouched in Phase 1 (no premature AQL2 emission)
-            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = endTs + 3600L)
-            val afterCoalesceBlob = db.readableDatabase.rawQuery(
-                "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ?",
-                arrayOf(importedId.toString())
-            ).use { c ->
-                assertTrue(c.moveToFirst())
-                c.getBlob(0)
-            }
-            assertTrue(PinnedSliceCodec.isLegacyAqlpBlob(afterCoalesceBlob))
-
-            // 2. Forward-compatibility: a 0.7.0 multi-chunk AQL2 blob restored onto 0.6.x is read,
-            //    counted, range-queried, preserved through coalesce, and trimmed without data loss.
-            val futureExcId = db.createImportedExcursion(
-                deviceId = dev.id,
-                startEpochSec = startTs,
-                endEpochSec = endTs,
-                title = "Restored 0.7.0 AQL2 Trip",
-                notes = "",
-                isPinned = true,
-                slices = listOf(ImportedSliceSpec(startTs, endTs, "Full", "", true)),
-                pinnedSlots = null
-            )
-            val aql2Blob = PinnedSliceCodec.encode(slots)
-            assertTrue(PinnedSliceCodec.isAql2Blob(aql2Blob))
-            assertTrue(
-                "Expected > 5x AQL2 compression ratio, got ${aql2Blob.size} B for ${slots.size * 32} B raw",
-                aql2Blob.size * 5 < slots.size * AqlRingBufferStore.SLOT_SIZE_BYTES
-            )
-            db.writableDatabase.insert(
-                "pinned_slice_data",
-                null,
-                ContentValues().apply {
-                    put("excursion_id", futureExcId)
-                    putNull("slice_id")
-                    put("start_epoch_sec", startTs)
-                    put("end_epoch_sec", endTs)
-                    put("raw_samples_payload", aql2Blob)
-                }
-            )
-
-            assertEquals(slots.size, db.getPinnedSlotCountForExcursion(futureExcId))
-            assertEquals(slots, db.getPinnedSlotsForExcursion(futureExcId))
-
-            // Coalesce must preserve the restored AQL2 trip intact (no silent truncation/emptying)
-            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = endTs + 3600L)
-            assertEquals(slots.size, db.getPinnedSlotCountForExcursion(futureExcId))
-
             // Range query across chunk boundary (chunk 0 -> chunk 1)
             val rangeSlots = db.getPinnedSlotsForExcursionInRange(
-                futureExcId,
+                importedId,
                 slots[950].bucketEpochSec,
                 slots[1150].bucketEpochSec
             )
             assertEquals(slots.subList(950, 1151), rangeSlots)
 
-            // Trim both ends of the restored AQL2 trip cleanly
-            assertTrue(db.trimExcursionStart(futureExcId, slots[1100].bucketEpochSec, ringStore))
-            assertTrue(db.trimExcursionEnd(futureExcId, slots[2100].bucketEpochSec, ringStore))
-            assertEquals(1001, db.getPinnedSlotCountForExcursion(futureExcId))
-            assertEquals(slots.subList(1100, 2101), db.getPinnedSlotsForExcursion(futureExcId))
-
-            // 3. One-shot background compaction stays disabled by default in Phase 1, and when
-            //    forced runs off-thread to upgrade legacy AQLP rows to compact AQL2 cleanly.
-            assertFalse(db.startLegacyPinnedCompactionIfNeeded(force = false))
-            val latch = CountDownLatch(1)
-            val compactedAsync = AtomicInteger(-1)
-            assertTrue(
-                db.startLegacyPinnedCompactionIfNeeded(force = true) { count ->
-                    compactedAsync.set(count)
-                    latch.countDown()
-                }
-            )
-            assertTrue("Timed out waiting for background compaction", latch.await(10, TimeUnit.SECONDS))
-            assertTrue(compactedAsync.get() >= 1)
-            // Once all legacy rows are compacted, subsequent calls must not spawn another thread
-            assertFalse(db.startLegacyPinnedCompactionIfNeeded(force = true))
-
-            val upgradedBlob = db.readableDatabase.rawQuery(
+            // Trim both ends of the AQL2 trip cleanly (payload stays AQL2 and shrinks)
+            assertTrue(db.trimExcursionStart(importedId, slots[1100].bucketEpochSec, ringStore))
+            assertTrue(db.trimExcursionEnd(importedId, slots[2100].bucketEpochSec, ringStore))
+            assertEquals(1001, db.getPinnedSlotCountForExcursion(importedId))
+            assertEquals(slots.subList(1100, 2101), db.getPinnedSlotsForExcursion(importedId))
+            val trimmedAql2Blob = db.readableDatabase.rawQuery(
                 "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ?",
                 arrayOf(importedId.toString())
             ).use { c ->
                 assertTrue(c.moveToFirst())
                 c.getBlob(0)
             }
-            assertTrue(PinnedSliceCodec.isAql2Blob(upgradedBlob))
-            assertTrue(upgradedBlob.size * 5 < phase1Blob.size)
-            assertEquals(slots.size, db.getPinnedSlotCountForExcursion(importedId))
-            assertEquals(slots, db.getPinnedSlotsForExcursion(importedId))
+            assertTrue(PinnedSliceCodec.isAql2Blob(trimmedAql2Blob))
+            assertTrue(trimmedAql2Blob.size < storedAql2Blob.size)
 
-            // 4. Optimistic concurrency guards: concurrent delete, unpin, or trim during off-thread
+            // 2. Legacy uncompressed AQLP rows from 0.6.x decode seamlessly and compact automatically
+            //    off-thread via startLegacyPinnedCompactionIfNeeded(force = false) in 0.7.0+.
+            val legacyExcId = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = startTs,
+                endEpochSec = endTs,
+                title = "Legacy 0.6.x AQLP Trip",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(startTs, endTs, "Full", "", true)),
+                pinnedSlots = null
+            )
+            val legacyAqlpBlob = PinnedSliceCodec.encodeLegacyAqlp(slots)
+            db.writableDatabase.insertOrThrow(
+                "pinned_slice_data",
+                null,
+                ContentValues().apply {
+                    put("excursion_id", legacyExcId)
+                    putNull("slice_id")
+                    put("start_epoch_sec", startTs)
+                    put("end_epoch_sec", endTs)
+                    put("raw_samples_payload", legacyAqlpBlob)
+                }
+            )
+            assertEquals(slots.size, db.getPinnedSlotCountForExcursion(legacyExcId))
+            assertEquals(slots, db.getPinnedSlotsForExcursion(legacyExcId))
+
+            val latch = CountDownLatch(1)
+            val compactedAsync = AtomicInteger(-1)
+            assertTrue(
+                db.startLegacyPinnedCompactionIfNeeded(force = false) { count ->
+                    compactedAsync.set(count)
+                    latch.countDown()
+                }
+            )
+            assertTrue("Timed out waiting for background compaction", latch.await(10, TimeUnit.SECONDS))
+            assertEquals(1, compactedAsync.get())
+            // Once all legacy rows are compacted, subsequent calls must not spawn another thread
+            assertFalse(db.startLegacyPinnedCompactionIfNeeded(force = false))
+
+            val upgradedBlob = db.readableDatabase.rawQuery(
+                "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ?",
+                arrayOf(legacyExcId.toString())
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                c.getBlob(0)
+            }
+            assertTrue(PinnedSliceCodec.isAql2Blob(upgradedBlob))
+            assertTrue(upgradedBlob.size * 5 < legacyAqlpBlob.size)
+            assertEquals(slots.size, db.getPinnedSlotCountForExcursion(legacyExcId))
+            assertEquals(slots, db.getPinnedSlotsForExcursion(legacyExcId))
+
+            // 3. Optimistic concurrency guards: concurrent delete, unpin, or trim during off-thread
             //    compression must abort the stale compaction commit without resurrecting or clobbering data.
             val smallSlots = slots.subList(0, 120)
             val sStart = smallSlots.first().bucketEpochSec
             val sEnd = smallSlots.last().bucketEpochSec
-            fun seedLegacyTrip(title: String): Long = db.createImportedExcursion(
-                deviceId = dev.id,
-                startEpochSec = sStart,
-                endEpochSec = sEnd,
-                title = title,
-                notes = "",
-                isPinned = true,
-                slices = listOf(ImportedSliceSpec(sStart, sEnd, "Seg", "", true)),
-                pinnedSlots = smallSlots
-            )
+            fun seedLegacyTrip(title: String): Long {
+                val id = db.createImportedExcursion(
+                    deviceId = dev.id,
+                    startEpochSec = sStart,
+                    endEpochSec = sEnd,
+                    title = title,
+                    notes = "",
+                    isPinned = true,
+                    slices = listOf(ImportedSliceSpec(sStart, sEnd, "Seg", "", true)),
+                    pinnedSlots = null
+                )
+                db.writableDatabase.insertOrThrow(
+                    "pinned_slice_data",
+                    null,
+                    ContentValues().apply {
+                        put("excursion_id", id)
+                        putNull("slice_id")
+                        put("start_epoch_sec", sStart)
+                        put("end_epoch_sec", sEnd)
+                        put("raw_samples_payload", PinnedSliceCodec.encodeLegacyAqlp(smallSlots))
+                    }
+                )
+                return id
+            }
 
             // 4a. Concurrent delete -> compaction aborts, no resurrected pinned rows
             val delId = seedLegacyTrip("Race Delete")
@@ -587,8 +590,8 @@ class MetadataDatabaseRotationTest {
             val dupDecoded = db.getPinnedSlotsForExcursion(dupExcId)!!
             assertEquals(listOf(500, 650, 700), dupDecoded.map { it.co2PpmMean })
 
-            // Finding #1: Trimming a 75,000-slot (~13-day) single-row AQL2 trip in Phase 1 splits into
-            // multiple AQLP rows each <= DEFAULT_MAX_ROW_PAYLOAD_BYTES and reads back cleanly
+            // Finding #1: Trimming a 75,000-slot (~13-day) single-row AQL2 trip keeps every row
+            // <= DEFAULT_MAX_ROW_PAYLOAD_BYTES and compactly compressed as AQL2 in 0.7.0+
             val bigSlots = List(75_000) { i -> makeSlot(baseTs + 10_000L * 15L + i * 15L, 550 + (i % 60)) }
             val bigStart = bigSlots.first().bucketEpochSec
             val bigEnd = bigSlots.last().bucketEpochSec
@@ -627,8 +630,9 @@ class MetadataDatabaseRotationTest {
             ).use { c ->
                 while (c.moveToNext()) rowSizes.add(c.getInt(0))
             }
-            assertTrue("Expected >= 4 split AQLP rows, got ${rowSizes.size}", rowSizes.size >= 4)
+            assertTrue(rowSizes.isNotEmpty())
             assertTrue(rowSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            assertTrue(rowSizes.sum() * 5 < 74_980 * AqlRingBufferStore.SLOT_SIZE_BYTES)
             assertEquals(74_980, db.getPinnedSlotCountForExcursion(bigExcId))
             val bigReadBack = db.getPinnedSlotsForExcursion(bigExcId)!!
             assertEquals(74_980, bigReadBack.size)
@@ -1274,8 +1278,9 @@ class MetadataDatabaseRotationTest {
             )
             assertEquals(slotCount - 50, db.getPinnedSlotCountForExcursion(tripId))
             val inPlaceSizes = readRowSizes(tripId)
-            assertTrue("Expected split AQLP rows <= 512 KiB, got $inPlaceSizes", inPlaceSizes.size >= 4)
+            assertTrue(inPlaceSizes.isNotEmpty())
             assertTrue(inPlaceSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            assertTrue(inPlaceSizes.sum() * 5 < oversizedAqlp.size)
             val trimmedRead = db.getPinnedSlotsForExcursion(tripId)!!
             assertEquals(slotCount - 50, trimmedRead.size)
             assertEquals(slots[50], trimmedRead.first())
@@ -1294,8 +1299,9 @@ class MetadataDatabaseRotationTest {
             db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = extraTs + 60L)
             assertEquals(slotCount + 1, db.getPinnedSlotCountForExcursion(repinId))
             val repinSizes = readRowSizes(repinId)
-            assertTrue("Expected coalesce re-pin to split oversized row, got $repinSizes", repinSizes.size >= 4)
+            assertTrue(repinSizes.isNotEmpty())
             assertTrue(repinSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            assertTrue(repinSizes.sum() * 5 < oversizedAqlp.size)
             val repinRead = db.getPinnedSlotsForExcursion(repinId)!!
             assertEquals(slotCount + 1, repinRead.size)
             assertEquals(extraTs, repinRead.last().bucketEpochSec)
@@ -1311,8 +1317,9 @@ class MetadataDatabaseRotationTest {
             )
             assertEquals(slotCount + 1 - 50, db.getPinnedSlotCountForExcursion(fallbackId))
             val fallbackSizes = readRowSizes(fallbackId)
-            assertTrue("Expected trim fallback to split oversized row, got $fallbackSizes", fallbackSizes.size >= 4)
+            assertTrue(fallbackSizes.isNotEmpty())
             assertTrue(fallbackSizes.all { it <= PinnedSliceCodec.DEFAULT_MAX_ROW_PAYLOAD_BYTES })
+            assertTrue(fallbackSizes.sum() * 5 < oversizedAqlp.size)
             val fallbackRead = db.getPinnedSlotsForExcursion(fallbackId)!!
             assertEquals(slotCount + 1 - 50, fallbackRead.size)
             assertEquals(slots[50], fallbackRead.first())

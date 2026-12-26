@@ -314,21 +314,31 @@ class PinnedSliceCodecTest {
         assertTrue(PinnedSliceCodec.isAql2Blob(trimmedLegacyToAql2.rows.single().payload))
         assertEquals(slots.subList(50, 401), PinnedSliceCodec.decode(trimmedLegacyToAql2.rows.single().payload))
 
-        // Phase 1 (0.6.x read-ready) defaults: emit legacy AQLP while reading/trimming AQL2 cleanly
-        assertFalse(PinnedSliceCodec.ENABLE_AQL2_WRITES)
+        // Phase 2 (0.7.0+) defaults: emit compressed AQL2 on encode and trim
+        assertTrue(PinnedSliceCodec.ENABLE_AQL2_WRITES)
         val defaultEncoded = AqlRingBufferStore.encodePinnedBlob(slots)
-        assertTrue(PinnedSliceCodec.isLegacyAqlpBlob(defaultEncoded))
+        assertTrue(PinnedSliceCodec.isAql2Blob(defaultEncoded))
         assertEquals(slots, AqlRingBufferStore.decodePinnedBlob(defaultEncoded))
 
-        val aql2FromFuture = PinnedSliceCodec.encode(slots)
-        val trimmedFutureInPhase1 = PinnedSliceCodec.trimRange(
-            aql2FromFuture,
+        val trimmedDefault = PinnedSliceCodec.trimRange(
+            defaultEncoded,
             slots[50].bucketEpochSec,
             slots[400].bucketEpochSec
         ) as PinnedSliceCodec.TrimResult.Trimmed
-        assertEquals(1, trimmedFutureInPhase1.rows.size)
-        assertTrue(PinnedSliceCodec.isLegacyAqlpBlob(trimmedFutureInPhase1.rows.single().payload))
-        assertEquals(slots.subList(50, 401), PinnedSliceCodec.decode(trimmedFutureInPhase1.rows.single().payload))
+        assertEquals(1, trimmedDefault.rows.size)
+        assertTrue(PinnedSliceCodec.isAql2Blob(trimmedDefault.rows.single().payload))
+        assertEquals(slots.subList(50, 401), PinnedSliceCodec.decode(trimmedDefault.rows.single().payload))
+
+        // Explicit writeCompressed=false trims AQL2 back to legacy AQLP cleanly
+        val trimmedLegacyOut = PinnedSliceCodec.trimRange(
+            defaultEncoded,
+            slots[50].bucketEpochSec,
+            slots[400].bucketEpochSec,
+            writeCompressed = false
+        ) as PinnedSliceCodec.TrimResult.Trimmed
+        assertEquals(1, trimmedLegacyOut.rows.size)
+        assertTrue(PinnedSliceCodec.isLegacyAqlpBlob(trimmedLegacyOut.rows.single().payload))
+        assertEquals(slots.subList(50, 401), PinnedSliceCodec.decode(trimmedLegacyOut.rows.single().payload))
 
         // Finding #1: trimming a large AQL2 blob with writeCompressed=false splits AQLP rows <= 512 KiB
         val largeSlots = generateRealisticSlots(20_000)
