@@ -938,4 +938,244 @@ class MetadataDatabaseRotationTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testCoalesceMergePreservesSecondTripsPinnedAndUnreadablePayloads() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_merge_pinned_${System.nanoTime()}.db"
+        val tmpDir = Files.createTempDirectory("aql_merge_pinned").toFile()
+        val db = MetadataDatabase(context, dbName)
+        val ringStore = AqlRingBufferStore(File(tmpDir, "ring.aqlring"), 1L, compactSpecs())
+        try {
+            val dev = db.upsertMonitorDevice("EC:4D:3E:7D:79:BC", "CGDN1", "Monitor")
+            val baseTs = (1_790_000_000L / 15L) * 15L // far outside empty ring
+
+            fun makeSlot(ts: Long, co2: Int): AqlRingBufferStore.RingSlotRecord =
+                AqlRingBufferStore.RingSlotRecord(
+                    bucketEpochSec = ts,
+                    sampleCount = 2,
+                    knownPlaceId = 0,
+                    co2PpmMean = co2,
+                    co2PpmMin = co2,
+                    co2PpmMax = co2,
+                    pm25MeanX10 = 30,
+                    pm25Max = 3,
+                    pm10MeanX10 = 40,
+                    pm10Max = 4,
+                    tempCMeanX10 = 210,
+                    humidityMeanX10 = 450,
+                    batteryPctLast = 88,
+                    rssiDbmLast = -58,
+                    speedMpsX100 = 120,
+                    gpsAccuracyMX10 = 90
+                )
+
+            // 1. Adjacent pinned trips (60s apart, empty ring): merge must keep BOTH trips' samples
+            val trip1Slots = List(10) { i -> makeSlot(baseTs + i * 15L, 600 + i) }
+            val trip2Start = trip1Slots.last().bucketEpochSec + 60L
+            val trip2Slots = List(10) { i -> makeSlot(trip2Start + i * 15L, 800 + i) }
+
+            val adj1 = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = trip1Slots.first().bucketEpochSec,
+                endEpochSec = trip1Slots.last().bucketEpochSec,
+                title = "Imported Leg 1",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(trip1Slots.first().bucketEpochSec, trip1Slots.last().bucketEpochSec, "Leg 1", "", true)),
+                pinnedSlots = trip1Slots
+            )
+            db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = trip2Slots.first().bucketEpochSec,
+                endEpochSec = trip2Slots.last().bucketEpochSec,
+                title = "Imported Leg 2",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(trip2Slots.first().bucketEpochSec, trip2Slots.last().bucketEpochSec, "Leg 2", "", true)),
+                pinnedSlots = trip2Slots
+            )
+
+            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = trip2Slots.last().bucketEpochSec + 86_400L * 20L)
+
+            val afterAdj = db.getExcursions()
+            assertEquals(1, afterAdj.size)
+            assertEquals(adj1, afterAdj.single().id)
+            assertTrue(afterAdj.single().isPinned)
+            assertEquals(trip1Slots + trip2Slots, db.getPinnedSlotsForExcursion(adj1))
+            db.deleteExcursion(adj1)
+
+            // 2. Pinned trip contained inside an unpinned trip (empty ring): outer becomes pinned and
+            //    retains the inner trip's pinned samples
+            val outerStart = baseTs + 10_000L * 15L
+            val outerEnd = outerStart + 600L
+            val innerSlots = List(8) { i -> makeSlot(outerStart + 120L + i * 15L, 900 + i) }
+            val outerExc = db.startExcursion(dev.id, outerStart, "Unpinned Outer", isManual = true)
+            db.updateOngoingExcursionEnd(outerExc.id, outerEnd, closeExcursion = true)
+            db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = innerSlots.first().bucketEpochSec,
+                endEpochSec = innerSlots.last().bucketEpochSec,
+                title = "Pinned Inner",
+                notes = "",
+                isPinned = true,
+                slices = listOf(
+                    ImportedSliceSpec(
+                        innerSlots.first().bucketEpochSec,
+                        innerSlots.last().bucketEpochSec,
+                        MetadataDatabase.DEFAULT_SLICE_LABEL,
+                        "",
+                        true
+                    )
+                ),
+                pinnedSlots = innerSlots
+            )
+
+            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = outerEnd + 86_400L * 20L)
+
+            val afterContained = db.getExcursions()
+            assertEquals(1, afterContained.size)
+            assertEquals(outerExc.id, afterContained.single().id)
+            assertTrue(afterContained.single().isPinned)
+            assertEquals(innerSlots, db.getPinnedSlotsForExcursion(outerExc.id))
+            db.deleteExcursion(outerExc.id)
+
+            // 3. Adjacent merge where the second trip has an unreadable AQL2 v2 blob: re-parenting
+            //    preserves the exact unreadable payload on the surviving trip
+            val uStart1 = baseTs + 20_000L * 15L
+            val uSlots1 = List(6) { i -> makeSlot(uStart1 + i * 15L, 620 + i) }
+            val uStart2 = uSlots1.last().bucketEpochSec + 45L
+            val uSlots2 = List(6) { i -> makeSlot(uStart2 + i * 15L, 720 + i) }
+            val v2Payload = PinnedSliceCodec.encode(uSlots2).also { it[4] = 2.toByte() }
+
+            val keepId = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = uSlots1.first().bucketEpochSec,
+                endEpochSec = uSlots1.last().bucketEpochSec,
+                title = "Readable First",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(uSlots1.first().bucketEpochSec, uSlots1.last().bucketEpochSec, "A", "", true)),
+                pinnedSlots = uSlots1
+            )
+            val secondId = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = uSlots2.first().bucketEpochSec,
+                endEpochSec = uSlots2.last().bucketEpochSec,
+                title = "Future V2 Second",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(uSlots2.first().bucketEpochSec, uSlots2.last().bucketEpochSec, "B", "", true)),
+                pinnedSlots = null
+            )
+            db.writableDatabase.insertOrThrow(
+                "pinned_slice_data",
+                null,
+                ContentValues().apply {
+                    put("excursion_id", secondId)
+                    putNull("slice_id")
+                    put("start_epoch_sec", uSlots2.first().bucketEpochSec)
+                    put("end_epoch_sec", uSlots2.last().bucketEpochSec)
+                    put("raw_samples_payload", v2Payload)
+                }
+            )
+
+            db.coalesceMicroExcursionsAndRestoreRingPlaceIds(ringStore, nowSec = uSlots2.last().bucketEpochSec + 86_400L * 20L)
+
+            assertEquals(listOf(keepId), db.getExcursions().map { it.id })
+            val blobsAfterMerge = ArrayList<ByteArray>()
+            db.readableDatabase.rawQuery(
+                "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+                arrayOf(keepId.toString())
+            ).use { c ->
+                while (c.moveToNext()) blobsAfterMerge.add(c.getBlob(0))
+            }
+            assertEquals(2, blobsAfterMerge.size)
+            assertArrayEquals(v2Payload, blobsAfterMerge[1])
+            assertEquals(uSlots1, db.getPinnedSlotsForExcursion(keepId))
+            db.deleteExcursion(keepId)
+
+            // 4. Failed merge write (simulated SQLite error) must not escape coalesce, must roll back
+            //    cleanly leaving both trips intact, and must not corrupt current loop state.
+            val failStart1 = baseTs + 30_000L * 15L
+            val failSlots1 = List(6) { i -> makeSlot(failStart1 + i * 15L, 640 + i) }
+            val failStart2 = failSlots1.last().bucketEpochSec + 45L
+            val failSlots2 = List(6) { i -> makeSlot(failStart2 + i * 15L, 740 + i) }
+            val failId1 = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = failSlots1.first().bucketEpochSec,
+                endEpochSec = failSlots1.last().bucketEpochSec,
+                title = "Fail Merge 1",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(failSlots1.first().bucketEpochSec, failSlots1.last().bucketEpochSec, "A", "", true)),
+                pinnedSlots = failSlots1
+            )
+            val failId2 = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = failSlots2.first().bucketEpochSec,
+                endEpochSec = failSlots2.last().bucketEpochSec,
+                title = "Fail Merge 2",
+                notes = "",
+                isPinned = true,
+                slices = listOf(ImportedSliceSpec(failSlots2.first().bucketEpochSec, failSlots2.last().bucketEpochSec, "B", "", true)),
+                pinnedSlots = failSlots2
+            )
+            val failOuterStart = baseTs + 40_000L * 15L
+            val failOuterEnd = failOuterStart + 600L
+            val failOuter = db.startExcursion(dev.id, failOuterStart, "Fail Contained Outer", isManual = true)
+            db.updateOngoingExcursionEnd(failOuter.id, failOuterEnd, closeExcursion = true)
+            val failInnerSlots = List(6) { i -> makeSlot(failOuterStart + 120L + i * 15L, 840 + i) }
+            val failInnerId = db.createImportedExcursion(
+                deviceId = dev.id,
+                startEpochSec = failInnerSlots.first().bucketEpochSec,
+                endEpochSec = failInnerSlots.last().bucketEpochSec,
+                title = "Fail Contained Inner",
+                notes = "",
+                isPinned = true,
+                slices = listOf(
+                    ImportedSliceSpec(
+                        failInnerSlots.first().bucketEpochSec,
+                        failInnerSlots.last().bucketEpochSec,
+                        MetadataDatabase.DEFAULT_SLICE_LABEL,
+                        "",
+                        true
+                    )
+                ),
+                pinnedSlots = failInnerSlots
+            )
+            db.writableDatabase.execSQL(
+                """
+                CREATE TEMP TRIGGER fail_merge_reparent
+                BEFORE UPDATE ON pinned_slice_data
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated_disk_full_merge');
+                END;
+                """.trimIndent()
+            )
+            try {
+                // Must NOT throw into caller (AqlCollectorService.onCreate)
+                db.coalesceMicroExcursionsAndRestoreRingPlaceIds(
+                    ringStore,
+                    nowSec = failOuterEnd + 86_400L * 20L
+                )
+            } finally {
+                db.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_merge_reparent")
+            }
+            // Adjacent pair rolled back cleanly with both trips and samples intact
+            val remainingIds = db.getExcursions().map { it.id }.toSet()
+            assertTrue(remainingIds.contains(failId1))
+            assertTrue(remainingIds.contains(failId2))
+            assertEquals(failSlots1, db.getPinnedSlotsForExcursion(failId1))
+            assertEquals(failSlots2, db.getPinnedSlotsForExcursion(failId2))
+            // Contained pair rolled back cleanly with inner pinned samples intact
+            assertTrue(remainingIds.contains(failInnerId))
+            assertEquals(failInnerSlots, db.getPinnedSlotsForExcursion(failInnerId))
+        } finally {
+            ringStore.close()
+            db.close()
+            context.deleteDatabase(dbName)
+            tmpDir.deleteRecursively()
+        }
+    }
 }

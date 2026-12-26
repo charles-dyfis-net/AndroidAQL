@@ -618,10 +618,33 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 if (next.startEpochSec >= current.startEpochSec && nextEnd <= currEnd && !nextHasCustomSlices) {
                     val mergedPinned = current.isPinned || next.isPinned
                     val mergedManual = current.isManual || next.isManual
-                    if (mergedManual && !current.isManual) {
-                        markExcursionManual(current.id)
+                    val mergedOk = try {
+                        db.beginTransaction()
+                        try {
+                            val currCv = ContentValues().apply {
+                                if (mergedPinned && !current.isPinned) put("is_pinned", 1)
+                                if (mergedManual && !current.isManual) put("is_manual", 1)
+                            }
+                            if (currCv.size() > 0) {
+                                db.update("excursion", currCv, "id = ?", arrayOf(current.id.toString()))
+                            }
+                            val reparentPinCv = ContentValues().apply { put("excursion_id", current.id) }
+                            db.update("pinned_slice_data", reparentPinCv, "excursion_id = ?", arrayOf(next.id.toString()))
+                            db.delete("session_slice", "excursion_id = ?", arrayOf(next.id.toString()))
+                            db.delete("excursion", "id = ?", arrayOf(next.id.toString()))
+                            db.setTransactionSuccessful()
+                            true
+                        } finally {
+                            db.endTransaction()
+                        }
+                    } catch (e: SQLiteException) {
+                        Log.w(TAG, "Coalesce contained merge failed for excursions ${current.id} and ${next.id}", e)
+                        false
                     }
-                    deleteExcursion(next.id)
+                    if (!mergedOk) {
+                        current = next
+                        continue
+                    }
                     if (mergedPinned) {
                         runCatching { setExcursionPinned(current.id, true, ringStore) }
                             .onFailure { e -> Log.w(TAG, "Coalesce re-pin failed for excursion ${current.id}", e) }
@@ -640,29 +663,48 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 val mergedTitle = if (nextDur > currDur) next.title else current.title
                 val mergedNotes = listOf(current.notes, next.notes).filter { it.isNotBlank() }.joinToString("\n")
 
-                val cv = ContentValues().apply {
-                    if (mergedEnd == null) putNull("end_epoch_sec") else put("end_epoch_sec", mergedEnd)
-                    put("is_pinned", if (mergedPinned) 1 else 0)
-                    put("is_manual", if (mergedManual) 1 else 0)
-                    put("title", mergedTitle)
-                    put("notes", mergedNotes)
-                }
-                db.update("excursion", cv, "id = ?", arrayOf(current.id.toString()))
+                val mergedOk = try {
+                    db.beginTransaction()
+                    try {
+                        val cv = ContentValues().apply {
+                            if (mergedEnd == null) putNull("end_epoch_sec") else put("end_epoch_sec", mergedEnd)
+                            put("is_pinned", if (mergedPinned) 1 else 0)
+                            put("is_manual", if (mergedManual) 1 else 0)
+                            put("title", mergedTitle)
+                            put("notes", mergedNotes)
+                        }
+                        db.update("excursion", cv, "id = ?", arrayOf(current.id.toString()))
 
-                // If next had custom slices (> 1 slice or labeled), re-parent them; otherwise extend current's last slice
-                if (nextHasCustomSlices) {
-                    val currSlices = getSlicesForExcursion(current.id)
-                    val lastCurrSlice = currSlices.lastOrNull()
-                    if (lastCurrSlice != null && nextSlices.first().startEpochSec > lastCurrSlice.startEpochSec) {
-                        val extCv = ContentValues().apply { put("end_epoch_sec", nextSlices.first().startEpochSec) }
-                        db.update("session_slice", extCv, "id = ?", arrayOf(lastCurrSlice.id.toString()))
+                        // If next had custom slices (> 1 slice or labeled), re-parent them; otherwise extend current's last slice
+                        if (nextHasCustomSlices) {
+                            val currSlices = getSlicesForExcursion(current.id)
+                            val lastCurrSlice = currSlices.lastOrNull()
+                            if (lastCurrSlice != null && nextSlices.first().startEpochSec > lastCurrSlice.startEpochSec) {
+                                val extCv = ContentValues().apply { put("end_epoch_sec", nextSlices.first().startEpochSec) }
+                                db.update("session_slice", extCv, "id = ?", arrayOf(lastCurrSlice.id.toString()))
+                            }
+                            val reparentCv = ContentValues().apply { put("excursion_id", current.id) }
+                            db.update("session_slice", reparentCv, "excursion_id = ?", arrayOf(next.id.toString()))
+                        } else {
+                            updateOngoingExcursionEnd(current.id, mergedEnd ?: next.startEpochSec, closeExcursion = false)
+                        }
+                        val reparentPinCv = ContentValues().apply { put("excursion_id", current.id) }
+                        db.update("pinned_slice_data", reparentPinCv, "excursion_id = ?", arrayOf(next.id.toString()))
+                        db.delete("session_slice", "excursion_id = ?", arrayOf(next.id.toString()))
+                        db.delete("excursion", "id = ?", arrayOf(next.id.toString()))
+                        db.setTransactionSuccessful()
+                        true
+                    } finally {
+                        db.endTransaction()
                     }
-                    val reparentCv = ContentValues().apply { put("excursion_id", current.id) }
-                    db.update("session_slice", reparentCv, "excursion_id = ?", arrayOf(next.id.toString()))
-                } else {
-                    updateOngoingExcursionEnd(current.id, mergedEnd ?: next.startEpochSec, closeExcursion = false)
+                } catch (e: SQLiteException) {
+                    Log.w(TAG, "Coalesce adjacent merge failed for excursions ${current.id} and ${next.id}", e)
+                    false
                 }
-                deleteExcursion(next.id)
+                if (!mergedOk) {
+                    current = next
+                    continue
+                }
                 current = current.copy(
                     endEpochSec = mergedEnd,
                     isPinned = mergedPinned,
@@ -671,7 +713,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                     notes = mergedNotes
                 )
                 if (mergedPinned) {
-                    setExcursionPinned(current.id, true, ringStore)
+                    runCatching { setExcursionPinned(current.id, true, ringStore) }
+                        .onFailure { e -> Log.w(TAG, "Coalesce re-pin failed for excursion ${current.id}", e) }
                 }
             } else {
                 current = next
