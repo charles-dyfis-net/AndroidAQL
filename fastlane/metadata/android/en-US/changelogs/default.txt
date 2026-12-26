@@ -1,8 +1,4 @@
-v0.6.3:
-• Battery Saver now uses 60 s offloaded BLE batching when GPS is off, cutting background wakeups 3× with zero loss in reading coverage.
-v0.6.2:
-• Fixed Deep Doze BLE batching and redundant scan restarts; narrowed MiBeacon matching to CGDN1.
-v0.6.1:
-• Backups skip exports/logs; clarified privacy wording.
-v0.6.0:
-• History view, rolling averages in notification, offloaded BLE batching, Battery Scan Profile, deferred writes, R8 shrinking.
+v0.6.4:
+• Added forward-compatible read support for the upcoming compact pinned-trip archive format so backups from newer versions open safely.
+• Fixed crashes when opening, trimming, or restarting with very large (11+ day / >2 MB) pinned trips.
+• Preserved all samples when merging adjacent or overlapping pinned trips, and added storage-error safeguards for pinning and trimming.
