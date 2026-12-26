@@ -23,6 +23,7 @@ import io.github.androidaql.storage.ExcursionRecord
 import io.github.androidaql.storage.MetadataDatabase
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
+import io.github.androidaql.storage.TrimExcursionResult
 import io.github.androidaql.util.TemperatureUnitFormatter
 import java.time.Instant
 import kotlin.math.abs
@@ -1117,14 +1118,14 @@ internal class TripsTabController(
             }
             return
         }
-        svc.metadataDb.setExcursionPinned(exc.id, newPinned, svc.ringStore)
+        val saved = svc.metadataDb.setExcursionPinned(exc.id, newPinned, svc.ringStore)
         refresh(svc)
         Toast.makeText(
             context,
-            if (newPinned) {
-                context.getString(R.string.toast_trip_pinned)
-            } else {
-                context.getString(R.string.toast_trip_unpinned_retention)
+            when {
+                !saved -> context.getString(R.string.toast_pin_storage_error)
+                newPinned -> context.getString(R.string.toast_trip_pinned)
+                else -> context.getString(R.string.toast_trip_unpinned_retention)
             },
             Toast.LENGTH_SHORT
         ).show()
@@ -1264,15 +1265,20 @@ internal class TripsTabController(
 
     private fun applyExcursionTrim(excursionId: Long, boundaryEpochSec: Long, trimStart: Boolean) {
         val svc = callbacks.getCollectorService() ?: return
-        val ok = if (trimStart) {
-            svc.metadataDb.trimExcursionStart(excursionId, boundaryEpochSec, svc.ringStore)
+        val result = if (trimStart) {
+            svc.metadataDb.trimExcursionStartWithResult(excursionId, boundaryEpochSec, svc.ringStore)
         } else {
-            val trimmed = svc.metadataDb.trimExcursionEnd(excursionId, boundaryEpochSec, svc.ringStore)
-            if (trimmed) svc.detachActiveExcursionIfMatching(excursionId)
-            trimmed
+            val res = svc.metadataDb.trimExcursionEndWithResult(excursionId, boundaryEpochSec, svc.ringStore)
+            if (res == TrimExcursionResult.TRIMMED) svc.detachActiveExcursionIfMatching(excursionId)
+            res
         }
-        if (!ok) {
-            Toast.makeText(context, context.getString(R.string.toast_trim_outside_bounds), Toast.LENGTH_SHORT).show()
+        if (result != TrimExcursionResult.TRIMMED) {
+            val msgRes = when (result) {
+                TrimExcursionResult.UNREADABLE_PINNED_DATA -> R.string.toast_trim_unreadable_pinned
+                TrimExcursionResult.STORAGE_ERROR -> R.string.toast_trim_storage_error
+                else -> R.string.toast_trim_outside_bounds
+            }
+            Toast.makeText(context, context.getString(msgRes), Toast.LENGTH_SHORT).show()
             return
         }
         dualPaneSlicerView.selectedDividerIndex = -1
@@ -1372,12 +1378,17 @@ internal class TripsTabController(
         )
         val exc = svc.metadataDb.startExcursion(deviceId = 1L, startEpochSec = startSec, title = title, isManual = true)
         svc.metadataDb.updateOngoingExcursionEnd(exc.id, endSec, closeExcursion = true, ringStore = svc.ringStore)
-        svc.metadataDb.setExcursionPinned(exc.id, true, svc.ringStore)
+        val pinned = svc.metadataDb.setExcursionPinned(exc.id, true, svc.ringStore)
         customWindowStartEpochSec = null
         customWindowEndEpochSec = null
         selectedExcursionId = exc.id
         refresh(svc)
-        Toast.makeText(context, context.getString(R.string.toast_carved_pinned, title), Toast.LENGTH_SHORT).show()
+        val toastMsg = if (pinned) {
+            context.getString(R.string.toast_carved_pinned, title)
+        } else {
+            context.getString(R.string.toast_pin_storage_error)
+        }
+        Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
     companion object {

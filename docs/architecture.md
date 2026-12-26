@@ -53,7 +53,7 @@ All application code resides under `app/src/main/java/io/github/androidaql/`:
 | :--- | :--- | :--- |
 | `ble` | Wire-protocol decoding & frame assembly | `QingpingBleParser`, `QingpingFrameAssembler` |
 | `engine` | Pure telemetry, movement, and alert logic | `ExcursionStateMachine`, `GpsMovementFilter`, `StepMovementEstimator`, `AlertEvaluator`, `RollingAverageTracker` |
-| `storage` | Fixed-size binary ring buffer & SQLite metadata | `AqlRingBufferStore`, `MetadataDatabase`, `DailySummaryEngine` |
+| `storage` | Fixed-size binary ring buffer, compressed pinned codec & SQLite metadata | `AqlRingBufferStore`, `PinnedSliceCodec`, `MetadataDatabase`, `DailySummaryEngine` |
 | `export` | Self-contained 4-sheet OOXML `.xlsx` I/O | `XlsxWorkbook`, `XlsxExporter`, `XlsxImporter` |
 | `util` | Shared diagnostics & unit formatting | `HardwareDiagnosticLogger`, `TemperatureUnitFormatter` |
 | `service` | Background collection, GATT, notifications & harnesses | `AqlCollectorService`, `BleScanController`, `GattSessionController`, `QingpingGattProtocol`, `MovementCollector`, `WifiContextResolver`, `ServiceNotificationManager`, `CollectorPolicies`, `ServicePreferences` (`HotUiPrefsCache`), `CompanionDeviceHelper`, `AqlCompanionDeviceService`, `AqlAutoStartReceiver`, `AlertActionReceiver`, lazy `DemoReplayAndSeeder` / `DevCommandHandler` |
@@ -92,7 +92,7 @@ All application code resides under `app/src/main/java/io/github/androidaql/`:
 | [`docs/implementation/ui.md`](implementation/ui.md) | `ui/` collaborator map and UI performance/correctness guardrails |
 | [`docs/implementation/service.md`](implementation/service.md) | `service/` collaborator map and service/BLE battery guardrails |
 | [`docs/implementation/battery_benchmarking.md`](implementation/battery_benchmarking.md) | Real-hardware battery and `.aqlring` slot-coverage benchmarking playbook |
-| [`docs/binary_storage_format.md`](binary_storage_format.md) | Byte-level layout of `.aqlring` binary ring buffers and `AQLP` pinned blobs |
+| [`docs/binary_storage_format.md`](binary_storage_format.md) | Byte-level layout of `.aqlring` binary ring buffers and `AQL2` / legacy `AQLP` pinned blobs |
 | [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) | Contract for 4-sheet OOXML `.xlsx` trip exports and imports |
 | [`docs/hardware_observations.md`](hardware_observations.md) | `CGDN1` radio, BLE advertisement, and GATT protocol observations |
 | [`docs/RELEASE.md`](RELEASE.md) | Nix devShell, release signing, and Play Store publishing workflow |

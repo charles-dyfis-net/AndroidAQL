@@ -469,6 +469,7 @@
     <string name="toast_demo_replay_stopped">Stopped Live Demo Replay</string>
     <string name="toast_trip_pinned">📌 Trip pinned forever</string>
     <string name="toast_trip_unpinned_retention">Trip set to 14-day history retention</string>
+    <string name="toast_pin_storage_error">Could not update pinned trip. Check available storage and try again.</string>
     <string name="toast_carved_pinned">📌 Carved &amp; Pinned Trip: %1$s</string>
     <string name="toast_monitor_already_linked">Monitor is already linked</string>
     <string name="toast_companion_not_supported">Automatic monitor detection is not supported on this device</string>
@@ -489,6 +490,8 @@
     <string name="toast_split_switched_cursor">Switched to 🎯 Split Cursor — aim inside the segment and tap ✂️ Split.</string>
     <string name="toast_split_tap_inside">Tap inside a segment (between dividers) on the chart to place the split cursor.</string>
     <string name="toast_trim_outside_bounds">Cannot trim outside the current trip bounds.</string>
+    <string name="toast_trim_unreadable_pinned">Cannot trim this trip because its saved samples require a newer app version or could not be read.</string>
+    <string name="toast_trim_storage_error">Could not save trimmed trip. Check available storage and try again.</string>
     <string name="toast_note_saved">📝 Saved note at %1$s</string>
     <string name="toast_note_deleted">Deleted note</string>
     <string name="toast_promote_split_done">✂️ Created draggable divider ⇔ %1$d|%2$d</string>

@@ -3,7 +3,11 @@ package io.github.androidaql.storage
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import android.util.Log
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class BleCollectionMode(val displayName: String, val description: String) {
     PERIODIC_GATT_KEEPALIVE(
@@ -80,6 +84,13 @@ data class ImportedSliceSpec(
     val includeInExport: Boolean = true
 )
 
+enum class TrimExcursionResult {
+    TRIMMED,
+    OUTSIDE_BOUNDS,
+    UNREADABLE_PINNED_DATA,
+    STORAGE_ERROR
+}
+
 /**
  * Relational metadata store using Android's SQLiteOpenHelper strictly for low-volume
  * metadata: devices, multi-network Saved Places, customizable Segment Presets, Excursions,
@@ -91,12 +102,43 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     private val cacheLock = Any()
     private var knownPlacesCache: List<KnownPlace>? = null
     private val deviceByMacCache = HashMap<String, MonitorDevice>()
+    @Volatile
+    private var legacyAqlpCompactionChecked: Boolean = false
+    @Volatile
+    private var legacyCompactionCancelled: Boolean = false
+    private val legacyCompactionRunning = AtomicBoolean(false)
+    @Volatile
+    private var legacyCompactionThread: Thread? = null
+    private val skippedLegacyExcursionIds = Collections.synchronizedSet(HashSet<Long>())
+    internal var onPinnedReadRowHookForTesting: ((Int) -> Unit)? = null
+
+    private data class PinnedRowFingerprint(
+        val id: Long,
+        val startEpochSec: Long,
+        val endEpochSec: Long,
+        val payloadBytes: Int
+    )
+
+    private data class PinnedHeaderSummary(
+        val rowCount: Int,
+        val minStartEpochSec: Long,
+        val maxEndEpochSec: Long,
+        val totalSlotCount: Int,
+        val hasUnreadableRow: Boolean
+    )
 
     override fun close() {
+        legacyCompactionCancelled = true
+        val worker = legacyCompactionThread
+        if (worker != null && worker !== Thread.currentThread()) {
+            runCatching { worker.join(1_500L) }
+        }
         synchronized(cacheLock) {
             knownPlacesCache = null
             deviceByMacCache.clear()
         }
+        legacyAqlpCompactionChecked = false
+        skippedLegacyExcursionIds.clear()
         super.close()
     }
 
@@ -581,7 +623,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                     }
                     deleteExcursion(next.id)
                     if (mergedPinned) {
-                        setExcursionPinned(current.id, true, ringStore)
+                        runCatching { setExcursionPinned(current.id, true, ringStore) }
+                            .onFailure { e -> Log.w(TAG, "Coalesce re-pin failed for excursion ${current.id}", e) }
                     }
                     current = current.copy(isPinned = mergedPinned, isManual = mergedManual)
                 } else {
@@ -681,14 +724,22 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 }
             }
             if (exc.isPinned) {
-                val pinnedCount = getPinnedSlotsForExcursion(exc.id)?.size ?: 0
-                val resolvedSlots = resolveSlotsForExcursion(exc.id, ringStore)
-                if (resolvedSlots.size > pinnedCount) {
-                    setExcursionPinned(exc.id, true, ringStore)
+                val summary = inspectPinnedHeadersForExcursion(db, exc.id)
+                if (!summary.hasUnreadableRow) {
+                    val endSecForPin = exc.endEpochSec ?: nowSec
+                    val ringSlots = ringStore.queryRange(0, exc.startEpochSec, endSecForPin)
+                    if (ringSlots.isNotEmpty() || summary.totalSlotCount == 0) {
+                        val resolvedSlots = resolveSlotsForExcursion(exc.id, ringStore)
+                        if (resolvedSlots.size > summary.totalSlotCount) {
+                            runCatching { setExcursionPinned(exc.id, true, ringStore) }
+                                .onFailure { e -> Log.w(TAG, "Coalesce pin refresh failed for excursion ${exc.id}", e) }
+                        }
+                    }
                 }
             }
         }
         pruneExpiredUnpinnedTimelineNotes(retentionWindowSec, nowSec)
+        startLegacyPinnedCompactionIfNeeded()
     }
 
     fun updateOngoingExcursionEnd(
@@ -923,7 +974,17 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         excursionId: Long,
         newStartEpochSec: Long,
         ringStore: AqlRingBufferStore? = null
-    ): Boolean = trimExcursionBoundary(excursionId, newStartEpochSec, isStart = true, ringStore = ringStore)
+    ): Boolean = trimExcursionStartWithResult(excursionId, newStartEpochSec, ringStore) == TrimExcursionResult.TRIMMED
+
+    /**
+     * Trims the start of `excursionId` forward to `newStartEpochSec` (15s-aligned), returning a
+     * typed [TrimExcursionResult] distinguishing out-of-bounds vs unreadable pinned payloads.
+     */
+    fun trimExcursionStartWithResult(
+        excursionId: Long,
+        newStartEpochSec: Long,
+        ringStore: AqlRingBufferStore? = null
+    ): TrimExcursionResult = trimExcursionBoundary(excursionId, newStartEpochSec, isStart = true, ringStore = ringStore)
 
     /**
      * Trims the end of `excursionId` backward to `newEndEpochSec` (15s-aligned), deleting any slices
@@ -933,45 +994,105 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         excursionId: Long,
         newEndEpochSec: Long,
         ringStore: AqlRingBufferStore? = null
-    ): Boolean = trimExcursionBoundary(excursionId, newEndEpochSec, isStart = false, ringStore = ringStore)
+    ): Boolean = trimExcursionEndWithResult(excursionId, newEndEpochSec, ringStore) == TrimExcursionResult.TRIMMED
+
+    /**
+     * Trims the end of `excursionId` backward to `newEndEpochSec` (15s-aligned), returning a
+     * typed [TrimExcursionResult] distinguishing out-of-bounds vs unreadable pinned payloads.
+     */
+    fun trimExcursionEndWithResult(
+        excursionId: Long,
+        newEndEpochSec: Long,
+        ringStore: AqlRingBufferStore? = null
+    ): TrimExcursionResult = trimExcursionBoundary(excursionId, newEndEpochSec, isStart = false, ringStore = ringStore)
 
     private fun trimExcursionBoundary(
         excursionId: Long,
         boundaryEpochSec: Long,
         isStart: Boolean,
         ringStore: AqlRingBufferStore?
-    ): Boolean {
+    ): TrimExcursionResult {
         val aligned = (boundaryEpochSec / 15L) * 15L
-        val exc = getExcursions().firstOrNull { it.id == excursionId } ?: return false
+        val exc = getExcursions().firstOrNull { it.id == excursionId } ?: return TrimExcursionResult.OUTSIDE_BOUNDS
         val slices = getSlicesForExcursion(excursionId)
-        val effectiveEnd = exc.endEpochSec ?: slices.lastOrNull()?.endEpochSec ?: return false
-        if (aligned <= exc.startEpochSec || aligned >= effectiveEnd) return false
+        val effectiveEnd = exc.endEpochSec ?: slices.lastOrNull()?.endEpochSec ?: return TrimExcursionResult.OUTSIDE_BOUNDS
+        if (aligned <= exc.startEpochSec || aligned >= effectiveEnd) return TrimExcursionResult.OUTSIDE_BOUNDS
+
+        val newStartSec = if (isStart) aligned else exc.startEpochSec
+        val newEndSec = if (isStart) effectiveEnd else aligned
+        val liveRingSlots = if (exc.isPinned && ringStore != null) {
+            ringStore.queryRange(0, exc.startEpochSec, effectiveEnd)
+        } else {
+            emptyList()
+        }
 
         val db = writableDatabase
-        db.beginTransaction()
-        try {
-            for (s in slices) {
-                val dropSlice = if (isStart) (s.endEpochSec <= aligned) else (s.startEpochSec >= aligned)
-                val clampSlice = if (isStart) (s.startEpochSec < aligned) else (s.endEpochSec > aligned)
-                if (dropSlice) {
-                    db.delete("session_slice", "id = ?", arrayOf(s.id.toString()))
-                } else if (clampSlice) {
-                    val field = if (isStart) "start_epoch_sec" else "end_epoch_sec"
-                    val cv = ContentValues().apply { put(field, aligned) }
-                    db.update("session_slice", cv, "id = ?", arrayOf(s.id.toString()))
+        return try {
+            db.beginTransaction()
+            try {
+                if (exc.isPinned) {
+                    val summary = inspectPinnedHeadersForExcursion(db, excursionId)
+                    val canTrimPinnedInPlace = summary.rowCount > 0 && exc.endEpochSec != null && (
+                        ringStore == null ||
+                            liveRingSlots.isEmpty() || (
+                                !summary.hasUnreadableRow &&
+                                    liveRingSlots.size <= summary.totalSlotCount &&
+                                    summary.minStartEpochSec <= liveRingSlots.first().bucketEpochSec &&
+                                    summary.maxEndEpochSec >= liveRingSlots.last().bucketEpochSec
+                                )
+                        )
+                    if (canTrimPinnedInPlace) {
+                        val trimmedOk = trimPinnedBlobsInTransaction(db, excursionId, newStartSec, newEndSec)
+                        if (!trimmedOk) {
+                            return TrimExcursionResult.UNREADABLE_PINNED_DATA
+                        }
+                    } else if (ringStore != null) {
+                        val strictPinned = getPinnedSlotsForExcursionStrictInRange(db, excursionId, newStartSec, newEndSec)
+                        if (strictPinned is PinnedSliceCodec.DecodeResult.Unreadable) {
+                            return TrimExcursionResult.UNREADABLE_PINNED_DATA
+                        }
+                        val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+                        for (slot in liveRingSlots) {
+                            if (slot.bucketEpochSec in newStartSec..newEndSec) {
+                                mergedByEpoch[slot.bucketEpochSec] = slot
+                            }
+                        }
+                        for (slot in (strictPinned as PinnedSliceCodec.DecodeResult.Success).slots) {
+                            mergedByEpoch[slot.bucketEpochSec] = slot
+                        }
+                        replacePinnedBlobs(
+                            db = db,
+                            excursionId = excursionId,
+                            startSec = newStartSec,
+                            endSec = newEndSec,
+                            slots = mergedByEpoch.values.sortedBy { it.bucketEpochSec }
+                        )
+                    }
                 }
+
+                for (s in slices) {
+                    val dropSlice = if (isStart) (s.endEpochSec <= aligned) else (s.startEpochSec >= aligned)
+                    val clampSlice = if (isStart) (s.startEpochSec < aligned) else (s.endEpochSec > aligned)
+                    if (dropSlice) {
+                        db.delete("session_slice", "id = ?", arrayOf(s.id.toString()))
+                    } else if (clampSlice) {
+                        val field = if (isStart) "start_epoch_sec" else "end_epoch_sec"
+                        val cv = ContentValues().apply { put(field, aligned) }
+                        db.update("session_slice", cv, "id = ?", arrayOf(s.id.toString()))
+                    }
+                }
+                val excField = if (isStart) "start_epoch_sec" else "end_epoch_sec"
+                val excCv = ContentValues().apply { put(excField, aligned) }
+                db.update("excursion", excCv, "id = ?", arrayOf(excursionId.toString()))
+                db.setTransactionSuccessful()
+                TrimExcursionResult.TRIMMED
+            } finally {
+                db.endTransaction()
             }
-            val excField = if (isStart) "start_epoch_sec" else "end_epoch_sec"
-            val excCv = ContentValues().apply { put(excField, aligned) }
-            db.update("excursion", excCv, "id = ?", arrayOf(excursionId.toString()))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        } catch (e: SQLiteException) {
+            Log.w(TAG, "Trim failed for excursion $excursionId", e)
+            TrimExcursionResult.STORAGE_ERROR
         }
-        if (ringStore != null && exc.isPinned) {
-            setExcursionPinned(excursionId, true, ringStore)
-        }
-        return true
     }
 
     fun updateSliceMetadata(
@@ -1004,23 +1125,536 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
             put("end_epoch_sec", endSec)
             put("raw_samples_payload", blob)
         }
-        db.insert("pinned_slice_data", null, pinCv)
+        db.insertOrThrow("pinned_slice_data", null, pinCv)
     }
 
-    fun setExcursionPinned(excursionId: Long, isPinned: Boolean, ringStore: AqlRingBufferStore? = null) {
-        val db = writableDatabase
-        val cv = ContentValues().apply { put("is_pinned", if (isPinned) 1 else 0) }
-        db.update("excursion", cv, "id = ?", arrayOf(excursionId.toString()))
-        if (isPinned && ringStore != null) {
-            val exc = getExcursions().firstOrNull { it.id == excursionId } ?: return
-            val endSec = exc.endEpochSec ?: (System.currentTimeMillis() / 1000L)
-            val merged = resolveSlotsForExcursion(excursionId, ringStore)
-                .filter { it.bucketEpochSec in exc.startEpochSec..endSec }
-            val blob = AqlRingBufferStore.encodePinnedBlob(merged)
-            db.delete("pinned_slice_data", "excursion_id = ?", arrayOf(excursionId.toString()))
-            insertPinnedBlob(db, excursionId, null, exc.startEpochSec, endSec, blob)
+    private fun dedupeSlotsByEpoch(
+        slots: List<AqlRingBufferStore.RingSlotRecord>
+    ): List<AqlRingBufferStore.RingSlotRecord> {
+        if (slots.size <= 1) return slots
+        val byEpoch = LinkedHashMap<Long, AqlRingBufferStore.RingSlotRecord>(slots.size)
+        for (slot in slots) {
+            byEpoch[slot.bucketEpochSec] = slot
+        }
+        return byEpoch.values.sortedBy { it.bucketEpochSec }
+    }
+
+    private fun replacePinnedBlobs(
+        db: SQLiteDatabase,
+        excursionId: Long,
+        startSec: Long,
+        endSec: Long,
+        slots: List<AqlRingBufferStore.RingSlotRecord>,
+        writeCompressed: Boolean = PinnedSliceCodec.ENABLE_AQL2_WRITES
+    ) {
+        val deduped = dedupeSlotsByEpoch(slots)
+        db.delete("pinned_slice_data", "excursion_id = ?", arrayOf(excursionId.toString()))
+        val rowBlobs = PinnedSliceCodec.encodeRowBlobs(deduped, writeCompressed = writeCompressed)
+        if (rowBlobs.isEmpty()) {
+            val emptyBlob = if (writeCompressed) {
+                PinnedSliceCodec.encode(emptyList())
+            } else {
+                PinnedSliceCodec.encodeLegacyAqlp(emptyList())
+            }
+            insertPinnedBlob(db, excursionId, null, startSec, endSec, emptyBlob)
         } else {
+            for (row in rowBlobs) {
+                insertPinnedBlob(db, excursionId, null, row.startEpochSec, row.endEpochSec, row.payload)
+            }
+        }
+    }
+
+    private fun inspectPinnedHeadersForExcursion(
+        db: SQLiteDatabase,
+        excursionId: Long
+    ): PinnedHeaderSummary {
+        var rowCount = 0
+        var minStart = Long.MAX_VALUE
+        var maxEnd = Long.MIN_VALUE
+        var totalSlots = 0
+        var hasUnreadable = false
+        db.rawQuery(
+            """
+            SELECT start_epoch_sec, end_epoch_sec, substr(raw_samples_payload, 1, 16), length(raw_samples_payload)
+            FROM pinned_slice_data
+            WHERE excursion_id = ?
+            """.trimIndent(),
+            arrayOf(excursionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                rowCount++
+                minStart = minOf(minStart, c.getLong(0))
+                maxEnd = maxOf(maxEnd, c.getLong(1))
+                val prefix = c.getBlob(2)
+                val byteLen = c.getInt(3)
+                if (prefix == null) {
+                    hasUnreadable = true
+                } else {
+                    when (val res = PinnedSliceCodec.inspectHeader(prefix, byteLen)) {
+                        is PinnedSliceCodec.HeaderReadResult.Valid -> totalSlots += res.slotCount
+                        PinnedSliceCodec.HeaderReadResult.Unreadable -> hasUnreadable = true
+                    }
+                }
+            }
+        }
+        return PinnedHeaderSummary(
+            rowCount = rowCount,
+            minStartEpochSec = minStart,
+            maxEndEpochSec = maxEnd,
+            totalSlotCount = totalSlots,
+            hasUnreadableRow = hasUnreadable
+        )
+    }
+
+    private fun getPinnedSlotsForExcursionStrict(
+        db: SQLiteDatabase,
+        excursionId: Long
+    ): PinnedSliceCodec.DecodeResult {
+        val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+        db.rawQuery(
+            "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+            arrayOf(excursionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val blob = c.getBlob(0) ?: return PinnedSliceCodec.DecodeResult.Unreadable
+                when (val decoded = PinnedSliceCodec.decodeStrict(blob)) {
+                    PinnedSliceCodec.DecodeResult.Unreadable -> return PinnedSliceCodec.DecodeResult.Unreadable
+                    is PinnedSliceCodec.DecodeResult.Success -> {
+                        for (slot in decoded.slots) {
+                            mergedByEpoch[slot.bucketEpochSec] = slot
+                        }
+                    }
+                }
+            }
+        }
+        return PinnedSliceCodec.DecodeResult.Success(mergedByEpoch.values.sortedBy { it.bucketEpochSec })
+    }
+
+    private fun getPinnedSlotsForExcursionStrictInRange(
+        db: SQLiteDatabase,
+        excursionId: Long,
+        startEpochSec: Long,
+        endEpochSec: Long
+    ): PinnedSliceCodec.DecodeResult {
+        val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+        db.rawQuery(
+            """
+            SELECT raw_samples_payload
+            FROM pinned_slice_data
+            WHERE excursion_id = ? AND end_epoch_sec >= ? AND start_epoch_sec <= ?
+            ORDER BY id ASC
+            """.trimIndent(),
+            arrayOf(excursionId.toString(), startEpochSec.toString(), endEpochSec.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val blob = c.getBlob(0) ?: return PinnedSliceCodec.DecodeResult.Unreadable
+                when (val decoded = PinnedSliceCodec.decodeRangeStrict(blob, startEpochSec, endEpochSec)) {
+                    PinnedSliceCodec.DecodeResult.Unreadable -> return PinnedSliceCodec.DecodeResult.Unreadable
+                    is PinnedSliceCodec.DecodeResult.Success -> {
+                        for (slot in decoded.slots) {
+                            mergedByEpoch[slot.bucketEpochSec] = slot
+                        }
+                    }
+                }
+            }
+        }
+        return PinnedSliceCodec.DecodeResult.Success(mergedByEpoch.values.sortedBy { it.bucketEpochSec })
+    }
+
+    /**
+     * Returns the total slot count stored in `pinned_slice_data` for [excursionId] by reading only
+     * the 16-byte blob header prefix (`O(1)` per row, no decompression).
+     */
+    fun getPinnedSlotCountForExcursion(excursionId: Long): Int =
+        inspectPinnedHeadersForExcursion(readableDatabase, excursionId).totalSlotCount
+
+    /**
+     * Trims existing `pinned_slice_data` rows for [excursionId] to `[newStartSec, newEndSec]`
+     * inside an active caller transaction. Returns `false` if any boundary row is unreadable so
+     * the caller rolls back the entire trim atomically.
+     */
+    private fun trimPinnedBlobsInTransaction(
+        db: SQLiteDatabase,
+        excursionId: Long,
+        newStartSec: Long,
+        newEndSec: Long
+    ): Boolean {
+        // Drop whole rows completely outside the new span without reading their blobs.
+        db.delete(
+            "pinned_slice_data",
+            "excursion_id = ? AND (end_epoch_sec < ? OR start_epoch_sec > ?)",
+            arrayOf(excursionId.toString(), newStartSec.toString(), newEndSec.toString())
+        )
+        // Only boundary rows (plus legacy AQLP rows when AQL2 writes are active) need re-encoding.
+        val boundaryRows = ArrayList<Pair<Long, ByteArray>>()
+        val upgradeLegacySql = if (PinnedSliceCodec.ENABLE_AQL2_WRITES) {
+            " OR substr(raw_samples_payload, 1, 4) = X'41514C50'"
+        } else {
+            ""
+        }
+        db.rawQuery(
+            """
+            SELECT id, raw_samples_payload
+            FROM pinned_slice_data
+            WHERE excursion_id = ?
+              AND (start_epoch_sec < ? OR end_epoch_sec > ?$upgradeLegacySql)
+            ORDER BY id ASC
+            """.trimIndent(),
+            arrayOf(excursionId.toString(), newStartSec.toString(), newEndSec.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val blob = c.getBlob(1) ?: return false
+                boundaryRows.add(c.getLong(0) to blob)
+            }
+        }
+        for ((rowId, blob) in boundaryRows) {
+            when (val trimmed = PinnedSliceCodec.trimRange(blob, newStartSec, newEndSec)) {
+                PinnedSliceCodec.TrimResult.Unreadable -> return false
+                PinnedSliceCodec.TrimResult.Empty -> {
+                    db.delete("pinned_slice_data", "id = ?", arrayOf(rowId.toString()))
+                }
+                is PinnedSliceCodec.TrimResult.Trimmed -> {
+                    db.delete("pinned_slice_data", "id = ?", arrayOf(rowId.toString()))
+                    for (row in trimmed.rows) {
+                        insertPinnedBlob(db, excursionId, null, row.startEpochSec, row.endEpochSec, row.payload)
+                    }
+                }
+            }
+        }
+        val anyRemaining = db.rawQuery(
+            "SELECT 1 FROM pinned_slice_data WHERE excursion_id = ? LIMIT 1",
+            arrayOf(excursionId.toString())
+        ).use { it.moveToFirst() }
+        if (!anyRemaining) {
+            val emptyBlob = if (PinnedSliceCodec.ENABLE_AQL2_WRITES) {
+                PinnedSliceCodec.encode(emptyList())
+            } else {
+                PinnedSliceCodec.encodeLegacyAqlp(emptyList())
+            }
+            insertPinnedBlob(db, excursionId, null, newStartSec, newEndSec, emptyBlob)
+        }
+        return true
+    }
+
+    private fun findEligibleLegacyExcursionIds(db: SQLiteDatabase): List<Long> {
+        val ids = ArrayList<Long>()
+        db.rawQuery(
+            """
+            SELECT DISTINCT p.excursion_id
+            FROM pinned_slice_data p
+            INNER JOIN excursion e ON e.id = p.excursion_id
+            WHERE e.is_pinned != 0 AND substr(p.raw_samples_payload, 1, 4) = X'41514C50'
+            ORDER BY p.excursion_id ASC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                if (!skippedLegacyExcursionIds.contains(id)) {
+                    ids.add(id)
+                }
+            }
+        }
+        return ids
+    }
+
+    /**
+     * Re-encodes any eligible pinned legacy uncompressed `AQLP` rows in `pinned_slice_data` into
+     * compact chunked `AQL2` rows one excursion at a time (performing compression outside DB locks
+     * with optimistic concurrency verification on commit), then optionally runs `VACUUM` if
+     * `auto_vacuum` is disabled. Returns the number of legacy rows compacted.
+     */
+    fun compactLegacyPinnedBlobs(reclaimSpace: Boolean = true): Int {
+        if (legacyCompactionCancelled) return 0
+        val db = writableDatabase
+        val legacyExcursionIds = findEligibleLegacyExcursionIds(db)
+        if (legacyExcursionIds.isEmpty()) {
+            legacyAqlpCompactionChecked = true
+            return 0
+        }
+
+        var compactedRows = 0
+        var skippedForConcurrentChange = false
+        for (excursionId in legacyExcursionIds) {
+            if (legacyCompactionCancelled) break
+            val res = try {
+                compactSingleLegacyExcursion(db, excursionId)
+            } catch (e: Exception) {
+                Log.w(TAG, "Skipping failing legacy compaction for excursion $excursionId", e)
+                skippedLegacyExcursionIds.add(excursionId)
+                -2
+            }
+            if (res > 0) {
+                compactedRows += res
+            } else if (res == -1) {
+                skippedForConcurrentChange = true
+            }
+        }
+
+        if (!legacyCompactionCancelled && !skippedForConcurrentChange) {
+            val remaining = runCatching { findEligibleLegacyExcursionIds(db) }.getOrDefault(listOf(-1L))
+            if (remaining.isEmpty()) {
+                legacyAqlpCompactionChecked = true
+            }
+        }
+        if (reclaimSpace && compactedRows > 0 && !legacyCompactionCancelled && !db.inTransaction()) {
+            val autoVacuumMode = runCatching {
+                db.rawQuery("PRAGMA auto_vacuum", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+            if (autoVacuumMode != 1) {
+                runCatching { db.execSQL("VACUUM") }
+            }
+        }
+        return compactedRows
+    }
+
+    /**
+     * Compacts one legacy `AQLP` excursion with compression performed outside any write transaction
+     * and optimistic concurrency validation before commit:
+     * - Returns `> 0` (number of legacy rows replaced) on successful commit.
+     * - Returns `0` if the excursion has no legacy rows or compaction was cancelled.
+     * - Returns `-1` if a concurrent user edit (delete, unpin, trim, or re-pin) modified the
+     *   excursion or its `pinned_slice_data` rows while compressing, aborting the stale write.
+     * - Returns `-2` if any pinned row for this excursion is unreadable/unsupported (permanently
+     *   skipped for this process without modifying stored rows).
+     */
+    internal fun compactSingleLegacyExcursionForTesting(
+        excursionId: Long,
+        onBeforeCommit: (() -> Unit)? = null
+    ): Int = compactSingleLegacyExcursion(writableDatabase, excursionId, onBeforeCommit)
+
+    private fun compactSingleLegacyExcursion(
+        db: SQLiteDatabase,
+        excursionId: Long,
+        onBeforeCommit: (() -> Unit)? = null
+    ): Int {
+        if (legacyCompactionCancelled) return 0
+
+        // 1. Snapshot excursion bounds and pinned rows inside a consistent read transaction.
+        var excSnap: Triple<Boolean, Long, Long?>? = null
+        val snapFingerprints = ArrayList<PinnedRowFingerprint>()
+        val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+        var legacyCount = 0
+        var unreadable = false
+
+        db.beginTransaction()
+        try {
+            excSnap = readExcursionPinSnapshot(db, excursionId)
+            if (excSnap?.first == true) {
+                db.rawQuery(
+                    """
+                    SELECT id, start_epoch_sec, end_epoch_sec, raw_samples_payload
+                    FROM pinned_slice_data
+                    WHERE excursion_id = ?
+                    ORDER BY id ASC
+                    """.trimIndent(),
+                    arrayOf(excursionId.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val rowId = c.getLong(0)
+                        val rowStart = c.getLong(1)
+                        val rowEnd = c.getLong(2)
+                        val blob = c.getBlob(3)
+                        if (blob == null) {
+                            unreadable = true
+                            break
+                        }
+                        snapFingerprints.add(PinnedRowFingerprint(rowId, rowStart, rowEnd, blob.size))
+                        if (PinnedSliceCodec.isLegacyAqlpBlob(blob)) {
+                            legacyCount++
+                        }
+                        when (val decoded = PinnedSliceCodec.decodeStrict(blob)) {
+                            PinnedSliceCodec.DecodeResult.Unreadable -> {
+                                unreadable = true
+                                break
+                            }
+                            is PinnedSliceCodec.DecodeResult.Success -> {
+                                for (slot in decoded.slots) {
+                                    mergedByEpoch[slot.bucketEpochSec] = slot
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        if (unreadable) {
+            skippedLegacyExcursionIds.add(excursionId)
+            return -2
+        }
+        val validExcSnap = excSnap ?: return 0
+        if (!validExcSnap.first || legacyCount == 0 || snapFingerprints.isEmpty()) return 0
+
+        // 2. Compress entirely in memory with no DB lock held.
+        val sortedSlots = mergedByEpoch.values.sortedBy { it.bucketEpochSec }
+        val encodedRows = PinnedSliceCodec.encodeRowBlobs(sortedSlots, writeCompressed = true)
+        val fallbackStart = validExcSnap.second
+        val fallbackEnd = validExcSnap.third ?: sortedSlots.lastOrNull()?.bucketEpochSec ?: fallbackStart
+
+        onBeforeCommit?.invoke()
+        if (legacyCompactionCancelled) return 0
+
+        // 3. Re-verify excursion + row fingerprints atomically inside a short write transaction.
+        db.beginTransaction()
+        try {
+            val currentExcSnap = readExcursionPinSnapshot(db, excursionId)
+            if (currentExcSnap == null || currentExcSnap != validExcSnap) {
+                return -1
+            }
+            val currentFingerprints = readPinnedRowFingerprints(db, excursionId)
+            if (currentFingerprints != snapFingerprints) {
+                return -1
+            }
             db.delete("pinned_slice_data", "excursion_id = ?", arrayOf(excursionId.toString()))
+            if (encodedRows.isEmpty()) {
+                insertPinnedBlob(db, excursionId, null, fallbackStart, fallbackEnd, PinnedSliceCodec.encode(emptyList()))
+            } else {
+                for (row in encodedRows) {
+                    insertPinnedBlob(db, excursionId, null, row.startEpochSec, row.endEpochSec, row.payload)
+                }
+            }
+            db.setTransactionSuccessful()
+            return legacyCount
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun readExcursionPinSnapshot(db: SQLiteDatabase, excursionId: Long): Triple<Boolean, Long, Long?>? =
+        db.rawQuery(
+            "SELECT is_pinned, start_epoch_sec, end_epoch_sec FROM excursion WHERE id = ? LIMIT 1",
+            arrayOf(excursionId.toString())
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val isPinned = c.getInt(0) != 0
+            val startSec = c.getLong(1)
+            val endSec = if (c.isNull(2)) null else c.getLong(2)
+            Triple(isPinned, startSec, endSec)
+        }
+
+    private fun readPinnedRowFingerprints(db: SQLiteDatabase, excursionId: Long): List<PinnedRowFingerprint> {
+        val out = ArrayList<PinnedRowFingerprint>()
+        db.rawQuery(
+            """
+            SELECT id, start_epoch_sec, end_epoch_sec, length(raw_samples_payload)
+            FROM pinned_slice_data
+            WHERE excursion_id = ?
+            ORDER BY id ASC
+            """.trimIndent(),
+            arrayOf(excursionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(PinnedRowFingerprint(c.getLong(0), c.getLong(1), c.getLong(2), c.getInt(3)))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Checks whether any eligible pinned legacy `AQLP` rows exist and, when
+     * [PinnedSliceCodec.ENABLE_AQL2_WRITES] (or [force]) is true, launches a single short-lived
+     * low-priority daemon thread to compact them off the main thread without blocking startup.
+     *
+     * Returns `true` if a background worker thread was started.
+     */
+    fun startLegacyPinnedCompactionIfNeeded(
+        force: Boolean = false,
+        onComplete: ((Int) -> Unit)? = null
+    ): Boolean {
+        if (legacyCompactionCancelled) return false
+        if (!force && (!PinnedSliceCodec.ENABLE_AQL2_WRITES || legacyAqlpCompactionChecked)) {
+            return false
+        }
+        val eligible = findEligibleLegacyExcursionIds(readableDatabase)
+        if (eligible.isEmpty()) {
+            legacyAqlpCompactionChecked = true
+            return false
+        }
+        if (!legacyCompactionRunning.compareAndSet(false, true)) {
+            return false
+        }
+        val worker = Thread({
+            var compacted = 0
+            try {
+                compacted = runCatching { compactLegacyPinnedBlobs(reclaimSpace = true) }.getOrDefault(0)
+            } finally {
+                legacyCompactionThread = null
+                legacyCompactionRunning.set(false)
+                onComplete?.invoke(compacted)
+            }
+        }, "aql-pinned-compact").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+        legacyCompactionThread = worker
+        worker.start()
+        return true
+    }
+
+    fun setExcursionPinned(excursionId: Long, isPinned: Boolean, ringStore: AqlRingBufferStore? = null): Boolean {
+        val db = writableDatabase
+        val exc = if (isPinned && ringStore != null) {
+            getExcursions().firstOrNull { it.id == excursionId }
+        } else {
+            null
+        }
+        val endSec = exc?.let { it.endEpochSec ?: (System.currentTimeMillis() / 1000L) }
+        val ringSlots = if (exc != null && endSec != null && ringStore != null) {
+            ringStore.queryRange(0, exc.startEpochSec, endSec)
+        } else {
+            emptyList()
+        }
+
+        return try {
+            db.beginTransaction()
+            try {
+                val cv = ContentValues().apply { put("is_pinned", if (isPinned) 1 else 0) }
+                db.update("excursion", cv, "id = ?", arrayOf(excursionId.toString()))
+                if (isPinned) {
+                    if (exc != null && endSec != null) {
+                        when (val strictExisting = getPinnedSlotsForExcursionStrict(db, excursionId)) {
+                            PinnedSliceCodec.DecodeResult.Unreadable -> {
+                                // Preserve unreadable/unsupported payloads untouched; is_pinned stays set.
+                            }
+                            is PinnedSliceCodec.DecodeResult.Success -> {
+                                val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+                                for (slot in ringSlots) {
+                                    if (slot.bucketEpochSec in exc.startEpochSec..endSec) {
+                                        mergedByEpoch[slot.bucketEpochSec] = slot
+                                    }
+                                }
+                                for (slot in strictExisting.slots) {
+                                    if (slot.bucketEpochSec in exc.startEpochSec..endSec) {
+                                        mergedByEpoch[slot.bucketEpochSec] = slot
+                                    }
+                                }
+                                replacePinnedBlobs(
+                                    db = db,
+                                    excursionId = excursionId,
+                                    startSec = exc.startEpochSec,
+                                    endSec = endSec,
+                                    slots = mergedByEpoch.values.sortedBy { it.bucketEpochSec }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    db.delete("pinned_slice_data", "excursion_id = ?", arrayOf(excursionId.toString()))
+                }
+                db.setTransactionSuccessful()
+                true
+            } finally {
+                db.endTransaction()
+            }
+        } catch (e: SQLiteException) {
+            Log.w(TAG, "Failed to update pinned state for excursion $excursionId", e)
+            false
         }
     }
 
@@ -1044,20 +1678,75 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     }
 
     fun getPinnedSlotsForExcursion(excursionId: Long): List<AqlRingBufferStore.RingSlotRecord>? {
+        val db = readableDatabase
         val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
         var found = false
-        readableDatabase.rawQuery(
-            "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
-            arrayOf(excursionId.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
-                found = true
-                AqlRingBufferStore.decodePinnedBlob(c.getBlob(0)).forEach { slot ->
-                    mergedByEpoch[slot.bucketEpochSec] = slot
+        var rowIndex = 0
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                "SELECT raw_samples_payload FROM pinned_slice_data WHERE excursion_id = ? ORDER BY id ASC",
+                arrayOf(excursionId.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    found = true
+                    val blob = c.getBlob(0)
+                    if (blob != null) {
+                        AqlRingBufferStore.decodePinnedBlob(blob).forEach { slot ->
+                            mergedByEpoch[slot.bucketEpochSec] = slot
+                        }
+                    }
+                    onPinnedReadRowHookForTesting?.invoke(rowIndex)
+                    rowIndex++
                 }
             }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         return if (found) mergedByEpoch.values.sortedBy { it.bucketEpochSec } else null
+    }
+
+    /**
+     * Range-indexed pinned slot query that skips non-overlapping SQLite rows and non-overlapping
+     * `AQL2` chunks without decompressing them, wrapped in a read transaction for snapshot consistency.
+     */
+    fun getPinnedSlotsForExcursionInRange(
+        excursionId: Long,
+        startEpochSec: Long,
+        endEpochSec: Long
+    ): List<AqlRingBufferStore.RingSlotRecord> {
+        if (endEpochSec < startEpochSec) return emptyList()
+        val db = readableDatabase
+        val mergedByEpoch = mutableMapOf<Long, AqlRingBufferStore.RingSlotRecord>()
+        var rowIndex = 0
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                """
+                SELECT raw_samples_payload
+                FROM pinned_slice_data
+                WHERE excursion_id = ? AND end_epoch_sec >= ? AND start_epoch_sec <= ?
+                ORDER BY id ASC
+                """.trimIndent(),
+                arrayOf(excursionId.toString(), startEpochSec.toString(), endEpochSec.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val blob = c.getBlob(0)
+                    if (blob != null) {
+                        PinnedSliceCodec.decodeRange(blob, startEpochSec, endEpochSec).forEach { slot ->
+                            mergedByEpoch[slot.bucketEpochSec] = slot
+                        }
+                    }
+                    onPinnedReadRowHookForTesting?.invoke(rowIndex)
+                    rowIndex++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return mergedByEpoch.values.sortedBy { it.bucketEpochSec }
     }
 
     fun isExcursionOutsideRingWindow(
@@ -1069,10 +1758,11 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
         val endSec = exc.endEpochSec ?: nowEpochSec
         val ringCutoffSec = nowEpochSec - retentionWindowSec
         if (exc.startEpochSec < ringCutoffSec) return true
-        val pinnedSlots = getPinnedSlotsForExcursion(exc.id).orEmpty()
-        if (pinnedSlots.isNotEmpty()) {
+        val summary = inspectPinnedHeadersForExcursion(readableDatabase, exc.id)
+        if (summary.hasUnreadableRow) return true
+        if (summary.totalSlotCount > 0) {
             val liveRingSlots = ringStore.queryRange(0, exc.startEpochSec, endSec)
-            if (liveRingSlots.size < pinnedSlots.size) return true
+            if (liveRingSlots.size < summary.totalSlotCount) return true
         }
         return false
     }
@@ -1103,8 +1793,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 )
             )
         }
-        val blob = if (isPinned && pinnedSlots != null) {
-            AqlRingBufferStore.encodePinnedBlob(pinnedSlots.sortedBy { it.bucketEpochSec })
+        val sortedPinnedSlots = if (isPinned && pinnedSlots != null) {
+            dedupeSlotsByEpoch(pinnedSlots)
         } else {
             null
         }
@@ -1132,8 +1822,8 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
                 }
                 db.insert("session_slice", null, sliceCv)
             }
-            if (blob != null) {
-                insertPinnedBlob(db, excursionId, null, startEpochSec, safeEnd, blob)
+            if (sortedPinnedSlots != null) {
+                replacePinnedBlobs(db, excursionId, startEpochSec, safeEnd, sortedPinnedSlots)
             }
             db.setTransactionSuccessful()
             return excursionId
@@ -1405,6 +2095,7 @@ class MetadataDatabase(context: Context, dbName: String = DB_NAME) :
     }
 
     companion object {
+        private const val TAG = "MetadataDatabase"
         const val DB_NAME = "android_aql_metadata.db"
         const val DB_VERSION = 4
         const val MICRO_EXCURSION_COALESCE_GAP_SEC = 90L

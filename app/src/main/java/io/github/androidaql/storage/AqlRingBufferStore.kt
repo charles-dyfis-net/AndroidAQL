@@ -859,7 +859,8 @@ class AqlRingBufferStore(
 
     /**
      * Extracts raw Archive 0 slots within `[startEpochSec, endEpochSec]` into an immutable
-     * `AQLP` binary blob for indefinite pinned retention (`PINNED_SLICE_DATA`).
+     * pinned binary blob (`AQL2` when [PinnedSliceCodec.ENABLE_AQL2_WRITES] is enabled,
+     * otherwise legacy `AQLP`) for indefinite pinned retention (`PINNED_SLICE_DATA`).
      */
     @Synchronized
     fun extractPinnedBlob(startEpochSec: Long, endEpochSec: Long): ByteArray {
@@ -964,30 +965,15 @@ class AqlRingBufferStore(
             )
         }
 
-        fun encodePinnedBlob(slots: List<RingSlotRecord>): ByteArray {
-            val buf = ByteBuffer.allocate(8 + slots.size * SLOT_SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-            buf.put(MAGIC_PINNED.toByteArray(Charsets.US_ASCII))
-            buf.putInt(slots.size)
-            for (slot in slots) {
-                encodeSlotToBuffer(buf, slot)
+        fun encodePinnedBlob(slots: List<RingSlotRecord>): ByteArray =
+            if (PinnedSliceCodec.ENABLE_AQL2_WRITES) {
+                PinnedSliceCodec.encode(slots)
+            } else {
+                PinnedSliceCodec.encodeLegacyAqlp(slots)
             }
-            return buf.array()
-        }
 
-        fun decodePinnedBlob(blob: ByteArray): List<RingSlotRecord> {
-            if (blob.size < 8) return emptyList()
-            val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
-            val magic = ByteArray(4)
-            buf.get(magic)
-            if (String(magic, Charsets.US_ASCII) != MAGIC_PINNED) return emptyList()
-            val count = buf.int
-            val out = ArrayList<RingSlotRecord>(count)
-            for (i in 0 until count) {
-                if (buf.remaining() < SLOT_SIZE_BYTES) break
-                out.add(decodeSlotFromBuffer(buf))
-            }
-            return out
-        }
+        fun decodePinnedBlob(blob: ByteArray): List<RingSlotRecord> =
+            PinnedSliceCodec.decode(blob)
 
         private data class FloatPercentiles(val p50: Float, val p95: Float, val maxVal: Float)
 

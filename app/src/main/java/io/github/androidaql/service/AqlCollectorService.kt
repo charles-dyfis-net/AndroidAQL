@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import io.github.androidaql.BuildConfig
@@ -1532,7 +1533,14 @@ class AqlCollectorService : Service() {
         flushActiveExcursionEndIfPending()
         ringStore.flush()
         val excId = activeExcursionId ?: metadataDb.getExcursions().firstOrNull()?.id ?: return
-        metadataDb.setExcursionPinned(excId, true, ringStore)
+        val saved = metadataDb.setExcursionPinned(excId, true, ringStore)
+        if (!saved) {
+            Toast.makeText(
+                applicationContext,
+                getString(R.string.toast_pin_storage_error),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
         notificationManager.updateOngoingForegroundNotification()
         notifyListeners()
     }

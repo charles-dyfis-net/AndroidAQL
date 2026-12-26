@@ -84,8 +84,8 @@ Using SQLite for continuous 10–15 second time-series ingestion (`~5,760` bucke
    * Pre-allocated binary file using fixed-width 32-byte binary slots accessed via `FileChannel` / `RandomAccessFile` (see [`docs/binary_storage_format.md`](binary_storage_format.md) for the exact byte layout).
    * **Inline Slot Update on Write:** Consolidation (`mean`, `min`, `max`, `sample_count`) into each 15-second bucket happens in `O(1)` in-place.
    * **Constant Disk Footprint:** `80,640 slots × 32 bytes + 96 bytes header/descriptor = 2,580,576 bytes` (`≈ 2.58 MB`).
-2. **Pinned Excursion Archive ("Freeze on Pin", `AQLP`):**
-   * When a user sets `is_pinned = true` (or imports/carves a trip), the raw Archive 0 slots covering `[start_epoch_sec, end_epoch_sec]` are frozen into `pinned_slice_data` so Archive 0 can wrap indefinitely without losing saved trip telemetry.
+2. **Pinned Excursion Archive ("Freeze on Pin", `AQLP` / read-ready `AQL2`):**
+   * When a user sets `is_pinned = true` (or imports/carves a trip), the Archive 0 slots covering `[start_epoch_sec, end_epoch_sec]` (deduplicated by `bucket_epoch_sec`) are frozen into `pinned_slice_data` so Archive 0 can wrap indefinitely without losing saved trip telemetry. `PinnedSliceCodec` transparently decodes both legacy uncompressed `AQLP` and the lossless chunked compressed `AQL2` format (1,024-slot indexed chunks with domain residuals, modular ZigZag byte-plane transpose, and raw DEFLATE). `PinnedSliceCodec.ENABLE_AQL2_WRITES` is held at `false` in `0.6.x` so backups stay backward-compatible while tolerating `0.7.0` restores, then flips to `true` in `0.7.0` to enable `AQL2` writes and one-shot off-thread `AQLP → AQL2` compaction (optimistically guarded per excursion, paired with transactional multi-row reads so concurrent reads/edits never conflict). Any pinned row with an unsupported version/codec or corrupt chunk is preserved untouched by startup coalesce, re-pinning, and compaction, blocks destructive trimming with an explicit error toast, and triggers the permanent-delete confirmation if unpinned.
 3. **SQLite Metadata & Long-Term Daily Environmental Summaries (`daily_summary`):**
    * Stores `monitor_device`, `known_place`, `known_wifi_network`, `segment_preset`, `excursion`, `session_slice`, `timeline_note`, `pinned_slice_data`, and `daily_summary` (`DB_VERSION = 4`).
    * `daily_summary` stores strictly environmental per-day aggregate stats (`mean`, `p50`, `p95`, `max`, `peak_8h`) and versioned (`AH` v1) 9-bin distribution histograms (`co2_hist_blob`, `pm25_hist_blob`) lazily rolled up from completed days in `.aqlring`—with **zero** GPS, movement speed, Wi-Fi, or Saved Place identifiers. Users can clear `daily_summary` anytime via **⚙️ Settings → Clear Daily Summaries**.
@@ -98,7 +98,7 @@ erDiagram
     KNOWN_PLACE ||--o{ KNOWN_WIFI_NETWORK : "matched by 1..N networks"
     KNOWN_PLACE ||--o{ AQL_RING_BUFFER : "known_place_id slot tag"
     EXCURSION ||--o{ SESSION_SLICE : "contains"
-    EXCURSION ||--o{ PINNED_SLICE_DATA : "freezes raw AQLP slots"
+    EXCURSION ||--o{ PINNED_SLICE_DATA : "freezes AQL2/AQLP slots"
     MONITOR_DEVICE ||--o{ DAILY_SUMMARY : "aggregates completed days"
 
     MONITOR_DEVICE {
@@ -176,7 +176,7 @@ erDiagram
         long slice_id "Optional slice reference"
         long start_epoch_sec
         long end_epoch_sec
-        blob raw_samples_payload "AQLP magic + raw 32-byte slots"
+        blob raw_samples_payload "AQL2 chunked compressed (or legacy AQLP) slots"
     }
 
     DAILY_SUMMARY {
@@ -224,7 +224,7 @@ erDiagram
 * **30-Minute Saved Place Backfill:** When a user newly creates or links a Saved Wi-Fi Place, `AqlCollectorService.backfillNewlySavedKnownPlace()` tags up to 30 minutes of immediately preceding non-excursion stationary slots with that `known_place_id`.
 * **Whole-Trip Pinning & Boundary Trimming:**
   1. Toggling `is_pinned = true` (from `⏳ 14d • 📌 Pin`, **Manage Trip**, or the notification **`Bookmark Trip`** button) freezes Archive 0 slots into `pinned_slice_data`. Trips carved via **`🗓️ 14d Window`** and imported trips default to pinned, and renaming an auto-trip pre-selects pinning. Unpinning a trip whose slots have already rotated out of Archive 0 confirms permanent deletion.
-  2. Dropping unwanted leading/trailing legs via **`🗑️ Drop #1`** / **`🗑️ Drop #N`** trims `[start_epoch_sec, end_epoch_sec]` and refreshes `pinned_slice_data`.
+  2. Dropping unwanted leading/trailing legs via **`🗑️ Drop #1`** / **`🗑️ Drop #N`** trims `[start_epoch_sec, end_epoch_sec]` and refreshes `pinned_slice_data` atomically in one transaction (aborting with a toast if a required pinned payload is unreadable/from a newer format version so neither trip bounds nor samples are lost).
 * **Long-Term Daily Environmental Summaries (`daily_summary`):** Completed local days are rolled into SQLite at startup, midnight sample crossover, or when opening **History** and retained indefinitely until cleared via **⚙️ Settings → Clear Daily Summaries**.
 
 ### 4.2 Fixed Archive Tier
@@ -354,7 +354,7 @@ flowchart TD
 Alongside the application code, the repository maintains:
 1. [`docs/architecture.md`](architecture.md) — High-level 7-package architecture, runtime data flow, and Android process/permission boundaries.
 2. [`docs/implementation/`](implementation/patterns.md) — Focused implementation guides: [`patterns.md`](implementation/patterns.md), [`ui.md`](implementation/ui.md), [`service.md`](implementation/service.md), and [`battery_benchmarking.md`](implementation/battery_benchmarking.md).
-3. [`docs/binary_storage_format.md`](binary_storage_format.md) — Byte-level specification of `.aqlring` files (`AQLRING1`) and pinned trip blobs (`AQLP`).
+3. [`docs/binary_storage_format.md`](binary_storage_format.md) — Byte-level specification of `.aqlring` files (`AQLRING1`) and pinned trip blobs (`AQL2` and legacy `AQLP`).
 4. [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) — Contract for 4-sheet `.xlsx` trip export/import workbooks (`Trip`, `Segments`, `Notes`, `Samples`).
 5. [`docs/hardware_observations.md`](hardware_observations.md) — Empirical `CGDN1` hardware, timer, and GATT protocol reference.
 6. [`docs/RELEASE.md`](RELEASE.md) — Nix devShell, Play Store assets, release signing, and publishing workflow.

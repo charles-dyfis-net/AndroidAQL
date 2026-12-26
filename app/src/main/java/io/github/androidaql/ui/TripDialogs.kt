@@ -15,6 +15,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import io.github.androidaql.R
 import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.storage.ExcursionRecord
@@ -298,7 +299,13 @@ internal class TripDialogs(
                         confirmDeleteTrip(service, updatedExc, initiatedByUnpin = true, onAfterDeleted = onAfterDeleted)
                         return@setPositiveButton
                     }
-                    service.metadataDb.setExcursionPinned(exc.id, pinTripCheck.isChecked, service.ringStore)
+                    if (!service.metadataDb.setExcursionPinned(exc.id, pinTripCheck.isChecked, service.ringStore)) {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.toast_pin_storage_error),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
                 onTripsChanged()
             }
