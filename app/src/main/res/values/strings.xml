@@ -87,7 +87,7 @@
     <string name="now_co2_header_initial">CARBON DIOXIDE (CO₂)</string>
     <string name="now_co2_value_placeholder">— ppm</string>
     <string name="now_empty_onboarding_badge">Hold down the top touchbar on your Qingping Air Monitor Lite until the Wi-Fi icon displays to begin.\n\nNo monitor handy? Tap ❓ Help above to enable Demo Data Mode or read the FAQ.</string>
-    <string name="now_secondary_metrics_placeholder">PM2.5: — µg/m³  •  PM10: — µg/m³\nTemp: —  •  Humidity: — %  •  Battery: — %</string>
+    <string name="now_secondary_metrics_placeholder">PM2.5: — µg/m³  •  PM10: — µg/m³\nTemp: —  •  Humidity: — %</string>
     <string name="now_recent_history_header">Recent History (Last 15 Minutes • Touch to Inspect)</string>
     <string name="now_live_reset_btn">↩ Live</string>
     <string name="now_recent_empty">No recent samples in the last 15 minutes.</string>
@@ -120,8 +120,6 @@
     <string name="now_co2_good">Good Ventilation (&lt; 800 ppm)</string>
     <string name="now_co2_moderate">Moderate / Stuffy Air (800–1200 ppm)</string>
     <string name="now_co2_poor">Poor Ventilation (≥ 1200 ppm)</string>
-    <string name="now_battery_external">External Power / —</string>
-    <string name="now_battery_pct">%1$d%%</string>
     <string name="now_speed_steps_gps">Steps • GPS ±%1$.0fm</string>
     <string name="now_speed_steps_gps_off">Steps • GPS Off</string>
     <string name="now_speed_steps">Steps</string>
@@ -129,7 +127,8 @@
     <string name="now_speed_gps_format">%1$.1f m/s (±%2$.0fm)</string>
     <string name="now_speed_steps_standby">Steps Standby (GPS Off)</string>
     <string name="now_speed_off">Off</string>
-    <string name="now_secondary_metrics_format">PM2.5: %1$d µg/m³  •  PM10: %2$d µg/m³\nTemp: %3$s  •  Humidity: %4$.1f%%  •  Battery: %5$s\nMovement: %6$s</string>
+    <string name="now_secondary_metrics_format">PM2.5: %1$d µg/m³  •  PM10: %2$d µg/m³\nTemp: %3$s  •  Humidity: %4$.1f%%\nMovement: %5$s</string>
+    <string name="now_secondary_metrics_with_battery_format">PM2.5: %1$d µg/m³  •  PM10: %2$d µg/m³\nTemp: %3$s  •  Humidity: %4$.1f%%  •  Battery: %5$d%%\nMovement: %6$s</string>
     <string name="now_wifi_not_connected">(Not connected / Location permission needed)</string>
     <string name="now_wifi_place_saved">Saved Place: %1$s (GPS Off)</string>
     <string name="now_wifi_place_none_configured">No Saved Places (Save Wi-Fi for Auto-Trips)</string>

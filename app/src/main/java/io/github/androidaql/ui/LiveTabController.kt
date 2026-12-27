@@ -377,11 +377,6 @@ internal class LiveTabController(
                     }
                 }
             }
-            val batStr = if (snap.mergedBatteryPct in 0..100) {
-                context.getString(R.string.now_battery_pct, snap.mergedBatteryPct)
-            } else {
-                context.getString(R.string.now_battery_external)
-            }
             val spdStr = when {
                 snap.currentSpeedMps != null && snap.currentSpeedSource == StepMovementEstimator.SpeedSource.STEP_CADENCE -> {
                     val accSuffix = when {
@@ -398,14 +393,14 @@ internal class LiveTabController(
                 else -> context.getString(R.string.now_speed_off)
             }
             val tempStr = TemperatureUnitFormatter.format(snap.mergedTempC, useF, decimals = 1)
-            secondaryMetricsView.text = context.getString(
-                R.string.now_secondary_metrics_format,
-                snap.mergedPm25Ugm3,
-                snap.mergedPm10Ugm3,
-                tempStr,
-                snap.mergedHumidityPct,
-                batStr,
-                spdStr
+            secondaryMetricsView.text = formatSecondaryMetrics(
+                context = context,
+                pm25Ugm3 = snap.mergedPm25Ugm3,
+                pm10Ugm3 = snap.mergedPm10Ugm3,
+                tempStr = tempStr,
+                humidityPct = snap.mergedHumidityPct,
+                batteryPct = snap.mergedBatteryPct,
+                movementStr = spdStr
             )
         }
 
@@ -492,5 +487,38 @@ internal class LiveTabController(
             liveRecentHistoryView.invalidate()
         }
         rootView?.apply { post { scrollTo(0, 0) } }
+    }
+
+    companion object {
+        fun hasReportedBatteryPct(batteryPct: Int): Boolean = batteryPct in 0..100
+
+        fun formatSecondaryMetrics(
+            context: Context,
+            pm25Ugm3: Int,
+            pm10Ugm3: Int,
+            tempStr: String,
+            humidityPct: Float,
+            batteryPct: Int,
+            movementStr: String
+        ): String = if (hasReportedBatteryPct(batteryPct)) {
+            context.getString(
+                R.string.now_secondary_metrics_with_battery_format,
+                pm25Ugm3,
+                pm10Ugm3,
+                tempStr,
+                humidityPct,
+                batteryPct,
+                movementStr
+            )
+        } else {
+            context.getString(
+                R.string.now_secondary_metrics_format,
+                pm25Ugm3,
+                pm10Ugm3,
+                tempStr,
+                humidityPct,
+                movementStr
+            )
+        }
     }
 }

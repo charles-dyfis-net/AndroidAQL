@@ -313,7 +313,7 @@ flowchart TD
     Nav --> Tab4["HW Test (Shown Only When Developer Mode Enabled)"]
 
     Tab1 --> ContextBanner["Context Banner: '🏠 At Home • GPS Off • Qingping/BTHome' or '🚶 On a Trip'"]
-    Tab1 --> LiveCard["CO₂ + PM2.5 + PM10 + Temp (°F/°C) + RH + Battery + Movement"]
+    Tab1 --> LiveCard["CO₂ + PM2.5 + PM10 + Temp (°F/°C) + RH + Battery (when reported) + Movement"]
     Tab1 --> RecentGraph["Recent History (Last 15 Minutes) + '↩ Live' + '📝 Add Note'"]
 
     Tab2 --> OrientationCheck{"Device Orientation?"}
@@ -327,7 +327,7 @@ flowchart TD
 
 ### 8.3 Key Screen Workflows & Settings Organization
 #### A. `Now` Screen (Live Telemetry + Recent 15-Minute History)
-* Displays the context status pill (with transport source badge `Qingping` or `BTHome`), stale-data countdown banner (`⚠️ OUT OF DATE • COLLECTED ... AGO`), CO₂ Hero card, secondary metrics card (`PM2.5`, `PM10`, `Temp`, `Humidity`, `Battery`, `Movement`), and the **Recent History (`Last 15 Minutes`)** 3-pane scrub chart (`↩ Live` snap-back button).
+* Displays the context status pill (with transport source badge `Qingping` or `BTHome`), stale-data countdown banner (`⚠️ OUT OF DATE • COLLECTED ... AGO`), CO₂ Hero card, secondary metrics card (`PM2.5`, `PM10`, `Temp`, `Humidity`, optional `Battery` when reported by the monitor, `Movement`), and the **Recent History (`Last 15 Minutes`)** 3-pane scrub chart (`↩ Live` snap-back button).
 * Offers **`+ Save Current Wi-Fi Place (Keep GPS Off Here)`** (Create New Place or Link to Existing Place) when on an unrecognized network, **`🚶 Start Trip Manually`** / **`⏹️ End Current Trip`**, and **`📝 Add Note`**.
 * **`❓ Help`** opens the in-app Help & FAQ sheet; **`⚙️ Settings`** opens the dedicated settings dialog covering **Display** (`Temperature Unit`), **Places & Trips** (`Saved Wi-Fi Places`, `Auto-Trip Delay`, `Reusable Segment Presets`), **Background Logging** (`Auto-Resume & Battery Savings`, `Background Wi-Fi & GPS Access`, `Scanning on Battery`, `Stop & Exit AirSlice`), **Alerts** (`Edit Thresholds`), **Advanced** (`Monitor Keep-Alive`, `Chart Gap Grace`, independent `Demo Data Mode` and `Developer Mode` switches), and **Help & Privacy** (`Help, FAQ & User Guides`, `Share Diagnostic Log`, `Clear Daily Summaries`).
 

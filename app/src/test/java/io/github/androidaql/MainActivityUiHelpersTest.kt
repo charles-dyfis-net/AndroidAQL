@@ -3,11 +3,14 @@ package io.github.androidaql
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
+import io.github.androidaql.ui.LiveTabController
 import io.github.androidaql.ui.TripDialogs
 import io.github.androidaql.ui.TripSliceCardRenderer
 import io.github.androidaql.ui.XlsxShareCoordinator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -129,5 +132,17 @@ class MainActivityUiHelpersTest {
             baseKey,
             TripSliceCardRenderer.computeSliceCardsRenderKey(1L, baseSlices, baseSlots, baseNotes, false)
         )
+    }
+
+    @Test
+    fun hasReportedBatteryPctOnlyAcceptsValidPercentages() {
+        assertTrue(LiveTabController.hasReportedBatteryPct(0))
+        assertTrue(LiveTabController.hasReportedBatteryPct(1))
+        assertTrue(LiveTabController.hasReportedBatteryPct(87))
+        assertTrue(LiveTabController.hasReportedBatteryPct(100))
+
+        assertFalse(LiveTabController.hasReportedBatteryPct(-1))
+        assertFalse(LiveTabController.hasReportedBatteryPct(101))
+        assertFalse(LiveTabController.hasReportedBatteryPct(255))
     }
 }

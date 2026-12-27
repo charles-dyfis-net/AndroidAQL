@@ -15,6 +15,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.androidaql.service.AqlCollectorService
+import io.github.androidaql.ui.LiveTabController
 import io.github.androidaql.ui.MainActivity
 import io.github.androidaql.ui.SettingsScreenDialog
 import org.junit.After
@@ -313,6 +314,46 @@ class MainActivitySmokeTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun testLiveSecondaryMetricsOmitsBatteryWhenUnreported() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+        val unreported = LiveTabController.formatSecondaryMetrics(
+            context = context,
+            pm25Ugm3 = 12,
+            pm10Ugm3 = 15,
+            tempStr = "72.5°F",
+            humidityPct = 44.0f,
+            batteryPct = 255,
+            movementStr = "Off"
+        )
+        assertTrue("Expected PM2.5 value in '$unreported'", unreported.contains("PM2.5: 12 µg/m³"))
+        assertTrue("Expected PM10 value in '$unreported'", unreported.contains("PM10: 15 µg/m³"))
+        assertTrue("Expected Temp value in '$unreported'", unreported.contains("Temp: 72.5°F"))
+        assertTrue("Expected Humidity value in '$unreported'", unreported.contains("Humidity: 44.0%"))
+        assertTrue("Expected Movement value in '$unreported'", unreported.contains("Movement: Off"))
+        assertFalse("Unreported battery should be omitted from '$unreported'", unreported.contains("Battery"))
+        assertFalse("External power placeholder should be omitted from '$unreported'", unreported.contains("External"))
+
+        for (pct in listOf(87, 0, 100)) {
+            val reported = LiveTabController.formatSecondaryMetrics(
+                context = context,
+                pm25Ugm3 = 12,
+                pm10Ugm3 = 15,
+                tempStr = "72.5°F",
+                humidityPct = 44.0f,
+                batteryPct = pct,
+                movementStr = "Off"
+            )
+            assertTrue("Expected 'Battery: $pct%' in '$reported'", reported.contains("Battery: $pct%"))
+            assertFalse("External power placeholder should not appear in '$reported'", reported.contains("External"))
+        }
+
+        val placeholder = context.getString(R.string.now_secondary_metrics_placeholder)
+        assertFalse("Placeholder should omit Battery: '$placeholder'", placeholder.contains("Battery"))
+        assertFalse("Placeholder should omit External: '$placeholder'", placeholder.contains("External"))
     }
 
     private fun bindCollectorService(context: Context): AqlCollectorService {
