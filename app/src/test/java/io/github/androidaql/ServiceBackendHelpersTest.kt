@@ -582,45 +582,28 @@ class ServiceBackendHelpersTest {
             QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
-                awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false
+                awaitingAuthConfirmReply = false
             )
         )
         assertFalse(
             QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                 servicesDiscoveredOk = false,
                 hasRemainingNonWaitOps = false,
-                awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false
+                awaitingAuthConfirmReply = false
             )
         )
         assertFalse(
             QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = true,
-                awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false
+                awaitingAuthConfirmReply = false
             )
         )
         assertFalse(
             QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
-                awaitingAuthConfirmReply = true,
-                authRejected = false,
-                authTimedOut = false
-            )
-        )
-        assertFalse(
-            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
-                servicesDiscoveredOk = true,
-                hasRemainingNonWaitOps = false,
-                awaitingAuthConfirmReply = false,
-                authRejected = true,
-                authTimedOut = false
+                awaitingAuthConfirmReply = true
             )
         )
         assertFalse(
@@ -628,17 +611,6 @@ class ServiceBackendHelpersTest {
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
                 awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = true
-            )
-        )
-        assertFalse(
-            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
-                servicesDiscoveredOk = true,
-                hasRemainingNonWaitOps = false,
-                awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false,
                 requiresSetupWrites = true,
                 plannedSetupWriteCount = 0
             )
@@ -648,8 +620,6 @@ class ServiceBackendHelpersTest {
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
                 awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false,
                 requiresSetupWrites = true,
                 plannedSetupWriteCount = 1
             )
@@ -659,8 +629,6 @@ class ServiceBackendHelpersTest {
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
                 awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false,
                 requiresSetupWrites = false,
                 plannedSetupWriteCount = 0
             )
@@ -670,8 +638,6 @@ class ServiceBackendHelpersTest {
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
                 awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false,
                 requiresSetupWrites = true,
                 plannedSetupWriteCount = 4,
                 requiresSetupAck = true,
@@ -683,8 +649,6 @@ class ServiceBackendHelpersTest {
                 servicesDiscoveredOk = true,
                 hasRemainingNonWaitOps = false,
                 awaitingAuthConfirmReply = false,
-                authRejected = false,
-                authTimedOut = false,
                 requiresSetupWrites = true,
                 plannedSetupWriteCount = 4,
                 requiresSetupAck = true,
@@ -874,9 +838,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = true,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -888,9 +849,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 4,
                 maxConnectAttempts = 5
             )
@@ -902,9 +860,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = true,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -916,15 +871,12 @@ class ServiceBackendHelpersTest {
                 isWifiSession = true,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 5,
                 maxConnectAttempts = 5
             )
         )
 
-        // Post-connect stale-link drops retry only for Wi-Fi/OTA before the terminal write is sent.
+        // Post-connect stale-link drops retry for Wi-Fi, OTA, and one-shot scripts before a terminal write is sent.
         assertTrue(
             QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
                 connectedOk = true,
@@ -932,9 +884,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = true,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -946,9 +895,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -960,9 +906,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = true,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = true,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -974,9 +917,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = true,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -988,9 +928,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = true,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -1002,9 +939,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = true,
                 hasWrittenTerminalCommand = true,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )
@@ -1016,53 +950,6 @@ class ServiceBackendHelpersTest {
                 isWifiSession = false,
                 hasPendingOneShotScript = false,
                 hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = false,
-                connectAttempt = 1,
-                maxConnectAttempts = 5
-            )
-        )
-
-        // Never retry on auth rejection, auth timeout, or setup error.
-        assertFalse(
-            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
-                connectedOk = true,
-                isOtaSession = false,
-                isWifiSession = true,
-                hasPendingOneShotScript = false,
-                hasWrittenTerminalCommand = false,
-                authRejected = true,
-                authTimedOut = false,
-                setupError = false,
-                connectAttempt = 1,
-                maxConnectAttempts = 5
-            )
-        )
-        assertFalse(
-            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
-                connectedOk = true,
-                isOtaSession = false,
-                isWifiSession = true,
-                hasPendingOneShotScript = false,
-                hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = true,
-                setupError = false,
-                connectAttempt = 1,
-                maxConnectAttempts = 5
-            )
-        )
-        assertFalse(
-            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
-                connectedOk = true,
-                isOtaSession = true,
-                isWifiSession = false,
-                hasPendingOneShotScript = false,
-                hasWrittenTerminalCommand = false,
-                authRejected = false,
-                authTimedOut = false,
-                setupError = true,
                 connectAttempt = 1,
                 maxConnectAttempts = 5
             )

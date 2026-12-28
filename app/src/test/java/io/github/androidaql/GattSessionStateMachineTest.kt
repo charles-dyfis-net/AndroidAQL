@@ -710,8 +710,6 @@ class GattSessionStateMachineTest {
             h2.fireTimer(TimerKind.RECONNECT)
         }
         h2.connectAndDiscover(incompleteCaps())
-        val finalSid = h2.currentSessionId
-        h2.record(h2.sm.onDisconnected(finalSid, MAC, h2.currentSessionCfgEpoch, 147, false, h2.nowMs + 100L))
         assertEquals(Phase.IDLE, h2.sm.phase)
         assertEquals(1, h2.eventsNamed("DEV_GATT_SCRIPT_ERROR").size)
     }
@@ -791,6 +789,112 @@ class GattSessionStateMachineTest {
         h.nowMs += 6_000L
         h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
         assertEquals(Phase.CONNECTING, h.sm.phase)
+    }
+
+    @Test
+    fun autoSetupWithRefusedPairBMqttDoesNotLatchDiscovery() {
+        val h = Harness(
+            ctx = MonitorContext(
+                devConfig = AqlCollectorService.DevKeepAliveConfig(
+                    configEpoch = 12,
+                    strategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
+                    intervalSec = 210,
+                    retryCooldownSec = 5
+                ),
+                isProvisionedNormalMode = false,
+                isBtHomeV2 = false,
+                lastSampledFrameTimestampMs = 1_000_000L,
+                isSleepingForAbsentCompanion = false
+            ),
+            savedToken = null
+        )
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        val sid = h.connectAndDiscover()
+        h.pumpOpsUntilPausedOrDone(autoAckAuth = true, autoAckPairB = false)
+        assertEquals(Phase.AWAITING_REPLY, h.sm.phase)
+
+        // Pair B refuses b_mqtt with 04 FF 02 01 00; setup must NOT be latched complete.
+        h.record(h.sm.onCharNotify(sid, MAC, PAIR_B_NOTIFY_UUID, byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01, 0x00), false, h.nowMs))
+        h.pumpOpsUntilPausedOrDone(autoAckAuth = true, autoAckPairB = false)
+        h.fireTimer(TimerKind.POST_OPS_CLOSE)
+        assertEquals(Phase.IDLE, h.sm.phase)
+        assertTrue(h.sm.needsActiveUnprovisionedGattDiscovery(h.ctx))
+
+        h.nowMs += 6_000L
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        assertEquals(Phase.CONNECTING, h.sm.phase)
+    }
+
+    @Test
+    fun connectDiscoverAndReplyTimeoutsLogGattTimeoutEvent() {
+        val h1 = Harness()
+        h1.sm.queueWifiCredentials("HomeNet", "Secret123")
+        h1.record(h1.sm.triggerImmediateKeepAlivePoke("adb_wifi_config", MAC, h1.ctx, h1.nowMs))
+        h1.fireTimer(TimerKind.CONNECT_TIMEOUT)
+        h1.fireTimer(TimerKind.RECONNECT)
+        val sid2 = h1.currentSessionId
+        h1.record(h1.sm.onConnected(sid2, MAC, h1.currentSessionCfgEpoch, 0, h1.nowMs))
+        h1.fireTimer(TimerKind.DISCOVER_TIMEOUT)
+        val steps = h1.eventsNamed("GATT_TIMEOUT").map { it.fields["step"] }
+        assertEquals(listOf("connect", "discover"), steps)
+
+        val h2 = Harness(
+            ctx = MonitorContext(
+                devConfig = AqlCollectorService.DevKeepAliveConfig(
+                    configEpoch = 13,
+                    strategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP
+                ),
+                isProvisionedNormalMode = false,
+                isBtHomeV2 = false,
+                lastSampledFrameTimestampMs = 1_000_000L,
+                isSleepingForAbsentCompanion = false
+            )
+        )
+        h2.record(h2.sm.onFdcdUnprovisionedHeard(MAC, h2.nowMs, h2.ctx, h2.nowMs))
+        h2.connectAndDiscover()
+        h2.pumpOpsUntilPausedOrDone(autoAckAuth = true, autoAckPairB = false)
+        h2.fireTimer(TimerKind.REPLY_TIMEOUT)
+        val replyTimeout = h2.eventsNamed("GATT_TIMEOUT").single()
+        assertEquals("pair_b_reply", replyTimeout.fields["step"])
+    }
+
+    @Test
+    fun connectTimeoutIsScheduledBeforeConnectGattEffect() {
+        val h = Harness()
+        val effects = h.sm.triggerImmediateKeepAlivePoke("manual_poke", MAC, h.ctx, h.nowMs)
+        val timerIdx = effects.indexOfFirst { it is Effect.ScheduleTimer && it.kind == TimerKind.CONNECT_TIMEOUT }
+        val connectIdx = effects.indexOfFirst { it is Effect.ConnectGatt }
+        assertTrue(timerIdx >= 0 && connectIdx > timerIdx)
+    }
+
+    @Test
+    fun manualPokeSupersedingWaitingWifiRequestLogsSupersededStatus() {
+        val h = Harness()
+        h.sm.queueWifiCredentials("HomeNet", "Secret123")
+        h.record(h.sm.triggerImmediateKeepAlivePoke("adb_wifi_config", MAC, h.ctx, h.nowMs))
+        val sid = h.currentSessionId
+        h.record(h.sm.onDisconnected(sid, MAC, h.currentSessionCfgEpoch, 147, false, h.nowMs + 100L))
+        assertEquals(Phase.WAITING_RETRY, h.sm.phase)
+
+        h.record(h.sm.triggerImmediateKeepAlivePoke("manual_poke", MAC, h.ctx, h.nowMs + 200L))
+        val wifiEvent = h.eventsNamed("DEV_WIFI_CONFIG_STATUS").single()
+        assertEquals(false, wifiEvent.fields["connected"])
+        assertEquals("superseded", wifiEvent.fields["reason"])
+    }
+
+    @Test
+    fun manualPokeDuringPostOtaCompleteDelayDoesNotLogSuperseded() {
+        val h = Harness()
+        h.sm.queueOtaUpgrade("http://192.168.1.10/fw.crc.bin")
+        h.record(h.sm.triggerImmediateKeepAlivePoke("adb_ota_upgrade", MAC, h.ctx, h.nowMs))
+        val sid = h.connectAndDiscover()
+        h.pumpOpsUntilPausedOrDone(autoAckAuth = true)
+        h.record(h.sm.onCharNotify(sid, MAC, PAIR_B_NOTIFY_UUID, byteArrayOf(0x02, 0x03, 0x64), false, h.nowMs))
+        assertEquals(Phase.POST_OTA_COMPLETE_DELAY, h.sm.phase)
+
+        h.record(h.sm.triggerImmediateKeepAlivePoke("manual_poke", MAC, h.ctx, h.nowMs + 500L))
+        val otaStates = h.eventsNamed("DEV_OTA_STATUS").map { it.fields["state"] }
+        assertEquals(listOf("complete"), otaStates)
     }
 
     @Test

@@ -143,14 +143,10 @@ internal object QingpingGattProtocol {
         isWifiSession: Boolean,
         hasPendingOneShotScript: Boolean,
         hasWrittenTerminalCommand: Boolean,
-        authRejected: Boolean,
-        authTimedOut: Boolean,
-        setupError: Boolean,
         connectAttempt: Int,
         maxConnectAttempts: Int
     ): Boolean {
         if (connectAttempt >= maxConnectAttempts) return false
-        if (authRejected || authTimedOut || setupError) return false
         val isExplicitSession = isOtaSession || isWifiSession || hasPendingOneShotScript
         if (!isExplicitSession) return false
         if (!connectedOk) return true
@@ -180,8 +176,6 @@ internal object QingpingGattProtocol {
         servicesDiscoveredOk: Boolean,
         hasRemainingNonWaitOps: Boolean,
         awaitingAuthConfirmReply: Boolean,
-        authRejected: Boolean,
-        authTimedOut: Boolean,
         requiresSetupWrites: Boolean = false,
         plannedSetupWriteCount: Int = 0,
         requiresSetupAck: Boolean = false,
@@ -189,8 +183,6 @@ internal object QingpingGattProtocol {
     ): Boolean = servicesDiscoveredOk &&
         !hasRemainingNonWaitOps &&
         !awaitingAuthConfirmReply &&
-        !authRejected &&
-        !authTimedOut &&
         (!requiresSetupWrites || plannedSetupWriteCount > 0) &&
         (!requiresSetupAck || setupAckReceived)
 

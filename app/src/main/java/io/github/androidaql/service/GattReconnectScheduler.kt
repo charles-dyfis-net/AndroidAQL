@@ -106,14 +106,6 @@ internal class GattReconnectScheduler {
         }
     }
 
-    fun recordPostOpsFinish(setupComplete: Boolean, nowMs: Long) {
-        if (setupComplete) {
-            lastPeriodicGattPokeMs = nowMs
-        } else {
-            lastAutoGattAttemptMs = nowMs
-        }
-    }
-
     fun recordAttemptCooldown(nowMs: Long) {
         lastAutoGattAttemptMs = nowMs
     }
