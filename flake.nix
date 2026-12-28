@@ -26,14 +26,15 @@
             name = "airslice-dev";
 
             packages = [
-              pkgs.fastlane
               pythonWithPillow
+              pkgs.dejavu_fonts
+              pkgs.fastlane
               pkgs.ffmpeg
-              pkgs.uv
+              pkgs.gnused
               pkgs.oxipng
               pkgs.pngquant
               pkgs.resvg
-              pkgs.dejavu_fonts
+              pkgs.uv
             ];
 
             shellHook = ''
