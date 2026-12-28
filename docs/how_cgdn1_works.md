@@ -33,10 +33,9 @@ Because of that design, the monitor behaves very differently depending on which 
 * **Waking Setup Mode (~7-Second Touch-Bar Hold):** Holding a still finger on the top capacitive touch-bar for **`~7.2 seconds`** triggers a network reset. That puts the monitor into **Wi-Fi Setup Mode**:
   1. The OLED screen switches from its normal CO₂ readout to a **static Wi-Fi setup icon**.
   2. Both Bluetooth advertisements and the monitor's setup GATT server turn on.
-* **Why Setup Mode Turns Bluetooth Back Off (1m / 10m / 30m Limits):**
-  * **~1 minute (`59 s`):** If no phone connects over Bluetooth after you wake Setup Mode, Bluetooth shuts back off.
-  * **~10 minutes (`609.8 s`):** Once a phone connects and talks to the monitor in Setup Mode, Bluetooth shuts off ~10 minutes after the last interaction unless refreshed.
-  * **30 minutes (`1,797.0 s`):** Even if an app periodically refreshes the 10-minute inactivity timer (and even on USB-C power), stock firmware enforces a hard **30-minute** broadcast ceiling in Setup Mode unless the monitor is either reset back into a fresh setup window or transitioned into Normal Mode.
+* **Why Setup Mode Turns Bluetooth Back Off (~10m / ~30m Limits):**
+  * **~10 minutes (`~603 s`):** Stock firmware stops advertising about 10 minutes after entering Setup Mode, or after the most recent Bluetooth disconnect. **Any** Bluetooth connection restarts that countdown (including a read-only connection).
+  * **~30 minutes (`~1,797 s`):** Even if an app periodically reconnects or refreshes the 10-minute idle timer (and even on USB-C power), stock firmware enforces a hard **30-minute** continuous broadcast ceiling in Setup Mode unless the monitor is either reset back into a fresh setup window or transitioned into Normal Mode.
 * **OLED Burn-In Trade-Off in Setup Mode:** Any time the monitor stays in Setup Mode (or receives a periodic pairing-window reset), its OLED displays the **static Wi-Fi setup icon** rather than the drifting CO₂ screen.
 
 ### B. Provisioned / "Normal Mode"
@@ -196,13 +195,22 @@ If your config exposes a runtime Bluetooth switch, call `esp_ble_gap_stop_advert
 **`trial_mode` fallback behavior (`esphome-qingping-cgdn1`):** If you compile a reversible first test build with `-s trial_mode true`, every ESPHome boot marks the other OTA slot (stock firmware) as the next boot target. Because ESPHome's `api:` component enables a default 15-minute `reboot_timeout` when no Home Assistant API client connects, an unattended unit in `trial_mode` will automatically reboot back into stock `4.8.5` after ~15 minutes unless an API client connects or you later flash a permanent `-s trial_mode false` build. While running in `trial_mode`, do **not** run ESPHome's own OTA updater, as it writes to the inactive slot and overwrites stock.
 
 ### Configuring 2.4 GHz Wi-Fi Over Bluetooth Without Qingping+ / Xiaomi Home
-For normal portable air-quality logging, you do **not** need Wi-Fi at all. However, if you want to connect a stock `CGDN1` to a 2.4 GHz Wi-Fi network (for example, as a prerequisite for trying an HTTP OTA upgrade) without installing the first-party app, [`scripts/analyze-hw-trace`](../scripts/analyze-hw-trace) provides a dedicated CLI flag:
+For normal portable air-quality logging, you do **not** need Wi-Fi at all. However, if you want to connect a stock `CGDN1` to a 2.4 GHz Wi-Fi network (for example, as a prerequisite for trying an HTTP OTA upgrade) without installing the first-party app, [`scripts/analyze-hw-trace`](../scripts/analyze-hw-trace) exposes a **developer-CLI-only** command over `adb` (there is no in-app Wi-Fi or OTA UI).
+
+**Prerequisites:**
+1. Connect your Android phone to a computer with **USB Debugging (`adb`)** enabled.
+2. Turn on **`⚙️ Settings → Advanced → Developer Mode`** in `AirSlice` (non-debug builds ignore `DEV_COMMAND` intents while it is off). Turn it back **off** when you are finished — see [Physical Hardware Observations, §6.0](hardware_observations.md#60-developer-mode-and-security--privacy-surface).
+3. Ensure `AirSlice` has already paired with/heard your monitor. The recommended flow is to let `AirSlice` finish its automatic **~5-second offline setup** first (which binds and saves a unique per-monitor token on this phone), then run `--wifi-ssid` from Normal Mode (`0x88`) anytime.
 
 ```bash
 printf '%s\n' 'your-2.4ghz-password' | python3 ./scripts/analyze-hw-trace --wifi-ssid "Your-2.4GHz-SSID" --wifi-password-stdin
 ```
 
-(Omit `--wifi-password-stdin` to be prompted interactively without putting the password in shell history.) Over a single ~40-second Bluetooth session, `AirSlice` authenticates, reads the Wi-Fi MAC, runs the required 2.4 GHz AP scan, submits credentials (handling colons and semicolons cleanly while redacting the password from trace logs), waits for `02 01 01` Wi-Fi association confirmation, and commits local loopback MQTT provisioning so the monitor remains in Normal Mode (`0x88`) with live Wi-Fi connectivity. Wait ~45 seconds and inspect the result with `python3 ./scripts/analyze-hw-trace --pull`.
+(Omit `--wifi-password-stdin` to be prompted interactively without putting the password in shell history.) Over a single ~40-second Bluetooth session, `AirSlice` authenticates (using the saved per-MAC token via `11 02` in `0x88`, or binding a new token in Setup Mode), reads the Wi-Fi MAC, runs the required 2.4 GHz AP scan, submits credentials (handling colons and semicolons cleanly while redacting the password from trace logs), waits for `02 01 01` Wi-Fi association confirmation, and commits local loopback MQTT provisioning so the monitor remains in Normal Mode (`0x88`) with live Wi-Fi connectivity.
+
+* **Wrong password / retry:** If the password is wrong or the AP is unreachable, `AirSlice` logs `DEV_WIFI_CONFIG_STATUS` (`connected = false`, `reason = "timeout"`), still commits the offline loopback MQTT placeholder so the monitor returns to Normal Mode (`0x88`), and you can simply re-run `--wifi-ssid` with the corrected password.
+* **Token ownership:** Each `AirSlice` installation generates a random per-monitor token when it runs Setup Mode. If your monitor was previously set up by another phone, the official Qingping+ app, or before reinstalling/clearing `AirSlice`, `--wifi-ssid` and `--ota-url` in Normal Mode (`0x88`) will fail with `no_saved_token` or `auth_rejected` until you hold the touch-bar for **~7 seconds** so `AirSlice` can re-pair.
+* **Checking the result (debug and release/Play Store builds):** Wait ~45 seconds and run `python3 ./scripts/analyze-hw-trace --pull`. On debuggable builds it reads `files/hw_bringup_trace.jsonl` via `run-as`; on non-debuggable release/Play Store/benchmark builds it automatically falls back to `adb logcat -d -v raw -s AndroidAQL_HW:I`. You can also export the saved trace directly from the app via **`HW Test → Share / Export JSONL`**.
 
 ### Pair B HTTP Firmware Upgrade Hook (`--ota-url`)
 
@@ -213,7 +221,7 @@ If you use the `--ota-url <http://...>` hook with compatible CRC-trailed firmwar
 * **Stock Firmware Only (One-Way Migration Trigger):** The Pair B `cmd 0x03` BLE upgrade command is part of Qingping's stock firmware GATT server (`22210000-...`). Once the device boots into **ESPHome**, stock BLE GATT commands are no longer supported—use **ESPHome's own OTA update tools** (`esphome run` / web OTA) for all subsequent updates.
 * **Plain `http://` `200 OK` URL Required (No `https://` and No `301`/`302` Redirects):** Stock `4.8.5`'s HTTP OTA downloader uses a raw read loop that does **not** follow HTTP redirects (`301`/`302` -> downloads the redirect HTML body -> fails CRC check with `02 03 FA`) and omits a configured root CA bundle for TLS—verified on live hardware, giving `cmd 0x03` an `https://` URL causes the `CGDN1` to crash and reboot back into stock `4.8.5` ~2.2 seconds later without emitting any `02 03` reply. Host the `.crc.bin` file on a direct plain `http://` endpoint returning `200 OK` with `Content-Length`.
 * **External USB-C Power Required:** Keep the `CGDN1` plugged into reliable external USB-C power throughout the upgrade.
-* **Live Wi-Fi Connection Required (`0x88` Mode):** The monitor must already be online in provisioned Normal Mode (`0x88`) on Wi-Fi so it can fetch the HTTP URL (`AirSlice` refuses `--ota-url` otherwise unless `--force-ota` is passed).
+* **Live Wi-Fi Connection & Matching Install Token Required (`0x88` Mode):** The monitor must already be online in provisioned Normal Mode (`0x88`) on Wi-Fi so it can fetch the HTTP URL (`AirSlice` refuses `--ota-url` otherwise unless `--force-ota` is passed), and **Developer Mode** plus the matching per-MAC token from this `AirSlice` installation must be present (see the prerequisites and token-ownership notes above). Use `python3 ./scripts/analyze-hw-trace --pull` (or **`HW Test → Share / Export JSONL`**) to monitor `DEV_OTA_STATUS`.
 * **Progress, Flash-Erase Delay & Reboot:** `cmd 0x03` emits `02 03 <pct>` at `1%`, every `5%`, and `100%` (`0x64`)—verified end-to-end flashing ESPHome in **~76 seconds** (`02 03 01` .. `02 03 5F` .. `02 03 64`)—or signed negative error codes (`0xFA`..`0xFF`, e.g., `0xFA` = CRC/flash error). Because the initial flash erase (`esp_ota_begin`) happens before the `1%` reply, `AirSlice` waits up to **60 seconds** between replies. Expect the monitor to reboot and drop BLE on completion, and do not assume prior `0x88` or MQTT settings survive.
 
 ---
