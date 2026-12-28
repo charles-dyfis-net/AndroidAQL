@@ -102,6 +102,13 @@ internal class BleScanController(
     private var lastConnectableQingpingDevice: BluetoothDevice? = null
     private val lastFe95FrameCntByMac = HashMap<String, Int>()
     private val lastNonFdcdLogMsByMac = HashMap<String, Long>()
+    private val recentScanStartElapsedMs = ArrayDeque<Long>()
+    private var pendingDeferredStartRunnable: Runnable? = null
+
+    private fun cancelDeferredStart() {
+        pendingDeferredStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDeferredStartRunnable = null
+    }
 
     private fun computeScanContext(nowMs: Long = System.currentTimeMillis()): ScanDecisionContext {
         val lastCompMs = callbacks.getLastCompanionAppearedMs()
@@ -224,6 +231,11 @@ internal class BleScanController(
             return
         }
         if (!force && (nowMs - lastScanStartMs) < AqlCollectorService.MIN_SCAN_MODE_SWITCH_INTERVAL_MS) return
+        if (!force &&
+            computeScanStartThrottleDelayMs(recentScanStartElapsedMs, SystemClock.elapsedRealtime()) > 0L
+        ) {
+            return
+        }
         callbacks.hwLogger.logEvent(
             "BLE_SCAN_MODE_CHANGED",
             mapOf(
@@ -260,6 +272,9 @@ internal class BleScanController(
             msSinceAnyResult = sinceResult,
             activeReportDelayMs = activeScanReportDelayMs
         ) ?: return
+        if (computeScanStartThrottleDelayMs(recentScanStartElapsedMs, SystemClock.elapsedRealtime()) > 0L) {
+            return
+        }
 
         callbacks.hwLogger.logEvent(
             "BLE_SCAN_RESTART",
@@ -325,7 +340,34 @@ internal class BleScanController(
             return
         }
 
-        if (isScanning) return
+        if (isScanning) {
+            cancelDeferredStart()
+            return
+        }
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val throttleDelayMs = computeScanStartThrottleDelayMs(recentScanStartElapsedMs, nowElapsedMs)
+        if (throttleDelayMs > 0L) {
+            if (pendingDeferredStartRunnable == null) {
+                callbacks.hwLogger.logEvent(
+                    "BLE_SCAN_START_DEFERRED",
+                    mapOf(
+                        "delay_ms" to throttleDelayMs,
+                        "recent_starts" to recentScanStartElapsedMs.size,
+                        "window_ms" to SCAN_START_THROTTLE_WINDOW_MS
+                    )
+                )
+                val runnable = Runnable {
+                    pendingDeferredStartRunnable = null
+                    if (!callbacks.isSleepingForAbsentCompanion()) {
+                        startBleScan()
+                    }
+                }
+                pendingDeferredStartRunnable = runnable
+                mainHandler.postDelayed(runnable, throttleDelayMs)
+            }
+            return
+        }
+        cancelDeferredStart()
         try {
             val ctx = computeScanContext()
             val desiredMode = computeDesiredBleScanMode(ctx)
@@ -339,6 +381,7 @@ internal class BleScanController(
                 .build()
             val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters(desiredIncludeFe95) else emptyList()
             scanner.startScan(filters, settings, bleScanCallback)
+            recentScanStartElapsedMs.addLast(nowElapsedMs)
             isScanning = true
             activeScanMode = desiredMode
             activeIncludeFe95Filter = desiredIncludeFe95
@@ -375,6 +418,7 @@ internal class BleScanController(
 
     @SuppressLint("MissingPermission")
     fun stopBleScan(force: Boolean = false) {
+        cancelDeferredStart()
         if (!isScanning && !force) return
         try {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
@@ -718,6 +762,26 @@ internal class BleScanController(
         const val BATCH_FLUSH_MIN_INTERVAL_MS = 30_000L
         const val BATCHED_NO_RESULTS_RESTART_MS = 180_000L
         const val BATCHED_NO_RESULTS_MIN_RUN_MS = 240_000L
+        const val MAX_SCAN_STARTS_PER_THROTTLE_WINDOW = 4
+        const val SCAN_START_THROTTLE_WINDOW_MS = 31_000L
+
+        internal fun computeScanStartThrottleDelayMs(
+            recentStartTimestampsMs: ArrayDeque<Long>,
+            nowMs: Long,
+            maxStartsPerWindow: Int = MAX_SCAN_STARTS_PER_THROTTLE_WINDOW,
+            windowMs: Long = SCAN_START_THROTTLE_WINDOW_MS
+        ): Long {
+            while (recentStartTimestampsMs.isNotEmpty() &&
+                (nowMs - recentStartTimestampsMs.first()) >= windowMs
+            ) {
+                recentStartTimestampsMs.removeFirst()
+            }
+            if (recentStartTimestampsMs.size < maxStartsPerWindow) {
+                return 0L
+            }
+            val elapsedSinceOldest = nowMs - recentStartTimestampsMs.first()
+            return (windowMs - elapsedSinceOldest).coerceIn(1L, windowMs)
+        }
 
         fun shouldFlushPendingBatchResults(
             isScanning: Boolean,

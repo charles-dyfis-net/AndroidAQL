@@ -1122,4 +1122,35 @@ class ServiceBackendHelpersTest {
             )
         )
     }
+
+    @Test
+    fun computeScanStartThrottleDelayEnforcesSlidingWindowBudget() {
+        val recent = ArrayDeque<Long>()
+        val t0 = 100_000L
+
+        // First 4 starts within 31 s are allowed immediately.
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0))
+        recent.addLast(t0)
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 1_000L))
+        recent.addLast(t0 + 1_000L)
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 2_000L))
+        recent.addLast(t0 + 2_000L)
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 3_000L))
+        recent.addLast(t0 + 3_000L)
+
+        // 5th start within 31 s is deferred until the oldest entry ages out.
+        assertEquals(21_000L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 10_000L))
+        assertEquals(4, recent.size)
+
+        // Once the oldest start expires (>= 31 s old), it is pruned and a new start is allowed immediately.
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 31_000L))
+        assertEquals(3, recent.size)
+
+        // Non-monotonic timestamp anomaly is clamped safely into [1, windowMs].
+        recent.addLast(t0 + 31_000L)
+        assertEquals(
+            BleScanController.SCAN_START_THROTTLE_WINDOW_MS,
+            BleScanController.computeScanStartThrottleDelayMs(recent, t0 - 5_000L)
+        )
+    }
 }
