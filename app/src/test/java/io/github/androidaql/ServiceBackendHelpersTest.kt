@@ -940,13 +940,27 @@ class ServiceBackendHelpersTest {
                 maxConnectAttempts = 5
             )
         )
-        assertFalse(
+        assertTrue(
             QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
                 connectedOk = true,
                 isOtaSession = false,
                 isWifiSession = false,
                 hasPendingOneShotScript = true,
                 hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = false,
+                hasPendingOneShotScript = true,
+                hasWrittenTerminalCommand = true,
                 authRejected = false,
                 authTimedOut = false,
                 setupError = false,
@@ -1139,6 +1153,32 @@ class ServiceBackendHelpersTest {
                 hasPairBWrite = false,
                 connectAttempt = 1,
                 maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = false,
+                gattStatus = 0,
+                hasQingpingService = false,
+                hasPairAWrite = false,
+                hasPairBWrite = false,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+                isOneShotScript = true
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = false,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = false,
+                hasPairBWrite = false,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+                isOneShotScript = true
             )
         )
         assertFalse(

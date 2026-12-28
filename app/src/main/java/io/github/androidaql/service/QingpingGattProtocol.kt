@@ -121,7 +121,7 @@ internal object QingpingGattProtocol {
         val isExplicitSession = isOtaSession || isWifiSession || hasPendingOneShotScript
         if (!isExplicitSession) return false
         if (!connectedOk) return true
-        return (isWifiSession || isOtaSession) && !hasWrittenTerminalCommand
+        return !hasWrittenTerminalCommand
     }
 
     fun shouldRetryIncompleteExplicitDiscovery(
@@ -132,12 +132,13 @@ internal object QingpingGattProtocol {
         hasPairAWrite: Boolean,
         hasPairBWrite: Boolean,
         connectAttempt: Int,
-        maxConnectAttempts: Int
+        maxConnectAttempts: Int,
+        isOneShotScript: Boolean = false
     ): Boolean {
         if (connectAttempt >= maxConnectAttempts) return false
-        if (!isOtaSession && !isWifiSession) return false
+        if (!isOtaSession && !isWifiSession && !isOneShotScript) return false
         val missingRequiredChars = !hasQingpingService ||
-            !hasPairBWrite ||
+            ((isOtaSession || isWifiSession) && !hasPairBWrite) ||
             (isWifiSession && !hasPairAWrite)
         return gattStatus != 0 || missingRequiredChars
     }
