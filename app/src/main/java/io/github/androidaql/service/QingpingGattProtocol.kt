@@ -68,6 +68,17 @@ internal object QingpingGattProtocol {
         System.arraycopy(token, 0, this, 2, 16)
     }
 
+    fun scriptIncludesAuthInit(script: String): Boolean =
+        script.split(';').any { it.trim().equals("a:1101", ignoreCase = true) }
+
+    fun shouldCommitPendingPairingToken(
+        pairAStatus: PairAStatusNotify?,
+        hasPendingPairingToken: Boolean
+    ): Boolean = hasPendingPairingToken &&
+        pairAStatus != null &&
+        pairAStatus.isOk &&
+        (pairAStatus.cmd == 0x01 || pairAStatus.cmd == 0x02)
+
     fun sanitizeGattScript(script: String): String =
         script.split(';').joinToString(";") { part ->
             val trimmed = part.trim()
@@ -178,6 +189,7 @@ internal object QingpingGattProtocol {
                     payload = buildAuthCmd(0x02, authToken),
                     stepLabel = "ota_a_1102",
                     summaryLabel = "a:1102",
+                    redactPayload = true,
                     waitsForAuthConfirmReply = true
                 )
             )
@@ -203,31 +215,53 @@ internal object QingpingGattProtocol {
         return PlannedOtaSession(ops = ops, chunkCount = otaChunks.size)
     }
 
+    sealed class WifiSessionAuthPlan {
+        object BindNewToken : WifiSessionAuthPlan()
+        data class UseSavedToken(val token: ByteArray) : WifiSessionAuthPlan()
+        object MissingSavedTokenInProvisionedMode : WifiSessionAuthPlan()
+        object UnknownMonitorMode : WifiSessionAuthPlan()
+    }
+
+    fun resolveWifiSessionAuthPlan(
+        isProvisionedNormalMode: Boolean?,
+        savedToken: ByteArray?
+    ): WifiSessionAuthPlan = when {
+        isProvisionedNormalMode == true && savedToken != null -> WifiSessionAuthPlan.UseSavedToken(savedToken)
+        isProvisionedNormalMode == true -> WifiSessionAuthPlan.MissingSavedTokenInProvisionedMode
+        isProvisionedNormalMode == false -> WifiSessionAuthPlan.BindNewToken
+        else -> WifiSessionAuthPlan.UnknownMonitorMode
+    }
+
     fun planWifiProvisioningOps(
         ssid: String,
         password: String,
         authToken: ByteArray,
-        epochSec: Long
+        epochSec: Long,
+        bindNewToken: Boolean = true
     ): List<PlannedGattOp> {
         val ops = mutableListOf<PlannedGattOp>()
         ops.add(PlannedGattOp.EnableCccd(CharPair.PAIR_A))
         ops.add(PlannedGattOp.EnableCccd(CharPair.PAIR_B))
-        ops.add(
-            PlannedGattOp.WriteChar(
-                pair = CharPair.PAIR_A,
-                payload = buildAuthCmd(0x01, authToken),
-                stepLabel = "wifi_a_1101",
-                summaryLabel = "a:1101",
-                marksWindowReset1101 = true
+        if (bindNewToken) {
+            ops.add(
+                PlannedGattOp.WriteChar(
+                    pair = CharPair.PAIR_A,
+                    payload = buildAuthCmd(0x01, authToken),
+                    stepLabel = "wifi_a_1101",
+                    summaryLabel = "a:1101",
+                    redactPayload = true,
+                    marksWindowReset1101 = true
+                )
             )
-        )
-        ops.add(PlannedGattOp.Wait(2 * GATT_OP_STEP_DELAY_MS))
+            ops.add(PlannedGattOp.Wait(2 * GATT_OP_STEP_DELAY_MS))
+        }
         ops.add(
             PlannedGattOp.WriteChar(
                 pair = CharPair.PAIR_A,
                 payload = buildAuthCmd(0x02, authToken),
                 stepLabel = "wifi_a_1102",
                 summaryLabel = "a:1102",
+                redactPayload = true,
                 waitsForAuthConfirmReply = true
             )
         )
@@ -323,6 +357,7 @@ internal object QingpingGattProtocol {
                         payload = buildAuthCmd(0x01, authToken),
                         stepLabel = "script_a_1101",
                         summaryLabel = "a:1101",
+                        redactPayload = true,
                         marksWindowReset1101 = true
                     )
                 )
@@ -331,7 +366,8 @@ internal object QingpingGattProtocol {
                         pair = CharPair.PAIR_A,
                         payload = buildAuthCmd(0x02, authToken),
                         stepLabel = "script_a_1102",
-                        summaryLabel = "a:1102"
+                        summaryLabel = "a:1102",
+                        redactPayload = true
                     )
                 )
                 stepLower == "a:0509" -> ops.add(
@@ -449,6 +485,7 @@ internal object QingpingGattProtocol {
                 payload = buildAuthCmd(0x01, authToken),
                 stepLabel = "auto_offline_1101",
                 summaryLabel = "1101",
+                redactPayload = true,
                 marksWindowReset1101 = true
             )
         )
@@ -458,6 +495,7 @@ internal object QingpingGattProtocol {
                 payload = buildAuthCmd(0x02, authToken),
                 stepLabel = "auto_offline_1102",
                 summaryLabel = "1102",
+                redactPayload = true,
                 waitsForAuthConfirmReply = true
             )
         )
@@ -517,6 +555,7 @@ internal object QingpingGattProtocol {
                     payload = buildAuthCmd(0x01, authToken),
                     stepLabel = "periodic_24m_bond_1101",
                     summaryLabel = "1101",
+                    redactPayload = true,
                     marksWindowReset1101 = true
                 )
             )
@@ -528,6 +567,7 @@ internal object QingpingGattProtocol {
                     payload = buildAuthCmd(0x02, authToken),
                     stepLabel = "auth_confirm_1102",
                     summaryLabel = "1102",
+                    redactPayload = true,
                     waitsForAuthConfirmReply = true
                 )
             )

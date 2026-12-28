@@ -3,6 +3,8 @@ package io.github.androidaql.service
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.androidaql.engine.ExcursionStateMachine
+import java.security.SecureRandom
+import java.util.Locale
 
 /**
  * Typed preference store and hot-path UI-flag cache for [AqlCollectorService], consolidating
@@ -21,17 +23,16 @@ internal object ServicePreferences {
     private const val KEY_TRIG_FE95 = "trig_fe95"
     private const val KEY_DEDUP_FDCD = "dedup_fdcd"
     private const val KEY_FAKE_WIFI_SSID = "fake_wifi_ssid"
+    const val AUTH_TOKEN_BYTE_LENGTH = 16
     private const val KEY_AUTH_TOKEN_HEX = "auth_token_hex"
-
-    private const val DEFAULT_AUTH_TOKEN_HEX = "6e021111c28d192cfedbe04038a7f238"
+    private const val KEY_AUTH_TOKEN_HEX_PREFIX = "auth_token_hex_"
 
     const val KEY_DEVELOPER_MODE = "developer_mode"
     const val KEY_DEMO_DATA_ENABLED = "demo_data_enabled"
     const val KEY_DEMO_STREAM_ENABLED = "demo_stream_enabled"
     const val KEY_SCREENSHOT_AUTOMATION_ACTIVE = "screenshot_automation_active"
 
-    @Volatile
-    private var cachedAuthToken: ByteArray? = null
+    private val secureRandom = SecureRandom()
 
     private fun devPrefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_DEV_KEEPALIVE, Context.MODE_PRIVATE)
@@ -83,26 +84,85 @@ internal object ServicePreferences {
         editor.apply()
     }
 
-    fun getOrCreateAuthToken(context: Context): ByteArray {
-        cachedAuthToken?.let { return it.copyOf() }
-        val prefs = bondPrefs(context)
-        val savedHex = prefs.getString(KEY_AUTH_TOKEN_HEX, null)
-        val hex = if (!savedHex.isNullOrBlank() && savedHex.length == 32) {
-            savedHex
-        } else {
-            prefs.edit().putString(KEY_AUTH_TOKEN_HEX, DEFAULT_AUTH_TOKEN_HEX).apply()
-            DEFAULT_AUTH_TOKEN_HEX
+    internal fun normalizeAuthTokenMac(deviceAddress: String?): String? {
+        if (deviceAddress.isNullOrBlank()) return null
+        val cleaned = buildString(deviceAddress.length) {
+            for (ch in deviceAddress) {
+                if (ch != ':' && ch != '-' && !ch.isWhitespace()) {
+                    append(ch)
+                }
+            }
+        }.uppercase(Locale.US)
+        if (cleaned.length != 12) return null
+        for (ch in cleaned) {
+            if (ch !in '0'..'9' && ch !in 'A'..'F') return null
         }
-        val parsed = ByteArray(16) { i ->
-            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-        cachedAuthToken = parsed
-        return parsed.copyOf()
+        return cleaned
     }
 
-    fun isUsingDefaultAuthToken(context: Context): Boolean {
-        val savedHex = bondPrefs(context).getString(KEY_AUTH_TOKEN_HEX, null)
-        return savedHex.isNullOrBlank() || savedHex.equals(DEFAULT_AUTH_TOKEN_HEX, ignoreCase = true)
+    internal fun authTokenPrefKeyForMac(deviceAddress: String?): String? =
+        normalizeAuthTokenMac(deviceAddress)?.let { "$KEY_AUTH_TOKEN_HEX_PREFIX$it" }
+
+    internal fun encodeAuthTokenHex(token: ByteArray): String {
+        require(token.size == AUTH_TOKEN_BYTE_LENGTH) {
+            "Auth token must be $AUTH_TOKEN_BYTE_LENGTH bytes (got ${token.size})"
+        }
+        val hexChars = CharArray(AUTH_TOKEN_BYTE_LENGTH * 2)
+        val digits = "0123456789abcdef"
+        for (i in 0 until AUTH_TOKEN_BYTE_LENGTH) {
+            val v = token[i].toInt() and 0xFF
+            hexChars[i * 2] = digits[v ushr 4]
+            hexChars[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hexChars)
+    }
+
+    internal fun parseAuthTokenHex(hex: String?): ByteArray? {
+        val trimmed = hex?.trim() ?: return null
+        if (trimmed.length != AUTH_TOKEN_BYTE_LENGTH * 2) return null
+        for (ch in trimmed) {
+            val isHex = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+            if (!isHex) return null
+        }
+        return ByteArray(AUTH_TOKEN_BYTE_LENGTH) { i ->
+            trimmed.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    fun generateRandomAuthToken(): ByteArray =
+        ByteArray(AUTH_TOKEN_BYTE_LENGTH).also { secureRandom.nextBytes(it) }
+
+    fun getSavedAuthToken(context: Context, deviceAddress: String? = null): ByteArray? {
+        val prefs = bondPrefs(context)
+        val macKey = authTokenPrefKeyForMac(deviceAddress)
+        if (macKey != null) {
+            parseAuthTokenHex(prefs.getString(macKey, null))?.let { return it }
+        }
+        return parseAuthTokenHex(prefs.getString(KEY_AUTH_TOKEN_HEX, null))
+    }
+
+    fun getOrCreateAuthToken(context: Context, deviceAddress: String? = null): ByteArray {
+        getSavedAuthToken(context, deviceAddress)?.let { return it }
+        val fresh = generateRandomAuthToken()
+        saveAuthToken(context, fresh, deviceAddress)
+        return fresh.copyOf()
+    }
+
+    fun saveAuthToken(context: Context, token: ByteArray, deviceAddress: String? = null) {
+        val hex = encodeAuthTokenHex(token)
+        val macKey = authTokenPrefKeyForMac(deviceAddress)
+        val targetKey = macKey ?: KEY_AUTH_TOKEN_HEX
+        bondPrefs(context).edit().putString(targetKey, hex).apply()
+    }
+
+    fun hasPersistedAuthToken(context: Context): Boolean {
+        val prefs = bondPrefs(context)
+        if (parseAuthTokenHex(prefs.getString(KEY_AUTH_TOKEN_HEX, null)) != null) return true
+        return prefs.all.any { (key, value) ->
+            key.startsWith(KEY_AUTH_TOKEN_HEX_PREFIX) &&
+                value is String &&
+                parseAuthTokenHex(value) != null
+        }
     }
 
     fun getWifiLossDebounceSec(context: Context): Long =

@@ -1098,7 +1098,7 @@ class AqlCollectorService : Service() {
                 "identifier_mode" to currentBleIdentifierMode().name,
                 "version_name" to BuildConfig.VERSION_NAME,
                 "has_companion_link" to hasLinkedCompanionDevice,
-                "auth_token_is_default" to ServicePreferences.isUsingDefaultAuthToken(this),
+                "has_persisted_auth_token" to ServicePreferences.hasPersistedAuthToken(this),
                 "demo_stream_running" to isDemoStreamRunning
             )
         )

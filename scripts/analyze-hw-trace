@@ -78,6 +78,7 @@ def pull_trace_lines(adb_bin: str, serial: Optional[str], save_to: Optional[Path
         base_cmd.extend(["-s", serial])
 
     lines: List[str] = []
+    run_as_not_debuggable = False
     for remote_rel in ("files/hw_bringup_trace.jsonl.prev", "files/hw_bringup_trace.jsonl"):
         cmd = base_cmd + ["exec-out", "run-as", PACKAGE_NAME, "cat", remote_rel]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -86,6 +87,30 @@ def pull_trace_lines(adb_bin: str, serial: Optional[str], save_to: Optional[Path
                 line = line.strip()
                 if line.startswith("{"):
                     lines.append(line)
+        elif "not debuggable" in (proc.stderr or "").lower():
+            run_as_not_debuggable = True
+
+    if not lines:
+        logcat_cmd = base_cmd + ["logcat", "-d", "-v", "raw", "-s", "AndroidAQL_HW:I"]
+        proc = subprocess.run(logcat_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("{"):
+                    lines.append(line)
+        if lines:
+            reason = (
+                "app is non-debuggable (run-as unavailable)"
+                if run_as_not_debuggable
+                else "trace file via run-as was empty/unavailable"
+            )
+            print(f"[i] {reason}; loaded {len(lines)} event(s) from adb logcat -s AndroidAQL_HW:I.")
+        elif run_as_not_debuggable:
+            print(
+                "[!] App is non-debuggable (run-as unavailable) and no AndroidAQL_HW events were found in logcat. "
+                "Enable Developer Mode or use HW Test -> Share / Export JSONL.",
+                file=sys.stderr,
+            )
 
     if save_to and lines:
         save_to.parent.mkdir(parents=True, exist_ok=True)
@@ -260,11 +285,16 @@ def analyze_events(
                 f"timeout_ms={e.get('timeout_ms')}"
             )
         elif ev == "DEV_STATE_RESET":
+            tok_label = (
+                f"tok={e.get('has_persisted_auth_token')}"
+                if "has_persisted_auth_token" in e
+                else f"def_tok={e.get('auth_token_is_default')}"
+            )
             print(
                 f"  [{ts}] 🔁 DEV_STATE_RESET    epoch={e.get('_epoch')} strat={e.get('_strategy')} "
                 f"dedup={e.get('dedup_fdcd')} retry={e.get('retry_sec')}s dev={e.get('developer_mode')} "
                 f"scan={e.get('ble_scanning')} mode={e.get('identifier_mode')} ver={e.get('version_name')} "
-                f"comp={e.get('has_companion_link')} def_tok={e.get('auth_token_is_default')}"
+                f"comp={e.get('has_companion_link')} {tok_label}"
             )
         elif ev == "DEV_GATT_SCRIPT_ERROR":
             print(

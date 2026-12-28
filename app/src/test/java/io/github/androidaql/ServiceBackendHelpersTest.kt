@@ -10,6 +10,7 @@ import io.github.androidaql.service.CollectorPolicies
 import io.github.androidaql.service.DemoReplayAndSeeder
 import io.github.androidaql.service.QingpingGattProtocol
 import io.github.androidaql.service.ServiceNotificationManager
+import io.github.androidaql.service.ServicePreferences
 import io.github.androidaql.storage.BleCollectionMode
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -131,7 +132,7 @@ class ServiceBackendHelpersTest {
         assertTrue(otaPlan.chunkCount > 0)
         val otaWrites = otaPlan.ops.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         assertTrue(otaPlan.ops.first() is QingpingGattProtocol.PlannedGattOp.ReadFirmwareRevision)
-        assertTrue(otaWrites.any { it.stepLabel == "ota_a_1102" && it.waitsForAuthConfirmReply })
+        assertTrue(otaWrites.any { it.stepLabel == "ota_a_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
         assertFalse(otaWrites.any { it.stepLabel.contains("1101") })
         assertTrue(otaWrites.any { it.stepLabel == "ota_b_0108" })
         val otaCmd3Writes = otaWrites.filter { it.stepLabel.startsWith("ota_b_cmd3_c") }
@@ -148,8 +149,8 @@ class ServiceBackendHelpersTest {
             epochSec = 1_700_000_000L
         )
         val wifiWrites = wifiOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
-        assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1101" && it.marksWindowReset1101 })
-        assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1102" && it.waitsForAuthConfirmReply })
+        assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1101" && it.marksWindowReset1101 && it.redactPayload })
+        assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
         val wifiCredWrites = wifiWrites.filter { it.stepLabel.startsWith("wifi_b_creds_c") }
         assertTrue(wifiCredWrites.isNotEmpty())
         assertTrue(wifiCredWrites.all { it.redactPayload && it.summaryLabel.contains("<redacted>") && !it.summaryLabel.contains("Pass1234") })
@@ -171,14 +172,32 @@ class ServiceBackendHelpersTest {
         assertTrue(assocWaitIdx >= 0 && checkTimeoutIdx == assocWaitIdx + 1)
         assertTrue(histStdIdx > checkTimeoutIdx && mqttIdx > histStdIdx)
 
+        val wifiConfiguredOps = QingpingGattProtocol.planWifiProvisioningOps(
+            ssid = "MyHome",
+            password = "Pass1234",
+            authToken = token,
+            epochSec = 1_700_000_000L,
+            bindNewToken = false
+        )
+        val wifiConfiguredWrites = wifiConfiguredOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
+        assertFalse(wifiConfiguredWrites.any { it.stepLabel == "wifi_a_1101" })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel == "wifi_a_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel == "wifi_a_0509" })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel == "wifi_b_0108" })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel == "wifi_b_0107" })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel.startsWith("wifi_b_creds_c") })
+        assertTrue(wifiConfiguredOps.any { it === QingpingGattProtocol.PlannedGattOp.CheckWifiAssocTimeout })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel == "wifi_b_hist_std" })
+        assertTrue(wifiConfiguredWrites.any { it.stepLabel.startsWith("wifi_b_mqtt_c") })
+
         val autoOfflineOps = QingpingGattProtocol.planAutoOfflineSetupOps(
             authToken = token,
             epochSec = 1_700_000_000L,
             hasPairBWrite = true
         )
         val offlineWrites = autoOfflineOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
-        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1101" && it.marksWindowReset1101 })
-        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1102" && it.waitsForAuthConfirmReply })
+        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1101" && it.marksWindowReset1101 && it.redactPayload })
+        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_0509" })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_b_0108" })
         assertTrue(offlineWrites.any { it.stepLabel.startsWith("auto_offline_b_mqtt_c") })
@@ -228,18 +247,20 @@ class ServiceBackendHelpersTest {
             lastWindowReset1101Ms = nowMs - QingpingGattProtocol.PERIODIC_24M_RESET_INTERVAL_MS,
             nowMs = nowMs
         )
+        val at24mWrites = at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         assertEquals(
             listOf("periodic_24m_bond_1101", "auth_confirm_1102", "rtc_time_sync_0509"),
-            at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().map { it.stepLabel }
+            at24mWrites.map { it.stepLabel }
         )
-        assertTrue(at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().first().marksWindowReset1101)
-        assertTrue(at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().first { it.stepLabel == "auth_confirm_1102" }.waitsForAuthConfirmReply)
+        assertTrue(at24mWrites.first().marksWindowReset1101 && at24mWrites.first().redactPayload)
+        assertTrue(at24mWrites.first { it.stepLabel == "auth_confirm_1102" }.let { it.waitsForAuthConfirmReply && it.redactPayload })
 
         val scriptOps = QingpingGattProtocol.planOneShotScriptOps(
             script = "a:1101;a:1102;a:0509;a:0102;b:0108;c:aa;b_ltv:4:hello;b_wifi:Net:Secret;b_hist_std;b_mqtt:1.2.3.4:1883;b_ota:https://fw;wait:1000",
             authToken = token,
             epochSec = 1_700_000_000L
         )
+        val scriptWrites = scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         val cccdPairs = scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.EnableCccd>().map { it.pair }
         assertEquals(
             listOf(
@@ -249,10 +270,10 @@ class ServiceBackendHelpersTest {
             ),
             cccdPairs
         )
-        assertFalse(
-            scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().any { it.waitsForAuthConfirmReply }
-        )
-        assertTrue(scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().any {
+        assertFalse(scriptWrites.any { it.waitsForAuthConfirmReply })
+        assertTrue(scriptWrites.first { it.stepLabel == "script_a_1101" }.redactPayload)
+        assertTrue(scriptWrites.first { it.stepLabel == "script_a_1102" }.redactPayload)
+        assertTrue(scriptWrites.any {
             it.stepLabel.startsWith("script_b_wifi") && it.redactPayload && !it.summaryLabel.contains("Secret")
         })
         assertEquals(
@@ -673,5 +694,128 @@ class ServiceBackendHelpersTest {
         val s2 = assembler.onFrame(second)
         assertNull(s2.interPacketDeltaMs)
         assertEquals(0, s2.mergedCo2Ppm)
+    }
+
+    @Test
+    fun authTokenHelpersGenerateRandomTokensNormalizeMacsAndValidateHex() {
+        val tok1 = ServicePreferences.generateRandomAuthToken()
+        val tok2 = ServicePreferences.generateRandomAuthToken()
+        assertEquals(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH, tok1.size)
+        assertEquals(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH, tok2.size)
+        assertFalse(tok1.contentEquals(tok2))
+
+        val encoded = ServicePreferences.encodeAuthTokenHex(tok1)
+        assertEquals(32, encoded.length)
+        assertArrayEquals(tok1, ServicePreferences.parseAuthTokenHex(encoded))
+        assertArrayEquals(tok1, ServicePreferences.parseAuthTokenHex("  ${encoded.uppercase()}  "))
+        assertNull(ServicePreferences.parseAuthTokenHex(null))
+        assertNull(ServicePreferences.parseAuthTokenHex(""))
+        assertNull(ServicePreferences.parseAuthTokenHex(encoded.dropLast(2)))
+        assertNull(ServicePreferences.parseAuthTokenHex("${encoded.dropLast(1)}z"))
+        assertNull(ServicePreferences.parseAuthTokenHex("-1${encoded.drop(2)}"))
+        assertNull(ServicePreferences.parseAuthTokenHex("+1${encoded.drop(2)}"))
+
+        assertEquals("582D3412ABBC", ServicePreferences.normalizeAuthTokenMac("58:2d:34:12:ab:bc"))
+        assertEquals("582D3412ABBC", ServicePreferences.normalizeAuthTokenMac("58-2D-34 12:ab:bc"))
+        assertNull(ServicePreferences.normalizeAuthTokenMac(null))
+        assertNull(ServicePreferences.normalizeAuthTokenMac("58:2D:34:12:AB"))
+        assertNull(ServicePreferences.normalizeAuthTokenMac("58:2D:34:12:AB:ZZ"))
+        assertEquals("auth_token_hex_582D3412ABBC", ServicePreferences.authTokenPrefKeyForMac("58:2d:34:12:ab:bc"))
+        assertNull(ServicePreferences.authTokenPrefKeyForMac("invalid"))
+    }
+
+    @Test
+    fun pairingTokenCommitAndScriptDetectionFollowProtocolRules() {
+        assertTrue(QingpingGattProtocol.scriptIncludesAuthInit("a:1101;wait:600;a:1102"))
+        assertTrue(QingpingGattProtocol.scriptIncludesAuthInit("  A:1101 ; b:0108"))
+        assertFalse(QingpingGattProtocol.scriptIncludesAuthInit("a:1102;b:0108"))
+        assertFalse(QingpingGattProtocol.scriptIncludesAuthInit("a:110100;b:0108"))
+        assertFalse(QingpingGattProtocol.scriptIncludesAuthInit(""))
+
+        val bondOk = QingpingGattProtocol.PairAStatusNotify(cmd = 0x01, statusCode = 0)
+        val authOk = QingpingGattProtocol.PairAStatusNotify(cmd = 0x02, statusCode = 0)
+        val bondFail = QingpingGattProtocol.PairAStatusNotify(cmd = 0x01, statusCode = 1)
+        val authFail = QingpingGattProtocol.PairAStatusNotify(cmd = 0x02, statusCode = 1)
+        val syncOk = QingpingGattProtocol.PairAStatusNotify(cmd = 0x09, statusCode = 0)
+
+        assertTrue(QingpingGattProtocol.shouldCommitPendingPairingToken(bondOk, hasPendingPairingToken = true))
+        assertTrue(QingpingGattProtocol.shouldCommitPendingPairingToken(authOk, hasPendingPairingToken = true))
+        assertFalse(QingpingGattProtocol.shouldCommitPendingPairingToken(bondFail, hasPendingPairingToken = true))
+        assertFalse(QingpingGattProtocol.shouldCommitPendingPairingToken(authFail, hasPendingPairingToken = true))
+        assertFalse(QingpingGattProtocol.shouldCommitPendingPairingToken(syncOk, hasPendingPairingToken = true))
+        assertFalse(QingpingGattProtocol.shouldCommitPendingPairingToken(bondOk, hasPendingPairingToken = false))
+        assertFalse(QingpingGattProtocol.shouldCommitPendingPairingToken(null, hasPendingPairingToken = true))
+    }
+
+    @Test
+    fun resolveWifiSessionAuthPlanUsesSavedTokenOnlyInProvisionedMode() {
+        val saved = ByteArray(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH) { (it + 7).toByte() }
+
+        val configuredWithSaved = QingpingGattProtocol.resolveWifiSessionAuthPlan(
+            isProvisionedNormalMode = true,
+            savedToken = saved
+        )
+        assertTrue(configuredWithSaved is QingpingGattProtocol.WifiSessionAuthPlan.UseSavedToken)
+        assertArrayEquals(saved, (configuredWithSaved as QingpingGattProtocol.WifiSessionAuthPlan.UseSavedToken).token)
+
+        val configuredMissing = QingpingGattProtocol.resolveWifiSessionAuthPlan(
+            isProvisionedNormalMode = true,
+            savedToken = null
+        )
+        assertTrue(configuredMissing === QingpingGattProtocol.WifiSessionAuthPlan.MissingSavedTokenInProvisionedMode)
+
+        assertTrue(
+            QingpingGattProtocol.resolveWifiSessionAuthPlan(isProvisionedNormalMode = false, savedToken = saved) ===
+                QingpingGattProtocol.WifiSessionAuthPlan.BindNewToken
+        )
+        assertTrue(
+            QingpingGattProtocol.resolveWifiSessionAuthPlan(isProvisionedNormalMode = false, savedToken = null) ===
+                QingpingGattProtocol.WifiSessionAuthPlan.BindNewToken
+        )
+        assertTrue(
+            QingpingGattProtocol.resolveWifiSessionAuthPlan(isProvisionedNormalMode = null, savedToken = saved) ===
+                QingpingGattProtocol.WifiSessionAuthPlan.UnknownMonitorMode
+        )
+        assertTrue(
+            QingpingGattProtocol.resolveWifiSessionAuthPlan(isProvisionedNormalMode = null, savedToken = null) ===
+                QingpingGattProtocol.WifiSessionAuthPlan.UnknownMonitorMode
+        )
+    }
+
+    @Test
+    fun allZero0x88RestartPacketUpdatesProvisionedModeWithoutOverwritingMetrics() {
+        val allZero0x88 = QingpingBleParser.parseServiceData(
+            QingpingBleParser.fromHexString("8824BAAB12342D5801040000000012040000000013020000"),
+            timestampMs = 1_700_000_002_000L,
+            rssiDbm = -55
+        )!!
+        assertTrue(allZero0x88.isAllZeroMetrics)
+        assertTrue(allZero0x88.isProvisionedNormalMode)
+        assertFalse(allZero0x88.isShutdownZeroFrame)
+        assertFalse(allZero0x88.isWarmupZeroCo2)
+        assertFalse(allZero0x88.hasEnvironmentalMetrics)
+
+        val assembler = QingpingFrameAssembler(carryForwardWindowMs = 30_000L)
+        val live0x88 = QingpingBleParser.parseServiceData(
+            QingpingBleParser.fromHexString("8824BAAB12342D580104E700A80112040500070013029B02"),
+            timestampMs = 1_700_000_000_000L,
+            rssiDbm = -55
+        )!!
+        assembler.onFrame(live0x88)
+        val afterRestart = assembler.onFrame(allZero0x88)
+        assertEquals(23.1f, afterRestart.mergedTemperatureC, 0.01f)
+        assertEquals(42.4f, afterRestart.mergedHumidityPct, 0.01f)
+        assertEquals(5, afterRestart.mergedPm25Ugm3)
+        assertEquals(7, afterRestart.mergedPm10Ugm3)
+        assertEquals(667, afterRestart.mergedCo2Ppm)
+
+        val shutdown0x08 = QingpingBleParser.parseServiceData(
+            QingpingBleParser.fromHexString("0824BAAB12342D5801040000000012040000000013020000"),
+            timestampMs = 1_700_000_004_000L,
+            rssiDbm = -55
+        )!!
+        assertTrue(shutdown0x08.isAllZeroMetrics)
+        assertTrue(shutdown0x08.isShutdownZeroFrame)
+        assertFalse(shutdown0x08.isProvisionedNormalMode)
     }
 }

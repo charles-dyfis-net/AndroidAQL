@@ -125,31 +125,38 @@ object QingpingBleParser {
             get() = productId == 0x0E || productId == 0x24 || isBtHomeV2 || pm25Ugm3 != null || co2Ppm != null
 
         /**
-         * True when the CGDN1 emits its final all-zero unbound-exit / radio-shutdown packet
-         * (`0824...01040000000012040000000013020000`), where CO2 = 0 ppm, Temp = 0.0°C, and RH = 0.0%.
+         * True when every environmental metric in the packet is zero (`T=0.0°C`, `RH=0.0%`,
+         * `PM2.5=0`, `PM10=0`, `CO2=0`/absent). Seen both on `0x08` idle-expiry shutdown frames
+         * and on the 3–4 `0x88` restart packets emitted right after entering configured mode.
          */
-        val isShutdownZeroFrame: Boolean
+        val isAllZeroMetrics: Boolean
             get() = (co2Ppm == null || co2Ppm == 0) && temperatureC == 0.0f && humidityPct == 0.0f &&
                 (pm25Ugm3 ?: 0) == 0 && (pm10Ugm3 ?: 0) == 0
 
         /**
          * True when the CGDN1 is broadcasting in provisioned normal mode (`frameControl == 0x88`,
-         * i.e. bit 7 `0x80` set and pairing/unprovisioned bit 1 `0x02` cleared). In this state,
-         * the monitor broadcasts unified `0xFDCD` frames indefinitely without BLE GATT keep-alives
-         * (even when Wi-Fi is unreachable) while keeping its normal anti-burn-in OLED display.
+         * i.e. bit 7 `0x80` set and pairing/unprovisioned bit 1 `0x02` cleared). Includes all-zero
+         * `0x88` restart packets so mode transitions are observed immediately.
          */
         val isProvisionedNormalMode: Boolean
-            get() = !isBtHomeV2 && !isShutdownZeroFrame && (frameControl and 0x82) == 0x80
+            get() = !isBtHomeV2 && (frameControl and 0x82) == 0x80
+
+        /**
+         * True when the CGDN1 emits its final all-zero unbound-exit / radio-shutdown packet
+         * (`0824...01040000000012040000000013020000`). Excludes `0x88` all-zero restart packets.
+         */
+        val isShutdownZeroFrame: Boolean
+            get() = isAllZeroMetrics && !isProvisionedNormalMode
 
         /**
          * True when the NDIR sensor emits `13 02 00 00` (0 ppm) during ~5s post-reset warmup
          * while temperature/humidity are non-zero.
          */
         val isWarmupZeroCo2: Boolean
-            get() = hasZeroCo2Tlv && !isShutdownZeroFrame
+            get() = hasZeroCo2Tlv && !isAllZeroMetrics
 
         val hasEnvironmentalMetrics: Boolean
-            get() = !isShutdownZeroFrame &&
+            get() = !isAllZeroMetrics &&
                 (temperatureC != null || humidityPct != null || pm25Ugm3 != null || pm10Ugm3 != null || co2Ppm != null)
     }
 
@@ -638,7 +645,7 @@ class QingpingFrameAssembler(
         }
         state.lastPacketTsMs = now
 
-        if (!frame.isShutdownZeroFrame) {
+        if (!frame.isAllZeroMetrics) {
             frame.temperatureC?.let { state.tempC = CachedMetric(it, now) }
             frame.humidityPct?.let { state.humidityPct = CachedMetric(it, now) }
             frame.batteryPct?.let { state.batteryPct = CachedMetric(it, now) }

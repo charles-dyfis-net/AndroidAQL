@@ -150,7 +150,7 @@ internal class GattSessionController(
 
     fun onSignalGapCheck(collectorState: ExcursionStateMachine.CollectorState, nowMs: Long) {
         // After a real signal gap (>90s since last GATT poke), re-arm initial GATT discovery so that
-        // when the CGDN1 is woken again (touchbar -> Wi-Fi icon) we connect within its ~60s window.
+        // when the CGDN1 is woken again (touchbar -> Wi-Fi icon) we connect within its setup-mode window.
         if ((collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE ||
                 collectorState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED) &&
             activeGatt == null &&
@@ -381,6 +381,7 @@ internal class GattSessionController(
         var awaitingAuthConfirmReply = false
         var authRejected = false
         var authTimedOut = false
+        var pendingPairingAuthToken: ByteArray? = null
         var wifiAssocResultReceived = false
         var activeDrainRunnable: Runnable? = null
         val writesSent = mutableListOf<String>()
@@ -445,6 +446,7 @@ internal class GattSessionController(
                 if (activeGatt !== gatt || !awaitingAuthConfirmReply) return@Runnable
                 awaitingAuthConfirmReply = false
                 authTimedOut = true
+                pendingPairingAuthToken = null
                 sessionOpsQueue.clear()
                 hwLogger.logEvent(
                     "GATT_AUTH_TIMEOUT",
@@ -465,6 +467,17 @@ internal class GattSessionController(
                             "cfg_epoch" to sessionCfg.configEpoch,
                             "state" to "timeout",
                             "timeout_ms" to timeoutMs
+                        )
+                    )
+                }
+                if (isWifiSession) {
+                    hwLogger.logEvent(
+                        "DEV_WIFI_CONFIG_STATUS",
+                        mapOf(
+                            "session_id" to sessionId,
+                            "cfg_epoch" to sessionCfg.configEpoch,
+                            "connected" to false,
+                            "reason" to "auth_timeout"
                         )
                     )
                 }
@@ -536,6 +549,7 @@ internal class GattSessionController(
                                 lastAutoGattAttemptMs = System.currentTimeMillis()
                             }
                             awaitingAuthConfirmReply = false
+                            pendingPairingAuthToken = null
                             sessionOpsQueue.clear()
                             val isExplicitSession = isOtaSession || isWifiSession || pendingOneShotGattScript != null
                             if (!connectedOk && isExplicitSession && connectAttempt < maxConnectAttempts) {
@@ -748,6 +762,7 @@ internal class GattSessionController(
                     }
 
                     var setupError = false
+                    var localPendingPairingToken: ByteArray? = null
                     try {
                         val writeCharA = findCustomChar("00000001", "22210001")
                         val notifyCharA = findCustomChar("00000002", "22210002")
@@ -807,27 +822,104 @@ internal class GattSessionController(
                             check(qingpingSvc != null && writeCharB != null) {
                                 "Missing Pair B write characteristic (000D) for OTA"
                             }
-                            val authToken = ServicePreferences.getOrCreateAuthToken(context)
+                            val savedToken = ServicePreferences.getSavedAuthToken(context, device.address)
+                            if (writeCharA != null && savedToken == null &&
+                                callbacks.getLastSampledFrame()?.isProvisionedNormalMode == true
+                            ) {
+                                error("No saved auth token for configured 0x88 monitor; hold touch-bar ~7s to re-pair")
+                            }
+                            val hasPairAAuth = writeCharA != null && savedToken != null
+                            val authToken = savedToken ?: ByteArray(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH)
                             val plan = QingpingGattProtocol.planOtaSessionOps(
                                 otaUrl = sessionOtaUrl!!,
                                 authToken = authToken,
-                                hasPairAWrite = writeCharA != null
+                                hasPairAWrite = hasPairAAuth
                             )
                             enqueuePlannedOps(plan.ops, otaChunkCount = plan.chunkCount)
                         } else if (sessionWifiCreds != null) {
                             check(qingpingSvc != null && writeCharA != null && writeCharB != null) {
                                 "Missing Pair A/Pair B characteristics for Wi-Fi configuration"
                             }
-                            val authToken = ServicePreferences.getOrCreateAuthToken(context)
-                            val ops = QingpingGattProtocol.planWifiProvisioningOps(
-                                ssid = sessionWifiCreds.first,
-                                password = sessionWifiCreds.second,
-                                authToken = authToken,
-                                epochSec = epochSec
-                            )
-                            enqueuePlannedOps(ops)
+                            when (
+                                val authPlan = QingpingGattProtocol.resolveWifiSessionAuthPlan(
+                                    isProvisionedNormalMode = callbacks.getLastSampledFrame()?.isProvisionedNormalMode,
+                                    savedToken = ServicePreferences.getSavedAuthToken(context, device.address)
+                                )
+                            ) {
+                                is QingpingGattProtocol.WifiSessionAuthPlan.UseSavedToken -> {
+                                    val ops = QingpingGattProtocol.planWifiProvisioningOps(
+                                        ssid = sessionWifiCreds.first,
+                                        password = sessionWifiCreds.second,
+                                        authToken = authPlan.token,
+                                        epochSec = epochSec,
+                                        bindNewToken = false
+                                    )
+                                    enqueuePlannedOps(ops)
+                                }
+                                QingpingGattProtocol.WifiSessionAuthPlan.BindNewToken -> {
+                                    val authToken = ServicePreferences.generateRandomAuthToken()
+                                    localPendingPairingToken = authToken
+                                    val ops = QingpingGattProtocol.planWifiProvisioningOps(
+                                        ssid = sessionWifiCreds.first,
+                                        password = sessionWifiCreds.second,
+                                        authToken = authToken,
+                                        epochSec = epochSec,
+                                        bindNewToken = true
+                                    )
+                                    enqueuePlannedOps(ops)
+                                }
+                                QingpingGattProtocol.WifiSessionAuthPlan.MissingSavedTokenInProvisionedMode -> {
+                                    setupError = true
+                                    hwLogger.logEvent(
+                                        "DEV_WIFI_CONFIG_STATUS",
+                                        mapOf(
+                                            "session_id" to sessionId,
+                                            "cfg_epoch" to sessionCfg.configEpoch,
+                                            "connected" to false,
+                                            "reason" to "no_saved_token"
+                                        )
+                                    )
+                                    mainHandler.post {
+                                        gattStatusText = "Wi-Fi config #$sessionId failed: no saved token for 0x88 monitor (hold touch-bar ~7s to re-pair)"
+                                        callbacks.appendRawFrameLog(gattStatusText)
+                                        emitSessionSummary(status)
+                                        disconnectGatt(clearOtaFlag = true)
+                                        if (!callbacks.isSleepingForAbsentCompanion()) {
+                                            callbacks.startBleScan()
+                                        }
+                                        callbacks.notifyListeners()
+                                    }
+                                }
+                                QingpingGattProtocol.WifiSessionAuthPlan.UnknownMonitorMode -> {
+                                    setupError = true
+                                    hwLogger.logEvent(
+                                        "DEV_WIFI_CONFIG_STATUS",
+                                        mapOf(
+                                            "session_id" to sessionId,
+                                            "cfg_epoch" to sessionCfg.configEpoch,
+                                            "connected" to false,
+                                            "reason" to "unknown_mode"
+                                        )
+                                    )
+                                    mainHandler.post {
+                                        gattStatusText = "Wi-Fi config #$sessionId failed: monitor mode unknown (await telemetry advert and retry)"
+                                        callbacks.appendRawFrameLog(gattStatusText)
+                                        emitSessionSummary(status)
+                                        disconnectGatt(clearOtaFlag = true)
+                                        if (!callbacks.isSleepingForAbsentCompanion()) {
+                                            callbacks.startBleScan()
+                                        }
+                                        callbacks.notifyListeners()
+                                    }
+                                }
+                            }
                         } else if (qingpingSvc != null && oneShotScript != null) {
-                            val authToken = ServicePreferences.getOrCreateAuthToken(context)
+                            val rotatesToken = QingpingGattProtocol.scriptIncludesAuthInit(oneShotScript) && writeCharA != null
+                            val authToken = if (rotatesToken) {
+                                ServicePreferences.generateRandomAuthToken().also { localPendingPairingToken = it }
+                            } else {
+                                ServicePreferences.getOrCreateAuthToken(context, device.address)
+                            }
                             val ops = QingpingGattProtocol.planOneShotScriptOps(
                                 script = oneShotScript,
                                 authToken = authToken,
@@ -838,7 +930,8 @@ internal class GattSessionController(
                             sessionCfg.strategy == AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP
                         ) {
                             if (callbacks.getLastSampledFrame()?.isProvisionedNormalMode != true && writeCharA != null) {
-                                val authToken = ServicePreferences.getOrCreateAuthToken(context)
+                                val authToken = ServicePreferences.generateRandomAuthToken()
+                                localPendingPairingToken = authToken
                                 val ops = QingpingGattProtocol.planAutoOfflineSetupOps(
                                     authToken = authToken,
                                     epochSec = epochSec,
@@ -847,14 +940,17 @@ internal class GattSessionController(
                                 enqueuePlannedOps(ops)
                             }
                         } else if (qingpingSvc != null && writeCharA != null) {
-                            val authToken = ServicePreferences.getOrCreateAuthToken(context)
+                            val candidateToken = ServicePreferences.generateRandomAuthToken()
                             val ops = QingpingGattProtocol.planPeriodicKeepAliveOps(
                                 strategy = sessionCfg.strategy,
-                                authToken = authToken,
+                                authToken = candidateToken,
                                 epochSec = epochSec,
                                 lastWindowReset1101Ms = lastWindowReset1101Ms,
                                 nowMs = nowMs
                             )
+                            if (ops.any { it is QingpingGattProtocol.PlannedGattOp.WriteChar && it.marksWindowReset1101 }) {
+                                localPendingPairingToken = candidateToken
+                            }
                             enqueuePlannedOps(ops)
                         }
                     } catch (e: Exception) {
@@ -880,6 +976,18 @@ internal class GattSessionController(
                                 )
                             )
                             isOtaUpgradeInFlight = false
+                        }
+                        if (isWifiSession) {
+                            hwLogger.logEvent(
+                                "DEV_WIFI_CONFIG_STATUS",
+                                mapOf(
+                                    "session_id" to sessionId,
+                                    "cfg_epoch" to sessionCfg.configEpoch,
+                                    "connected" to false,
+                                    "reason" to "setup_error",
+                                    "error" to errMsg
+                                )
+                            )
                         }
                         mainHandler.post {
                             gattStatusText = "GATT #$sessionId setup error: $errMsg"
@@ -979,6 +1087,7 @@ internal class GattSessionController(
                     mainHandler.post {
                         if (activeGatt !== gatt) return@post
                         servicesDiscoveredOk = discoveredOk
+                        pendingPairingAuthToken = localPendingPairingToken
                         plannedSetupWriteCount = localPlannedWriteCount
                         requiresSetupWrites = localRequiresSetupWrites
                         sessionOpsQueue.addAll(plannedSteps)
@@ -1052,6 +1161,18 @@ internal class GattSessionController(
                     }
                     mainHandler.post {
                         callbacks.appendRawFrameLog("GATT NOTIFY [${characteristic.uuid.toString().take(8)}]: $hex")
+                        if (activeGatt === gatt &&
+                            QingpingGattProtocol.shouldCommitPendingPairingToken(
+                                pairAStatus = pairAStatus,
+                                hasPendingPairingToken = pendingPairingAuthToken != null
+                            )
+                        ) {
+                            val tokenToCommit = pendingPairingAuthToken
+                            pendingPairingAuthToken = null
+                            if (tokenToCommit != null) {
+                                ServicePreferences.saveAuthToken(context, tokenToCommit, device.address)
+                            }
+                        }
                         if (pairAStatus != null && pairAStatus.cmd == 0x02 && activeGatt === gatt) {
                             if (pairAStatus.isOk) {
                                 if (awaitingAuthConfirmReply) {
@@ -1064,6 +1185,7 @@ internal class GattSessionController(
                             } else if (!isOneShotScriptSession) {
                                 awaitingAuthConfirmReply = false
                                 authRejected = true
+                                pendingPairingAuthToken = null
                                 cancelAuthReplyTimeout()
                                 sessionOpsQueue.clear()
                                 hwLogger.logEvent(
@@ -1089,6 +1211,18 @@ internal class GattSessionController(
                                             "raw_val" to pairAStatus.statusCode,
                                             "raw_hex" to hex,
                                             "error_detail" to QingpingBleParser.describePairBOtaRejectCode(pairAStatus.statusCode)
+                                        )
+                                    )
+                                }
+                                if (isWifiSession) {
+                                    hwLogger.logEvent(
+                                        "DEV_WIFI_CONFIG_STATUS",
+                                        mapOf(
+                                            "session_id" to sessionId,
+                                            "cfg_epoch" to sessionCfg.configEpoch,
+                                            "connected" to false,
+                                            "reason" to "auth_rejected",
+                                            "raw_hex" to hex
                                         )
                                     )
                                 }

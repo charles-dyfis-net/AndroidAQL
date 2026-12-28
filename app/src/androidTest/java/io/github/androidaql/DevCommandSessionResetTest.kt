@@ -15,9 +15,11 @@ import io.github.androidaql.service.ServicePreferences
 import io.github.androidaql.ui.MainActivity
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -63,7 +65,7 @@ class DevCommandSessionResetTest {
 
         context.getSharedPreferences(ServicePreferences.PREFS_QINGPING_BOND, Context.MODE_PRIVATE)
             .edit()
-            .remove("auth_token_hex")
+            .clear()
             .commit()
     }
 
@@ -86,7 +88,10 @@ class DevCommandSessionResetTest {
     fun devCommandAppliesConfigBeforeResetSessionStateAndLogsEvent() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val service = bindCollectorService(context)
+        assertFalse(ServicePreferences.hasPersistedAuthToken(context))
         val initialToken = ServicePreferences.getOrCreateAuthToken(context)
+        assertEquals(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH, initialToken.size)
+        assertTrue(ServicePreferences.hasPersistedAuthToken(context))
         val traceFile = File(context.filesDir, "hw_bringup_trace.jsonl")
         val initialLineCount = if (traceFile.exists()) traceFile.readLines().size else 0
 
@@ -132,7 +137,7 @@ class DevCommandSessionResetTest {
             )
             assertEquals(BuildConfig.VERSION_NAME, resetEvent.getString("version_name"))
             assertTrue(resetEvent.has("has_companion_link") && resetEvent.get("has_companion_link") is Boolean)
-            assertTrue(resetEvent.getBoolean("auth_token_is_default"))
+            assertTrue(resetEvent.getBoolean("has_persisted_auth_token"))
             assertFalse(resetEvent.getBoolean("demo_stream_running"))
 
             assertEquals(
@@ -144,6 +149,42 @@ class DevCommandSessionResetTest {
             assertTrue(ServicePreferences.isDeveloperModeEnabled(context))
             assertTrue(initialToken.contentEquals(ServicePreferences.getOrCreateAuthToken(context)))
         }
+    }
+
+    @Test
+    fun authTokenStoreIsolatesPerMacTokensAndPreservesLegacyFallback() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences(ServicePreferences.PREFS_QINGPING_BOND, Context.MODE_PRIVATE)
+        val macA = "58:2D:34:12:AB:BC"
+        val macB = "58:2D:34:99:88:77"
+        val legacyToken = ByteArray(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH) { idx -> (idx + 0x10).toByte() }
+        val tokenA = ByteArray(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH) { idx -> (idx + 0x40).toByte() }
+        val tokenB = ByteArray(ServicePreferences.AUTH_TOKEN_BYTE_LENGTH) { idx -> (idx + 0x80).toByte() }
+
+        prefs.edit().clear().commit()
+        assertFalse(ServicePreferences.hasPersistedAuthToken(context))
+        assertNull(ServicePreferences.getSavedAuthToken(context, macA))
+
+        // Legacy auth_token_hex serves as fallback for monitors without a per-MAC entry.
+        prefs.edit().putString("auth_token_hex", ServicePreferences.encodeAuthTokenHex(legacyToken)).commit()
+        assertTrue(ServicePreferences.hasPersistedAuthToken(context))
+        assertArrayEquals(legacyToken, ServicePreferences.getSavedAuthToken(context, macA))
+
+        // Saving a per-MAC token for macB must not overwrite macA's legacy fallback.
+        ServicePreferences.saveAuthToken(context, tokenB, macB)
+        assertArrayEquals(tokenB, ServicePreferences.getSavedAuthToken(context, macB))
+        assertArrayEquals(legacyToken, ServicePreferences.getSavedAuthToken(context, macA))
+
+        // Saving a per-MAC token for macA overrides its legacy fallback without regenerating.
+        ServicePreferences.saveAuthToken(context, tokenA, macA)
+        assertArrayEquals(tokenA, ServicePreferences.getSavedAuthToken(context, macA))
+        assertArrayEquals(tokenA, ServicePreferences.getOrCreateAuthToken(context, macA))
+
+        // Per-MAC entries alone satisfy hasPersistedAuthToken even when legacy auth_token_hex is absent.
+        prefs.edit().clear().commit()
+        assertFalse(ServicePreferences.hasPersistedAuthToken(context))
+        ServicePreferences.saveAuthToken(context, tokenA, macA)
+        assertTrue(ServicePreferences.hasPersistedAuthToken(context))
     }
 
     private fun bindCollectorService(context: Context): AqlCollectorService {
