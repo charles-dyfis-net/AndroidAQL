@@ -8,12 +8,13 @@ import java.util.Locale
 /**
  * No-I/O, deterministic state machine for CGDN1 Bluetooth GATT sessions.
  *
- * Contains zero Android framework dependencies and is driven single-threaded on `mainHandler` by
- * [GattSessionController], which executes the returned [Effect] list against `BluetoothGatt`,
- * `Handler`, `ServicePreferences`, and `HardwareDiagnosticLogger`.
+ * Uses a sealed [State] ADT so phase-specific data cannot drift out of sync, delegates when-to-connect
+ * cooldowns/intervals to [GattReconnectScheduler], and routes all terminal transitions through
+ * [terminateSession] using [SessionOutcome].
  */
 internal class GattSessionStateMachine(
-    private val generateRandomAuthToken: () -> ByteArray = ServicePreferences::generateRandomAuthToken
+    private val generateRandomAuthToken: () -> ByteArray = ServicePreferences::generateRandomAuthToken,
+    private val scheduler: GattReconnectScheduler = GattReconnectScheduler()
 ) {
 
     enum class Phase {
@@ -135,7 +136,6 @@ internal class GattSessionStateMachine(
     ) {
         val shouldAutoDisconnect: Boolean = disconnectAfterDiscovery && !kind.isOta
         var connectedOk: Boolean = false
-        var disconnectHandled: Boolean = false
         var servicesCount: Int = 0
         var summaryLogged: Boolean = false
         var servicesDiscoveredOk: Boolean = false
@@ -143,26 +143,82 @@ internal class GattSessionStateMachine(
         var requiresSetupWrites: Boolean = false
         var requiresSetupAck: Boolean = false
         var setupAckReceived: Boolean = false
-        var pendingExpectedReply: QingpingGattProtocol.ExpectedWriteReply? = null
         var hasFirmwareRevisionRead: Boolean = false
         var otaChunkCount: Int = 0
-        var awaitingAuthConfirmReply: Boolean = false
-        var authRejected: Boolean = false
-        var authTimedOut: Boolean = false
-        var setupError: Boolean = false
         var hasWrittenTerminalCommand: Boolean = false
         var wifiTerminalStatusLogged: Boolean = false
         var pendingPairingAuthToken: ByteArray? = null
         var wifiAssocResultReceived: Boolean = false
-        var setupCompleteOnFinish: Boolean = false
         val opsQueue: ArrayDeque<QueuedOp> = ArrayDeque()
         val writesSent: MutableList<String> = mutableListOf()
         val notifiesRcvd: MutableList<String> = mutableListOf()
         val readsRcvd: MutableList<String> = mutableListOf()
     }
 
-    var phase: Phase = Phase.IDLE
-        private set
+    private sealed class State {
+        object Idle : State()
+        data class PreemptSettling(val reconnect: PendingReconnect) : State()
+        data class WaitingRetry(val reconnect: PendingReconnect) : State()
+        data class Connecting(val session: ActiveSession) : State()
+        data class Discovering(val session: ActiveSession) : State()
+        data class RunningOps(val session: ActiveSession) : State()
+        data class AwaitingReply(
+            val session: ActiveSession,
+            val expected: QingpingGattProtocol.ExpectedWriteReply
+        ) : State()
+        data class AwaitingOtaReplies(val session: ActiveSession) : State()
+        data class PostOpsCloseDelay(val session: ActiveSession, val setupComplete: Boolean) : State()
+        data class PostOtaCompleteDelay(val session: ActiveSession) : State()
+        data class HeldOpen(val session: ActiveSession) : State()
+
+        val activeSession: ActiveSession?
+            get() = when (this) {
+                is Connecting -> session
+                is Discovering -> session
+                is RunningOps -> session
+                is AwaitingReply -> session
+                is AwaitingOtaReplies -> session
+                is PostOpsCloseDelay -> session
+                is PostOtaCompleteDelay -> session
+                is HeldOpen -> session
+                Idle, is PreemptSettling, is WaitingRetry -> null
+            }
+
+        val phase: Phase
+            get() = when (this) {
+                Idle -> Phase.IDLE
+                is PreemptSettling -> Phase.PREEMPT_SETTLING
+                is WaitingRetry -> Phase.WAITING_RETRY
+                is Connecting -> Phase.CONNECTING
+                is Discovering -> Phase.DISCOVERING
+                is RunningOps -> Phase.RUNNING_OPS
+                is AwaitingReply -> when (expected) {
+                    is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm -> Phase.AWAITING_AUTH_CONFIRM
+                    is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> Phase.AWAITING_REPLY
+                }
+                is AwaitingOtaReplies -> Phase.AWAITING_OTA_REPLIES
+                is PostOpsCloseDelay -> Phase.POST_OPS_DISCONNECT_DELAY
+                is PostOtaCompleteDelay -> Phase.POST_OTA_COMPLETE_DELAY
+                is HeldOpen -> Phase.HELD_OPEN
+            }
+    }
+
+    private sealed class SessionOutcome {
+        data class Disconnected(val status: Int, val statusTextOverride: String? = null, val disconnectFirst: Boolean = false) : SessionOutcome()
+        data class WifiSetupRejected(val reason: String, val statusText: String, val gattStatus: Int) : SessionOutcome()
+        data class SetupError(val error: String, val gattStatus: Int) : SessionOutcome()
+        data class AuthRejected(val cmd: Int, val statusCode: Int, val rawHex: String) : SessionOutcome()
+        data class AuthTimedOut(val timeoutMs: Long) : SessionOutcome()
+        data class OtaRejected(val rawValue: Int, val rawHex: String, val errorDetail: String) : SessionOutcome()
+        data class OtaTimedOut(val timeoutMs: Long) : SessionOutcome()
+        data class PostOpsCompleted(val setupComplete: Boolean) : SessionOutcome()
+        object OtaCompleted : SessionOutcome()
+    }
+
+    private var state: State = State.Idle
+
+    val phase: Phase
+        get() = state.phase
 
     var gattStatusText: String = "Disconnected (Passive Mode)"
         private set
@@ -180,17 +236,8 @@ internal class GattSessionStateMachine(
     @Volatile
     private var pendingOtaUrl: String? = null
 
-    private var activeSession: ActiveSession? = null
-    private var pendingReconnect: PendingReconnect? = null
-    private var isProbeInFlight: Boolean = false
-
-    private var lastPeriodicGattPokeMs: Long = 0L
-    private var hasCompletedInitialGattDiscovery: Boolean = false
-    private var lastAutoGattAttemptMs: Long = 0L
     private var gattSessionSeq: Int = 0
     private var reconnectSeq: Int = 0
-    private var lastWindowReset1101Ms: Long = 0L
-    private var lastMonitorHeardMs: Long = 0L
 
     fun setStatusText(status: String) {
         gattStatusText = status
@@ -209,8 +256,7 @@ internal class GattSessionStateMachine(
         pendingOneShotGattScript = script
     }
 
-    fun hasActiveGattSession(): Boolean =
-        isOtaUpgradeInFlight || isProbeInFlight || activeSession != null || pendingReconnect != null
+    fun hasActiveGattSession(): Boolean = isOtaUpgradeInFlight || state !is State.Idle
 
     fun hasActiveGattOrPendingOps(): Boolean =
         hasActiveGattSession() ||
@@ -218,93 +264,46 @@ internal class GattSessionStateMachine(
             pendingWifiCredentials != null ||
             pendingOneShotGattScript != null
 
-    fun needsActiveUnprovisionedGattDiscovery(ctx: MonitorContext): Boolean {
-        if (ctx.lastSampledFrameTimestampMs == null) return false
-        return ctx.devConfig.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE &&
-            ctx.isProvisionedNormalMode != true &&
-            ctx.isBtHomeV2 != true &&
-            !hasCompletedInitialGattDiscovery
-    }
+    fun needsActiveUnprovisionedGattDiscovery(ctx: MonitorContext): Boolean =
+        scheduler.needsActiveUnprovisionedGattDiscovery(ctx)
 
-    fun isInUnprovisionedGattKeepAliveWindow(ctx: MonitorContext, nowMs: Long): Boolean {
-        val frameTs = ctx.lastSampledFrameTimestampMs ?: return false
-        val lastHeardMs = maxOf(frameTs, lastMonitorHeardMs)
-        return QingpingGattProtocol.isWithinUnprovisionedKeepAliveWindow(
-            strategy = ctx.devConfig.strategy,
-            isProvisionedNormalMode = ctx.isProvisionedNormalMode,
-            isBtHomeV2 = ctx.isBtHomeV2,
-            lastHeardMs = lastHeardMs,
-            nowMs = nowMs
-        )
-    }
+    fun isInUnprovisionedGattKeepAliveWindow(ctx: MonitorContext, nowMs: Long): Boolean =
+        scheduler.isInUnprovisionedGattKeepAliveWindow(ctx, nowMs)
 
     fun onShutdownZeroFrame() {
-        hasCompletedInitialGattDiscovery = false
-        lastMonitorHeardMs = 0L
+        scheduler.onShutdownZeroFrame()
     }
 
     fun onUnprovisionedModeEntered() {
-        hasCompletedInitialGattDiscovery = false
+        scheduler.onUnprovisionedModeEntered()
     }
 
     fun onMonitorFrameAssembled(timestampMs: Long, deltaMs: Long) {
-        lastMonitorHeardMs = timestampMs
-        if (lastWindowReset1101Ms == 0L || deltaMs >= 60_000L) {
-            lastWindowReset1101Ms = timestampMs
-        }
+        scheduler.onMonitorFrameAssembled(timestampMs, deltaMs)
     }
 
     fun onExcursionStarted(ctx: MonitorContext, nowMs: Long) {
-        if (QingpingGattProtocol.shouldArm24mWindowResetOnExcursionStart(
-                strategy = ctx.devConfig.strategy,
-                isProvisionedNormalMode = ctx.isProvisionedNormalMode,
-                lastWindowReset1101Ms = lastWindowReset1101Ms,
-                nowMs = nowMs
-            )
-        ) {
-            lastWindowReset1101Ms = nowMs - 24L * 60_000L
-            lastPeriodicGattPokeMs = 0L
-        }
+        scheduler.onExcursionStarted(ctx, nowMs)
     }
 
     fun onSignalGapCheck(collectorState: ExcursionStateMachine.CollectorState, nowMs: Long) {
-        if ((collectorState == ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE ||
-                collectorState == ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED) &&
-            activeSession == null &&
-            (nowMs - lastPeriodicGattPokeMs) > 90_000L
-        ) {
-            hasCompletedInitialGattDiscovery = false
-        }
+        scheduler.onSignalGapCheck(collectorState, state.activeSession != null, nowMs)
     }
 
     fun onNonFdcdQingpingHeard(mac: String, ctx: MonitorContext, nowMs: Long): List<Effect> {
-        lastMonitorHeardMs = nowMs
-        val cfg = ctx.devConfig
-        val intervalMs = cfg.intervalSec * 1000L
-        val retryMs = cfg.retryCooldownSec * 1000L
-        val periodicDue = hasCompletedInitialGattDiscovery &&
-            cfg.triggerOnFe95Adv &&
-            (nowMs - lastPeriodicGattPokeMs) >= intervalMs
-        if (!isOtaUpgradeInFlight &&
-            cfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE &&
-            ctx.isProvisionedNormalMode != true &&
-            (!hasCompletedInitialGattDiscovery || periodicDue) &&
-            activeSession == null &&
-            pendingReconnect == null &&
-            (nowMs - lastAutoGattAttemptMs) >= retryMs
-        ) {
-            lastAutoGattAttemptMs = nowMs
-            return startSession(
-                mac = mac,
-                kind = consumeNextPendingKind() ?: SessionKind.AutoOrKeepAlive,
-                disconnectAfterDiscovery = true,
-                connectAttempt = 1,
-                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
-                ctx = ctx,
-                nowMs = nowMs
-            )
+        if (!scheduler.shouldConnectOnNonFdcdHeard(ctx, isOtaUpgradeInFlight, state !is State.Idle, nowMs)) {
+            return emptyList()
         }
-        return emptyList()
+        scheduler.onSessionAttemptStarted(nowMs)
+        return startSession(
+            mac = mac,
+            kind = consumeNextPendingKind() ?: SessionKind.AutoOrKeepAlive,
+            disconnectAfterDiscovery = true,
+            connectAttempt = 1,
+            maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+            ctx = ctx,
+            nowMs = nowMs
+        )
     }
 
     fun onFdcdUnprovisionedHeard(
@@ -313,29 +312,27 @@ internal class GattSessionStateMachine(
         ctx: MonitorContext,
         nowMs: Long
     ): List<Effect> {
-        lastMonitorHeardMs = packetTimestampMs
-        val cfg = ctx.devConfig
-        val retryMs = cfg.retryCooldownSec * 1000L
-        if (!isOtaUpgradeInFlight &&
-            cfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE &&
-            !hasCompletedInitialGattDiscovery &&
-            activeSession == null &&
-            pendingReconnect == null &&
-            mac != null &&
-            (nowMs - lastAutoGattAttemptMs) >= retryMs
-        ) {
-            lastAutoGattAttemptMs = nowMs
-            return startSession(
+        if (!scheduler.shouldConnectOnFdcdUnprovisionedHeard(
                 mac = mac,
-                kind = consumeNextPendingKind() ?: SessionKind.AutoOrKeepAlive,
-                disconnectAfterDiscovery = true,
-                connectAttempt = 1,
-                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+                packetTimestampMs = packetTimestampMs,
                 ctx = ctx,
+                isOtaUpgradeInFlight = isOtaUpgradeInFlight,
+                hasActiveOrPendingSession = state !is State.Idle,
                 nowMs = nowMs
-            )
+            ) || mac == null
+        ) {
+            return emptyList()
         }
-        return emptyList()
+        scheduler.onSessionAttemptStarted(nowMs)
+        return startSession(
+            mac = mac,
+            kind = consumeNextPendingKind() ?: SessionKind.AutoOrKeepAlive,
+            disconnectAfterDiscovery = true,
+            connectAttempt = 1,
+            maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+            ctx = ctx,
+            nowMs = nowMs
+        )
     }
 
     fun triggerManualGattInspection(targetMac: String?, ctx: MonitorContext, nowMs: Long): List<Effect> {
@@ -424,21 +421,18 @@ internal class GattSessionStateMachine(
 
     fun manageGattMode(targetMac: String?, ctx: MonitorContext, nowMs: Long): List<Effect> {
         if (isOtaUpgradeInFlight) return emptyList()
-        val lastHeardMs = maxOf(ctx.lastSampledFrameTimestampMs ?: 0L, lastMonitorHeardMs)
         val cfg = ctx.devConfig
-        val intervalMs = cfg.intervalSec * 1000L
-        val retryMs = cfg.retryCooldownSec * 1000L
         val isPassiveBroadcastActive = ctx.isBtHomeV2 == true || ctx.isProvisionedNormalMode == true
         if (cfg.strategy == AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE || isPassiveBroadcastActive) {
             val effects = mutableListOf<Effect>()
-            if (activeSession != null && !isProbeInFlight) {
+            if (state is State.HeldOpen) {
                 effects.addAll(disconnectGatt(clearOtaFlag = true))
                 gattStatusText = when {
                     ctx.isBtHomeV2 == true -> "Passive (BTHome v2 Broadcast Active)"
                     ctx.isProvisionedNormalMode == true -> "Passive (Provisioned 0x88 Broadcast Active)"
                     else -> "Disconnected (Dev Strategy: NONE_PASSIVE)"
                 }
-            } else if (activeSession == null && pendingReconnect == null &&
+            } else if (state is State.Idle &&
                 ctx.isProvisionedNormalMode == true &&
                 cfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE
             ) {
@@ -447,21 +441,15 @@ internal class GattSessionStateMachine(
             return effects
         }
 
-        if (QingpingGattProtocol.shouldInitiatePeriodicGattKeepAlive(
-                isOtaInFlight = isOtaUpgradeInFlight,
-                strategy = cfg.strategy,
-                isPassiveBroadcastActive = isPassiveBroadcastActive,
-                hasDevice = targetMac != null,
-                hasActiveGatt = activeSession != null || pendingReconnect != null,
-                lastHeardMs = lastHeardMs,
-                lastPeriodicPokeMs = lastPeriodicGattPokeMs,
-                lastAutoAttemptMs = lastAutoGattAttemptMs,
-                intervalMs = intervalMs,
-                retryMs = retryMs,
+        if (scheduler.shouldConnectPeriodicKeepAlive(
+                targetMac = targetMac,
+                ctx = ctx,
+                isOtaUpgradeInFlight = isOtaUpgradeInFlight,
+                hasActiveOrPendingSession = state !is State.Idle,
                 nowMs = nowMs
             ) && targetMac != null
         ) {
-            lastAutoGattAttemptMs = nowMs
+            scheduler.onSessionAttemptStarted(nowMs)
             return startSession(
                 mac = targetMac,
                 kind = consumeNextPendingKind() ?: SessionKind.AutoOrKeepAlive,
@@ -480,22 +468,15 @@ internal class GattSessionStateMachine(
         pendingWifiCredentials = null
         pendingOtaUrl = null
         val effects = disconnectGatt(clearOtaFlag = true).toMutableList()
-        hasCompletedInitialGattDiscovery = false
-        lastPeriodicGattPokeMs = 0L
-        lastAutoGattAttemptMs = 0L
-        lastWindowReset1101Ms = 0L
-        lastMonitorHeardMs = 0L
+        scheduler.reset()
         gattStatusText = "Disconnected (Session Reset)"
         effects.add(Effect.ClearDiscoveredServicesLog)
         return effects
     }
 
     fun disconnectGatt(clearOtaFlag: Boolean = true): List<Effect> {
-        val session = activeSession
-        activeSession = null
-        pendingReconnect = null
-        isProbeInFlight = false
-        phase = Phase.IDLE
+        val session = state.activeSession
+        state = State.Idle
         if (clearOtaFlag) {
             isOtaUpgradeInFlight = false
         }
@@ -506,7 +487,6 @@ internal class GattSessionStateMachine(
     }
 
     fun onConnected(sessionId: Int, mac: String, cfgEpoch: Int, status: Int, nowMs: Long): List<Effect> {
-        val session = activeSession
         val effects = mutableListOf<Effect>()
         effects.add(
             Effect.LogHwEvent(
@@ -520,11 +500,12 @@ internal class GattSessionStateMachine(
                 )
             )
         )
-        if (session == null || session.sessionId != sessionId || session.disconnectHandled) {
+        val session = state.activeSession
+        if (session == null || session.sessionId != sessionId) {
             return effects
         }
         session.connectedOk = true
-        phase = Phase.DISCOVERING
+        state = State.Discovering(session)
         gattStatusText = if (session.kind.isOta) {
             "Connected OTA #$sessionId (${session.mac}) — Discovering services..."
         } else {
@@ -545,7 +526,6 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        val session = activeSession
         val effects = mutableListOf<Effect>()
         effects.add(
             Effect.LogHwEvent(
@@ -559,36 +539,24 @@ internal class GattSessionStateMachine(
                 )
             )
         )
-        if (session == null || session.sessionId != sessionId || session.disconnectHandled) {
+        val session = state.activeSession
+        if (session == null || session.sessionId != sessionId) {
             return effects
         }
-        session.disconnectHandled = true
-        effects.add(Effect.CancelTimer(TimerKind.CONNECT_TIMEOUT))
-        effects.add(Effect.CancelTimer(TimerKind.DISCOVER_TIMEOUT))
-        effects.add(Effect.CancelTimer(TimerKind.OTA_WATCHDOG))
-        effects.add(Effect.CancelTimer(TimerKind.AUTH_TIMEOUT))
-        effects.add(Effect.CancelTimer(TimerKind.REPLY_TIMEOUT))
-
+        val awaitingReply = state is State.AwaitingReply
         val hasRemainingNonWaitOps = session.opsQueue.any { it !is QueuedOp.Wait }
-        if (QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
-                servicesDiscoveredOk = session.servicesDiscoveredOk,
-                hasRemainingNonWaitOps = hasRemainingNonWaitOps,
-                awaitingAuthConfirmReply = session.awaitingAuthConfirmReply || session.pendingExpectedReply != null,
-                authRejected = session.authRejected,
-                authTimedOut = session.authTimedOut,
-                requiresSetupWrites = session.requiresSetupWrites,
-                plannedSetupWriteCount = session.plannedSetupWriteCount,
-                requiresSetupAck = session.requiresSetupAck,
-                setupAckReceived = session.setupAckReceived
-            )
-        ) {
-            hasCompletedInitialGattDiscovery = true
-            lastPeriodicGattPokeMs = nowMs
-        } else if (session.connectedOk) {
-            lastAutoGattAttemptMs = nowMs
-        }
-        session.awaitingAuthConfirmReply = false
-        session.pendingExpectedReply = null
+        val setupComplete = QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+            servicesDiscoveredOk = session.servicesDiscoveredOk,
+            hasRemainingNonWaitOps = hasRemainingNonWaitOps,
+            awaitingAuthConfirmReply = awaitingReply,
+            authRejected = false,
+            authTimedOut = false,
+            requiresSetupWrites = session.requiresSetupWrites,
+            plannedSetupWriteCount = session.plannedSetupWriteCount,
+            requiresSetupAck = session.requiresSetupAck,
+            setupAckReceived = session.setupAckReceived
+        )
+        scheduler.onSessionFinished(setupComplete = setupComplete, connectedOk = session.connectedOk, nowMs = nowMs)
         session.pendingPairingAuthToken = null
         session.opsQueue.clear()
 
@@ -598,9 +566,9 @@ internal class GattSessionStateMachine(
                 isWifiSession = session.kind.isWifi,
                 hasPendingOneShotScript = session.kind.isOneShotScript,
                 hasWrittenTerminalCommand = session.hasWrittenTerminalCommand,
-                authRejected = session.authRejected,
-                authTimedOut = session.authTimedOut,
-                setupError = session.setupError,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
                 connectAttempt = session.connectAttempt,
                 maxConnectAttempts = session.maxConnectAttempts
             )
@@ -623,16 +591,11 @@ internal class GattSessionStateMachine(
             return effects
         }
 
-        appendTerminalStatusEventsForDisconnect(effects, session, status)
         effects.addAll(
-            finishSession(
+            terminateSession(
                 session = session,
-                summaryStatus = status,
-                clearOtaFlag = session.kind.isOta,
-                disconnectFirst = false,
-                resumeScan = !isSleepingForAbsentCompanion,
-                statusText = "GATT #${session.sessionId} Disconnected (status=$status, strategy=${session.sessionCfg.strategy.id})",
-                appendRawLog = false,
+                outcome = SessionOutcome.Disconnected(status = status),
+                isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
                 nowMs = nowMs
             )
         )
@@ -646,10 +609,10 @@ internal class GattSessionStateMachine(
         ctx: MonitorContext,
         nowMs: Long
     ): List<Effect> {
-        val session = activeSession ?: return emptyList()
-        if (session.sessionId != sessionId || session.disconnectHandled || phase != Phase.DISCOVERING) {
-            return emptyList()
-        }
+        val current = state as? State.Discovering ?: return emptyList()
+        val session = current.session
+        if (session.sessionId != sessionId) return emptyList()
+
         session.servicesCount = caps.servicesCount
         session.hasFirmwareRevisionRead = caps.hasFirmwareRevisionRead
         val effects = mutableListOf<Effect>()
@@ -718,7 +681,7 @@ internal class GattSessionStateMachine(
             }
         }
 
-        if (!hasCompletedInitialGattDiscovery && !session.kind.isOta && !session.kind.isWifi) {
+        if (!scheduler.hasCompletedInitialGattDiscovery && !session.kind.isOta && !session.kind.isWifi) {
             for (idx in 0 until caps.initialNonCustomReadCount) {
                 plannedOps.add(QueuedOp.ReadInitialNonCustomChar(idx))
             }
@@ -779,59 +742,33 @@ internal class GattSessionStateMachine(
                             )
                         }
                         QingpingGattProtocol.WifiSessionAuthPlan.MissingSavedTokenInProvisionedMode -> {
-                            session.setupError = true
-                            session.wifiTerminalStatusLogged = true
-                            effects.add(
-                                Effect.LogHwEvent(
-                                    "DEV_WIFI_CONFIG_STATUS",
-                                    mapOf(
-                                        "session_id" to session.sessionId,
-                                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                                        "connected" to false,
-                                        "reason" to "no_saved_token"
-                                    )
-                                )
-                            )
-                            effects.add(logServicesDiscovered(session, caps))
                             effects.addAll(
-                                finishSession(
+                                terminateSession(
                                     session = session,
-                                    summaryStatus = caps.gattStatus,
-                                    clearOtaFlag = true,
-                                    disconnectFirst = true,
-                                    resumeScan = !ctx.isSleepingForAbsentCompanion,
-                                    statusText = "Wi-Fi config #${session.sessionId} failed: no saved token for 0x88 monitor (hold touch-bar ~7s to re-pair)",
-                                    appendRawLog = true,
-                                    nowMs = nowMs
+                                    outcome = SessionOutcome.WifiSetupRejected(
+                                        reason = "no_saved_token",
+                                        statusText = "Wi-Fi config #${session.sessionId} failed: no saved token for 0x88 monitor (hold touch-bar ~7s to re-pair)",
+                                        gattStatus = caps.gattStatus
+                                    ),
+                                    isSleepingForAbsentCompanion = ctx.isSleepingForAbsentCompanion,
+                                    nowMs = nowMs,
+                                    extraEvents = listOf(logServicesDiscovered(session, caps))
                                 )
                             )
                             return effects
                         }
                         QingpingGattProtocol.WifiSessionAuthPlan.UnknownMonitorMode -> {
-                            session.setupError = true
-                            session.wifiTerminalStatusLogged = true
-                            effects.add(
-                                Effect.LogHwEvent(
-                                    "DEV_WIFI_CONFIG_STATUS",
-                                    mapOf(
-                                        "session_id" to session.sessionId,
-                                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                                        "connected" to false,
-                                        "reason" to "unknown_mode"
-                                    )
-                                )
-                            )
-                            effects.add(logServicesDiscovered(session, caps))
                             effects.addAll(
-                                finishSession(
+                                terminateSession(
                                     session = session,
-                                    summaryStatus = caps.gattStatus,
-                                    clearOtaFlag = true,
-                                    disconnectFirst = true,
-                                    resumeScan = !ctx.isSleepingForAbsentCompanion,
-                                    statusText = "Wi-Fi config #${session.sessionId} failed: monitor mode unknown (await telemetry advert and retry)",
-                                    appendRawLog = true,
-                                    nowMs = nowMs
+                                    outcome = SessionOutcome.WifiSetupRejected(
+                                        reason = "unknown_mode",
+                                        statusText = "Wi-Fi config #${session.sessionId} failed: monitor mode unknown (await telemetry advert and retry)",
+                                        gattStatus = caps.gattStatus
+                                    ),
+                                    isSleepingForAbsentCompanion = ctx.isSleepingForAbsentCompanion,
+                                    nowMs = nowMs,
+                                    extraEvents = listOf(logServicesDiscovered(session, caps))
                                 )
                             )
                             return effects
@@ -878,7 +815,7 @@ internal class GattSessionStateMachine(
                             strategy = session.sessionCfg.strategy,
                             authToken = candidateToken,
                             epochSec = epochSec,
-                            lastWindowReset1101Ms = lastWindowReset1101Ms,
+                            lastWindowReset1101Ms = scheduler.lastWindowReset1101Ms,
                             nowMs = nowMs
                         )
                         if (ops.any { it is QingpingGattProtocol.PlannedGattOp.WriteChar && it.marksWindowReset1101 }) {
@@ -889,58 +826,14 @@ internal class GattSessionStateMachine(
                 }
             }
         } catch (e: Exception) {
-            session.setupError = true
             val errMsg = e.message ?: e.javaClass.simpleName
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_GATT_SCRIPT_ERROR",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "is_ota" to session.kind.isOta,
-                        "error" to errMsg
-                    )
-                )
-            )
-            if (session.kind.isOta) {
-                effects.add(
-                    Effect.LogHwEvent(
-                        "DEV_OTA_STATUS",
-                        mapOf(
-                            "session_id" to session.sessionId,
-                            "cfg_epoch" to session.sessionCfg.configEpoch,
-                            "state" to "error",
-                            "error" to errMsg
-                        )
-                    )
-                )
-            }
-            if (session.kind.isWifi) {
-                session.wifiTerminalStatusLogged = true
-                effects.add(
-                    Effect.LogHwEvent(
-                        "DEV_WIFI_CONFIG_STATUS",
-                        mapOf(
-                            "session_id" to session.sessionId,
-                            "cfg_epoch" to session.sessionCfg.configEpoch,
-                            "connected" to false,
-                            "reason" to "setup_error",
-                            "error" to errMsg
-                        )
-                    )
-                )
-            }
-            effects.add(logServicesDiscovered(session, caps))
             effects.addAll(
-                finishSession(
+                terminateSession(
                     session = session,
-                    summaryStatus = caps.gattStatus,
-                    clearOtaFlag = true,
-                    disconnectFirst = true,
-                    resumeScan = !ctx.isSleepingForAbsentCompanion,
-                    statusText = "GATT #${session.sessionId} setup error: $errMsg",
-                    appendRawLog = true,
-                    nowMs = nowMs
+                    outcome = SessionOutcome.SetupError(errMsg, caps.gattStatus),
+                    isSleepingForAbsentCompanion = ctx.isSleepingForAbsentCompanion,
+                    nowMs = nowMs,
+                    extraEvents = listOf(logServicesDiscovered(session, caps))
                 )
             )
             return effects
@@ -954,7 +847,7 @@ internal class GattSessionStateMachine(
             !session.kind.isExplicit &&
             session.sessionCfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE
         session.opsQueue.addAll(plannedOps)
-        phase = Phase.RUNNING_OPS
+        state = State.RunningOps(session)
 
         if (!ctx.isSleepingForAbsentCompanion) {
             effects.add(Effect.StartBleScan)
@@ -971,7 +864,7 @@ internal class GattSessionStateMachine(
     }
 
     fun onCharRead(sessionId: Int, mac: String, charUuid: String, value: ByteArray, status: Int): List<Effect> {
-        val session = activeSession
+        val session = state.activeSession
         val hex = QingpingBleParser.toHexString(value)
         val ascii = value.map { b ->
             val c = b.toInt() and 0xFF
@@ -998,28 +891,17 @@ internal class GattSessionStateMachine(
     }
 
     fun onCharWriteFailed(sessionId: Int): List<Effect> {
-        val session = activeSession ?: return emptyList()
-        if (session.sessionId != sessionId || session.disconnectHandled) return emptyList()
-        return when {
-            phase == Phase.AWAITING_AUTH_CONFIRM || session.awaitingAuthConfirmReply -> {
-                session.awaitingAuthConfirmReply = false
-                session.pendingExpectedReply = null
-                phase = Phase.RUNNING_OPS
-                listOf(
-                    Effect.CancelTimer(TimerKind.AUTH_TIMEOUT),
-                    Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
-                )
-            }
-            phase == Phase.AWAITING_REPLY || session.pendingExpectedReply is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> {
-                session.pendingExpectedReply = null
-                phase = Phase.RUNNING_OPS
-                listOf(
-                    Effect.CancelTimer(TimerKind.REPLY_TIMEOUT),
-                    Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
-                )
-            }
-            else -> emptyList()
+        val waiting = state as? State.AwaitingReply ?: return emptyList()
+        if (waiting.session.sessionId != sessionId) return emptyList()
+        val cancelKind = when (waiting.expected) {
+            is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm -> TimerKind.AUTH_TIMEOUT
+            is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> TimerKind.REPLY_TIMEOUT
         }
+        state = State.RunningOps(waiting.session)
+        return listOf(
+            Effect.CancelTimer(cancelKind),
+            Effect.ScheduleTimer(TimerKind.OP_STEP, sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+        )
     }
 
     fun onCharNotify(
@@ -1030,7 +912,7 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        val session = activeSession
+        val session = state.activeSession
         val hex = QingpingBleParser.toHexString(value)
         val charPrefix = if (charUuid.length >= 8) {
             charUuid.substring(4, 8).lowercase(Locale.US)
@@ -1053,7 +935,7 @@ internal class GattSessionStateMachine(
             )
         )
         effects.add(Effect.AppendRawFrameLog("GATT NOTIFY [${charUuid.take(8)}]: $hex"))
-        if (session == null || session.sessionId != sessionId || session.disconnectHandled || phase == Phase.IDLE) {
+        if (session == null || session.sessionId != sessionId) {
             effects.add(Effect.NotifyListeners)
             return effects
         }
@@ -1073,10 +955,9 @@ internal class GattSessionStateMachine(
 
         if (pairAStatus != null && pairAStatus.cmd == 0x02) {
             if (pairAStatus.isOk) {
-                if (session.awaitingAuthConfirmReply) {
-                    session.awaitingAuthConfirmReply = false
-                    session.pendingExpectedReply = null
-                    phase = Phase.RUNNING_OPS
+                val waiting = state as? State.AwaitingReply
+                if (waiting != null && waiting.expected is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm) {
+                    state = State.RunningOps(session)
                     effects.add(Effect.CancelTimer(TimerKind.AUTH_TIMEOUT))
                     effects.add(
                         Effect.ScheduleTimer(
@@ -1087,65 +968,17 @@ internal class GattSessionStateMachine(
                     )
                 }
             } else if (!session.kind.isOneShotScript) {
-                session.awaitingAuthConfirmReply = false
-                session.pendingExpectedReply = null
-                session.authRejected = true
                 session.pendingPairingAuthToken = null
                 session.opsQueue.clear()
-                effects.add(Effect.CancelTimer(TimerKind.AUTH_TIMEOUT))
-                effects.add(
-                    Effect.LogHwEvent(
-                        "GATT_AUTH_REJECTED",
-                        mapOf(
-                            "session_id" to session.sessionId,
-                            "cfg_epoch" to session.sessionCfg.configEpoch,
-                            "mac" to session.mac,
-                            "cmd" to pairAStatus.cmd,
-                            "status_code" to pairAStatus.statusCode,
-                            "raw_hex" to hex
-                        )
-                    )
-                )
-                if (session.kind.isOta) {
-                    effects.add(Effect.CancelTimer(TimerKind.OTA_WATCHDOG))
-                    effects.add(
-                        Effect.LogHwEvent(
-                            "DEV_OTA_STATUS",
-                            mapOf(
-                                "session_id" to session.sessionId,
-                                "cfg_epoch" to session.sessionCfg.configEpoch,
-                                "state" to "rejected",
-                                "raw_val" to pairAStatus.statusCode,
-                                "raw_hex" to hex,
-                                "error_detail" to QingpingBleParser.describePairBOtaRejectCode(pairAStatus.statusCode)
-                            )
-                        )
-                    )
-                }
-                if (session.kind.isWifi) {
-                    session.wifiTerminalStatusLogged = true
-                    effects.add(
-                        Effect.LogHwEvent(
-                            "DEV_WIFI_CONFIG_STATUS",
-                            mapOf(
-                                "session_id" to session.sessionId,
-                                "cfg_epoch" to session.sessionCfg.configEpoch,
-                                "connected" to false,
-                                "reason" to "auth_rejected",
-                                "raw_hex" to hex
-                            )
-                        )
-                    )
-                }
                 effects.addAll(
-                    finishSession(
+                    terminateSession(
                         session = session,
-                        summaryStatus = 0,
-                        clearOtaFlag = true,
-                        disconnectFirst = true,
-                        resumeScan = !isSleepingForAbsentCompanion,
-                        statusText = "GATT #${session.sessionId} auth rejected ($hex)",
-                        appendRawLog = true,
+                        outcome = SessionOutcome.AuthRejected(
+                            cmd = pairAStatus.cmd,
+                            statusCode = pairAStatus.statusCode,
+                            rawHex = hex
+                        ),
+                        isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
                         nowMs = nowMs
                     )
                 )
@@ -1155,13 +988,13 @@ internal class GattSessionStateMachine(
 
         val pairBStatus = QingpingGattProtocol.parsePairBStatusNotify(charPrefix, value)
         if (pairBStatus != null) {
-            val expectedB = session.pendingExpectedReply as? QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck
+            val waiting = state as? State.AwaitingReply
+            val expectedB = waiting?.expected as? QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck
             if (expectedB != null && expectedB.cmd == pairBStatus.cmd) {
                 if (pairBStatus.isOk && expectedB.marksSetupAck) {
                     session.setupAckReceived = true
                 }
-                session.pendingExpectedReply = null
-                phase = Phase.RUNNING_OPS
+                state = State.RunningOps(session)
                 effects.add(Effect.CancelTimer(TimerKind.REPLY_TIMEOUT))
                 effects.add(
                     Effect.ScheduleTimer(
@@ -1203,45 +1036,29 @@ internal class GattSessionStateMachine(
             null
         }
         if (otaStatus != null) {
-            val rejectDetail = if (otaStatus.state == "rejected") {
-                QingpingBleParser.describePairBOtaRejectCode(otaStatus.rawValue)
-            } else {
-                null
-            }
-            val statusFields = LinkedHashMap<String, Any?>()
-            statusFields["session_id"] = session.sessionId
-            statusFields["cfg_epoch"] = session.sessionCfg.configEpoch
-            statusFields["state"] = otaStatus.state
-            statusFields["raw_val"] = otaStatus.rawValue
-            statusFields["progress_pct"] = otaStatus.progressPct
-            statusFields["raw_hex"] = hex
-            if (rejectDetail != null) {
-                statusFields["error_detail"] = rejectDetail
-            }
-            effects.add(Effect.LogHwEvent("DEV_OTA_STATUS", statusFields))
             when (otaStatus.state) {
                 "progress" -> {
+                    effects.add(buildOtaStatusEvent(session, otaStatus, hex, rejectDetail = null))
                     gattStatusText = "OTA #${session.sessionId} in progress: ${otaStatus.progressPct}%"
                     effects.add(Effect.ScheduleTimer(TimerKind.OTA_WATCHDOG, session.sessionId, OTA_WATCHDOG_TIMEOUT_MS))
                 }
                 "rejected" -> {
+                    val rejectDetail = QingpingBleParser.describePairBOtaRejectCode(otaStatus.rawValue)
+                    effects.add(buildOtaStatusEvent(session, otaStatus, hex, rejectDetail = rejectDetail))
                     effects.addAll(
-                        finishSession(
+                        terminateSession(
                             session = session,
-                            summaryStatus = 0,
-                            clearOtaFlag = true,
-                            disconnectFirst = true,
-                            resumeScan = !isSleepingForAbsentCompanion,
-                            statusText = "OTA #${session.sessionId} rejected: $rejectDetail",
-                            appendRawLog = false,
+                            outcome = SessionOutcome.OtaRejected(otaStatus.rawValue, hex, rejectDetail),
+                            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
                             nowMs = nowMs
                         )
                     )
                     return effects
                 }
                 "complete" -> {
+                    effects.add(buildOtaStatusEvent(session, otaStatus, hex, rejectDetail = null))
                     isOtaUpgradeInFlight = false
-                    phase = Phase.POST_OTA_COMPLETE_DELAY
+                    state = State.PostOtaCompleteDelay(session)
                     gattStatusText = "OTA #${session.sessionId} complete (${otaStatus.progressPct}%); reading FW / awaiting reboot"
                     effects.add(Effect.CancelTimer(TimerKind.OTA_WATCHDOG))
                     if (session.hasFirmwareRevisionRead) {
@@ -1251,6 +1068,7 @@ internal class GattSessionStateMachine(
                         Effect.ScheduleTimer(TimerKind.OTA_COMPLETE_CLOSE, session.sessionId, OTA_COMPLETE_CLOSE_DELAY_MS)
                     )
                 }
+                else -> effects.add(buildOtaStatusEvent(session, otaStatus, hex, rejectDetail = null))
             }
         }
         effects.add(Effect.NotifyListeners)
@@ -1264,10 +1082,13 @@ internal class GattSessionStateMachine(
         nowMs: Long
     ): List<Effect> {
         if (kind == TimerKind.RECONNECT) {
-            val pending = pendingReconnect ?: return emptyList()
+            val pending = when (val s = state) {
+                is State.PreemptSettling -> s.reconnect
+                is State.WaitingRetry -> s.reconnect
+                else -> return emptyList()
+            }
             if (pending.token != sessionId) return emptyList()
-            if (phase != Phase.PREEMPT_SETTLING && phase != Phase.WAITING_RETRY) return emptyList()
-            pendingReconnect = null
+            state = State.Idle
             return startSessionInternal(
                 mac = pending.mac,
                 kind = pending.kind,
@@ -1279,8 +1100,8 @@ internal class GattSessionStateMachine(
             )
         }
 
-        val session = activeSession ?: return emptyList()
-        if (session.sessionId != sessionId || session.disconnectHandled) return emptyList()
+        val session = state.activeSession ?: return emptyList()
+        if (session.sessionId != sessionId) return emptyList()
 
         return when (kind) {
             TimerKind.CONNECT_TIMEOUT -> handleConnectOrDiscoverTimeout(session, isDiscoverTimeout = false, ctx.isSleepingForAbsentCompanion, nowMs)
@@ -1290,7 +1111,7 @@ internal class GattSessionStateMachine(
             TimerKind.REPLY_TIMEOUT -> handleReplyTimeout(session, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.OTA_WATCHDOG -> handleOtaWatchdog(session, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.POST_OPS_CLOSE -> handlePostOpsClose(session, ctx.isSleepingForAbsentCompanion, nowMs)
-            TimerKind.OTA_COMPLETE_CLOSE -> handleOtaCompleteClose(session, nowMs)
+            TimerKind.OTA_COMPLETE_CLOSE -> terminateSession(session, SessionOutcome.OtaCompleted, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.RECONNECT -> emptyList()
         }
     }
@@ -1301,24 +1122,23 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        val expectedPhase = if (isDiscoverTimeout) Phase.DISCOVERING else Phase.CONNECTING
-        if (phase != expectedPhase) return emptyList()
-        session.disconnectHandled = true
-        lastAutoGattAttemptMs = nowMs
+        val matchesPhase = if (isDiscoverTimeout) state is State.Discovering else state is State.Connecting
+        if (!matchesPhase) return emptyList()
+        scheduler.recordAttemptCooldown(nowMs)
+        val stepLabel = if (isDiscoverTimeout) "service discovery" else "connect"
         if (QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
                 connectedOk = session.connectedOk,
                 isOtaSession = session.kind.isOta,
                 isWifiSession = session.kind.isWifi,
                 hasPendingOneShotScript = session.kind.isOneShotScript,
                 hasWrittenTerminalCommand = session.hasWrittenTerminalCommand,
-                authRejected = session.authRejected,
-                authTimedOut = session.authTimedOut,
-                setupError = session.setupError,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
                 connectAttempt = session.connectAttempt,
                 maxConnectAttempts = session.maxConnectAttempts
             )
         ) {
-            val stepLabel = if (isDiscoverTimeout) "service discovery" else "connect"
             val retryText = "GATT #${session.sessionId} $stepLabel timed out (attempt ${session.connectAttempt}/${session.maxConnectAttempts}); retrying in ${QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS / 1000.0}s..."
             return scheduleRetry(
                 session = session,
@@ -1329,76 +1149,20 @@ internal class GattSessionStateMachine(
                 nowMs = nowMs
             )
         }
-        val effects = mutableListOf<Effect>()
-        appendTerminalStatusEventsForDisconnect(effects, session, GATT_TIMEOUT_STATUS)
-        val stepLabel = if (isDiscoverTimeout) "service discovery" else "connect"
-        effects.addAll(
-            finishSession(
-                session = session,
-                summaryStatus = GATT_TIMEOUT_STATUS,
-                clearOtaFlag = session.kind.isOta,
-                disconnectFirst = true,
-                resumeScan = !isSleepingForAbsentCompanion,
-                statusText = "GATT #${session.sessionId} $stepLabel timed out",
-                appendRawLog = true,
-                nowMs = nowMs
-            )
+        return terminateSession(
+            session = session,
+            outcome = SessionOutcome.Disconnected(
+                status = GATT_TIMEOUT_STATUS,
+                statusTextOverride = "GATT #${session.sessionId} $stepLabel timed out",
+                disconnectFirst = true
+            ),
+            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+            nowMs = nowMs
         )
-        return effects
-    }
-
-    private fun appendTerminalStatusEventsForDisconnect(
-        effects: MutableList<Effect>,
-        session: ActiveSession,
-        status: Int
-    ) {
-        if (session.kind.isOta && isOtaUpgradeInFlight) {
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_OTA_STATUS",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "state" to "disconnected",
-                        "status" to status
-                    )
-                )
-            )
-        }
-        if (session.kind.isWifi && !session.wifiTerminalStatusLogged) {
-            session.wifiTerminalStatusLogged = true
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_WIFI_CONFIG_STATUS",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "connected" to false,
-                        "reason" to "disconnected",
-                        "status" to status
-                    )
-                )
-            )
-        }
-        if (session.kind.isOneShotScript && !session.hasWrittenTerminalCommand) {
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_GATT_SCRIPT_ERROR",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "is_ota" to false,
-                        "error" to "disconnected (status=$status)"
-                    )
-                )
-            )
-        }
     }
 
     private fun handleOpStep(session: ActiveSession, nowMs: Long): List<Effect> {
-        if (session.awaitingAuthConfirmReply || session.pendingExpectedReply != null || phase != Phase.RUNNING_OPS) {
-            return emptyList()
-        }
+        if (state !is State.RunningOps) return emptyList()
         val effects = mutableListOf<Effect>()
         when (val nextOp = session.opsQueue.pollFirst()) {
             is QueuedOp.ReadInitialNonCustomChar -> {
@@ -1420,22 +1184,16 @@ internal class GattSessionStateMachine(
                     session.hasWrittenTerminalCommand = true
                 }
                 if (op.marksWindowReset1101) {
-                    lastWindowReset1101Ms = nowMs
+                    scheduler.onWindowReset1101Sent(nowMs)
                 }
                 val expected = op.expectedReply
-                when (expected) {
-                    is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm -> {
-                        session.awaitingAuthConfirmReply = true
-                        session.pendingExpectedReply = expected
-                        phase = Phase.AWAITING_AUTH_CONFIRM
-                        effects.add(Effect.ScheduleTimer(TimerKind.AUTH_TIMEOUT, session.sessionId, expected.timeoutMs))
+                if (expected != null) {
+                    state = State.AwaitingReply(session, expected)
+                    val timerKind = when (expected) {
+                        is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm -> TimerKind.AUTH_TIMEOUT
+                        is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> TimerKind.REPLY_TIMEOUT
                     }
-                    is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> {
-                        session.pendingExpectedReply = expected
-                        phase = Phase.AWAITING_REPLY
-                        effects.add(Effect.ScheduleTimer(TimerKind.REPLY_TIMEOUT, session.sessionId, expected.timeoutMs))
-                    }
-                    null -> Unit
+                    effects.add(Effect.ScheduleTimer(timerKind, session.sessionId, expected.timeoutMs))
                 }
                 effects.add(Effect.WriteChar(session.sessionId, session.mac, op))
                 if (op.armsOtaWatchdogOnComplete) {
@@ -1477,30 +1235,26 @@ internal class GattSessionStateMachine(
                 val setupComplete = QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                     servicesDiscoveredOk = session.servicesDiscoveredOk,
                     hasRemainingNonWaitOps = false,
-                    awaitingAuthConfirmReply = session.awaitingAuthConfirmReply || session.pendingExpectedReply != null,
-                    authRejected = session.authRejected,
-                    authTimedOut = session.authTimedOut,
+                    awaitingAuthConfirmReply = false,
+                    authRejected = false,
+                    authTimedOut = false,
                     requiresSetupWrites = session.requiresSetupWrites,
                     plannedSetupWriteCount = session.plannedSetupWriteCount,
                     requiresSetupAck = session.requiresSetupAck,
                     setupAckReceived = session.setupAckReceived
                 )
-                session.setupCompleteOnFinish = setupComplete
+                scheduler.recordPostOpsFinish(setupComplete, nowMs)
                 if (setupComplete) {
-                    hasCompletedInitialGattDiscovery = true
-                    lastPeriodicGattPokeMs = nowMs
-                } else {
-                    lastAutoGattAttemptMs = nowMs
+                    scheduler.onSessionFinished(setupComplete = true, connectedOk = true, nowMs = nowMs)
                 }
                 if (session.shouldAutoDisconnect) {
-                    phase = Phase.POST_OPS_DISCONNECT_DELAY
+                    state = State.PostOpsCloseDelay(session, setupComplete)
                     effects.add(Effect.ScheduleTimer(TimerKind.POST_OPS_CLOSE, session.sessionId, POST_OPS_CLOSE_DELAY_MS))
                 } else if (session.kind.isOta) {
-                    phase = Phase.AWAITING_OTA_REPLIES
+                    state = State.AwaitingOtaReplies(session)
                     effects.add(Effect.NotifyListeners)
                 } else {
-                    phase = Phase.HELD_OPEN
-                    isProbeInFlight = false
+                    state = State.HeldOpen(session)
                     gattStatusText = "GATT #${session.sessionId} Held Open (${session.sessionCfg.strategy.id})"
                     effects.add(Effect.NotifyListeners)
                 }
@@ -1514,66 +1268,16 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        if (!session.awaitingAuthConfirmReply) return emptyList()
-        session.awaitingAuthConfirmReply = false
-        session.pendingExpectedReply = null
-        session.authTimedOut = true
+        val waiting = state as? State.AwaitingReply ?: return emptyList()
+        if (waiting.expected !is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm) return emptyList()
         session.pendingPairingAuthToken = null
         session.opsQueue.clear()
-        val timeoutMs = QingpingGattProtocol.AUTH_CONFIRM_REPLY_TIMEOUT_MS
-        val effects = mutableListOf<Effect>()
-        effects.add(
-            Effect.LogHwEvent(
-                "GATT_AUTH_TIMEOUT",
-                mapOf(
-                    "session_id" to session.sessionId,
-                    "cfg_epoch" to session.sessionCfg.configEpoch,
-                    "mac" to session.mac,
-                    "timeout_ms" to timeoutMs
-                )
-            )
+        return terminateSession(
+            session = session,
+            outcome = SessionOutcome.AuthTimedOut(QingpingGattProtocol.AUTH_CONFIRM_REPLY_TIMEOUT_MS),
+            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+            nowMs = nowMs
         )
-        if (session.kind.isOta) {
-            effects.add(Effect.CancelTimer(TimerKind.OTA_WATCHDOG))
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_OTA_STATUS",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "state" to "timeout",
-                        "timeout_ms" to timeoutMs
-                    )
-                )
-            )
-        }
-        if (session.kind.isWifi) {
-            session.wifiTerminalStatusLogged = true
-            effects.add(
-                Effect.LogHwEvent(
-                    "DEV_WIFI_CONFIG_STATUS",
-                    mapOf(
-                        "session_id" to session.sessionId,
-                        "cfg_epoch" to session.sessionCfg.configEpoch,
-                        "connected" to false,
-                        "reason" to "auth_timeout"
-                    )
-                )
-            )
-        }
-        effects.addAll(
-            finishSession(
-                session = session,
-                summaryStatus = 0,
-                clearOtaFlag = true,
-                disconnectFirst = true,
-                resumeScan = !isSleepingForAbsentCompanion,
-                statusText = "GATT #${session.sessionId} auth reply timed out after ${timeoutMs / 1000L}s",
-                appendRawLog = true,
-                nowMs = nowMs
-            )
-        )
-        return effects
     }
 
     private fun handleReplyTimeout(
@@ -1581,25 +1285,20 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        if (phase != Phase.AWAITING_REPLY) return emptyList()
-        session.pendingExpectedReply = null
+        val waiting = state as? State.AwaitingReply ?: return emptyList()
+        if (waiting.expected !is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck) return emptyList()
         session.opsQueue.clear()
-        lastAutoGattAttemptMs = nowMs
-        val effects = mutableListOf<Effect>()
-        appendTerminalStatusEventsForDisconnect(effects, session, GATT_TIMEOUT_STATUS)
-        effects.addAll(
-            finishSession(
-                session = session,
-                summaryStatus = GATT_TIMEOUT_STATUS,
-                clearOtaFlag = session.kind.isOta,
-                disconnectFirst = true,
-                resumeScan = !isSleepingForAbsentCompanion,
-                statusText = "GATT #${session.sessionId} timed out awaiting Pair B ACK",
-                appendRawLog = true,
-                nowMs = nowMs
-            )
+        scheduler.recordAttemptCooldown(nowMs)
+        return terminateSession(
+            session = session,
+            outcome = SessionOutcome.Disconnected(
+                status = GATT_TIMEOUT_STATUS,
+                statusTextOverride = "GATT #${session.sessionId} timed out awaiting Pair B ACK",
+                disconnectFirst = true
+            ),
+            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+            nowMs = nowMs
         )
-        return effects
     }
 
     private fun handleOtaWatchdog(
@@ -1608,31 +1307,12 @@ internal class GattSessionStateMachine(
         nowMs: Long
     ): List<Effect> {
         if (!isOtaUpgradeInFlight) return emptyList()
-        val effects = mutableListOf<Effect>()
-        effects.add(
-            Effect.LogHwEvent(
-                "DEV_OTA_STATUS",
-                mapOf(
-                    "session_id" to session.sessionId,
-                    "cfg_epoch" to session.sessionCfg.configEpoch,
-                    "state" to "timeout",
-                    "timeout_ms" to OTA_WATCHDOG_TIMEOUT_MS
-                )
-            )
+        return terminateSession(
+            session = session,
+            outcome = SessionOutcome.OtaTimedOut(OTA_WATCHDOG_TIMEOUT_MS),
+            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
+            nowMs = nowMs
         )
-        effects.addAll(
-            finishSession(
-                session = session,
-                summaryStatus = 0,
-                clearOtaFlag = true,
-                disconnectFirst = true,
-                resumeScan = !isSleepingForAbsentCompanion,
-                statusText = "OTA #${session.sessionId} timed out after ${OTA_WATCHDOG_TIMEOUT_MS / 1000L}s without 000E reply",
-                appendRawLog = true,
-                nowMs = nowMs
-            )
-        )
-        return effects
     }
 
     private fun handlePostOpsClose(
@@ -1640,34 +1320,15 @@ internal class GattSessionStateMachine(
         isSleepingForAbsentCompanion: Boolean,
         nowMs: Long
     ): List<Effect> {
-        if (session.setupCompleteOnFinish) {
-            lastPeriodicGattPokeMs = nowMs
-        } else {
-            lastAutoGattAttemptMs = nowMs
-        }
-        return finishSession(
+        val setupComplete = (state as? State.PostOpsCloseDelay)?.setupComplete == true
+        scheduler.recordPostOpsFinish(setupComplete, nowMs)
+        return terminateSession(
             session = session,
-            summaryStatus = 0,
-            clearOtaFlag = true,
-            disconnectFirst = true,
-            resumeScan = !isSleepingForAbsentCompanion,
-            statusText = "GATT #${session.sessionId} Keep-Alive Complete (${session.sessionCfg.strategy.id})",
-            appendRawLog = false,
+            outcome = SessionOutcome.PostOpsCompleted(setupComplete),
+            isSleepingForAbsentCompanion = isSleepingForAbsentCompanion,
             nowMs = nowMs
         )
     }
-
-    private fun handleOtaCompleteClose(session: ActiveSession, nowMs: Long): List<Effect> =
-        finishSession(
-            session = session,
-            summaryStatus = 0,
-            clearOtaFlag = true,
-            disconnectFirst = true,
-            resumeScan = false,
-            statusText = gattStatusText,
-            appendRawLog = false,
-            nowMs = nowMs
-        )
 
     private fun consumeNextPendingKind(): SessionKind? {
         val otaUrl = pendingOtaUrl
@@ -1697,14 +1358,14 @@ internal class GattSessionStateMachine(
         ctx: MonitorContext,
         nowMs: Long
     ): List<Effect> {
-        val hadActiveGatt = activeSession != null
+        val hadActiveGatt = state.activeSession != null
         val effects = disconnectGatt(clearOtaFlag = !kind.isOta).toMutableList()
         if (kind.isOta) {
             isOtaUpgradeInFlight = true
         }
         if (hadActiveGatt && kind.isExplicit) {
             val token = ++reconnectSeq
-            pendingReconnect = PendingReconnect(
+            val reconnect = PendingReconnect(
                 token = token,
                 mac = mac,
                 kind = kind,
@@ -1712,7 +1373,7 @@ internal class GattSessionStateMachine(
                 connectAttempt = connectAttempt,
                 maxConnectAttempts = maxConnectAttempts
             )
-            phase = Phase.PREEMPT_SETTLING
+            state = State.PreemptSettling(reconnect)
             val text = "Closing previous GATT session before explicit command; connecting in ${QingpingGattProtocol.EXPLICIT_PREEMPT_SETTLE_DELAY_MS}ms..."
             gattStatusText = text
             effects.add(Effect.AppendRawFrameLog(text))
@@ -1765,10 +1426,8 @@ internal class GattSessionStateMachine(
             sessionStartMs = nowMs,
             sessionCfg = ctx.devConfig
         )
-        activeSession = session
-        isProbeInFlight = true
-        phase = Phase.CONNECTING
-        lastAutoGattAttemptMs = nowMs
+        state = State.Connecting(session)
+        scheduler.onSessionAttemptStarted(nowMs)
         gattStatusText = if (kind.isOta) {
             "Connecting OTA #$sessionId to $mac..."
         } else {
@@ -1791,13 +1450,8 @@ internal class GattSessionStateMachine(
         val effects = mutableListOf<Effect>()
         effects.add(Effect.CancelAllTimers)
         appendSessionSummaryIfNeeded(effects, session, summaryStatus, nowMs)
-        activeSession = null
-        isProbeInFlight = false
-        session.disconnectHandled = true
-        effects.add(Effect.CloseGatt(session.sessionId, disconnectFirst = disconnectFirst))
-
         val token = ++reconnectSeq
-        pendingReconnect = PendingReconnect(
+        val reconnect = PendingReconnect(
             token = token,
             mac = session.mac,
             kind = session.kind,
@@ -1805,7 +1459,8 @@ internal class GattSessionStateMachine(
             connectAttempt = nextAttempt,
             maxConnectAttempts = session.maxConnectAttempts
         )
-        phase = Phase.WAITING_RETRY
+        state = State.WaitingRetry(reconnect)
+        effects.add(Effect.CloseGatt(session.sessionId, disconnectFirst = disconnectFirst))
         gattStatusText = statusText
         effects.add(Effect.AppendRawFrameLog(statusText))
         effects.add(Effect.NotifyListeners)
@@ -1813,29 +1468,259 @@ internal class GattSessionStateMachine(
         return effects
     }
 
-    private fun finishSession(
+    private fun terminateSession(
         session: ActiveSession,
-        summaryStatus: Int,
-        clearOtaFlag: Boolean,
-        disconnectFirst: Boolean,
-        resumeScan: Boolean,
-        statusText: String,
-        appendRawLog: Boolean,
-        nowMs: Long
+        outcome: SessionOutcome,
+        isSleepingForAbsentCompanion: Boolean,
+        nowMs: Long,
+        extraEvents: List<Effect.LogHwEvent> = emptyList()
     ): List<Effect> {
         val effects = mutableListOf<Effect>()
         effects.add(Effect.CancelAllTimers)
+
+        var summaryStatus = 0
+        var clearOtaFlag = true
+        var disconnectFirst = true
+        var resumeScan = !isSleepingForAbsentCompanion
+        var appendRawLog = false
+        val statusText: String
+
+        when (outcome) {
+            is SessionOutcome.Disconnected -> {
+                summaryStatus = outcome.status
+                clearOtaFlag = session.kind.isOta
+                disconnectFirst = outcome.disconnectFirst
+                appendRawLog = outcome.statusTextOverride != null
+                statusText = outcome.statusTextOverride
+                    ?: "GATT #${session.sessionId} Disconnected (status=${outcome.status}, strategy=${session.sessionCfg.strategy.id})"
+                if (session.kind.isOta && isOtaUpgradeInFlight) {
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_OTA_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "state" to "disconnected",
+                                "status" to outcome.status
+                            )
+                        )
+                    )
+                }
+                if (session.kind.isWifi && !session.wifiTerminalStatusLogged) {
+                    session.wifiTerminalStatusLogged = true
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_WIFI_CONFIG_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "connected" to false,
+                                "reason" to "disconnected",
+                                "status" to outcome.status
+                            )
+                        )
+                    )
+                }
+                if (session.kind.isOneShotScript && !session.hasWrittenTerminalCommand) {
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_GATT_SCRIPT_ERROR",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "is_ota" to false,
+                                "error" to "disconnected (status=${outcome.status})"
+                            )
+                        )
+                    )
+                }
+            }
+            is SessionOutcome.WifiSetupRejected -> {
+                summaryStatus = outcome.gattStatus
+                appendRawLog = true
+                statusText = outcome.statusText
+                session.wifiTerminalStatusLogged = true
+                effects.add(
+                    Effect.LogHwEvent(
+                        "DEV_WIFI_CONFIG_STATUS",
+                        mapOf(
+                            "session_id" to session.sessionId,
+                            "cfg_epoch" to session.sessionCfg.configEpoch,
+                            "connected" to false,
+                            "reason" to outcome.reason
+                        )
+                    )
+                )
+            }
+            is SessionOutcome.SetupError -> {
+                summaryStatus = outcome.gattStatus
+                appendRawLog = true
+                statusText = "GATT #${session.sessionId} setup error: ${outcome.error}"
+                effects.add(
+                    Effect.LogHwEvent(
+                        "DEV_GATT_SCRIPT_ERROR",
+                        mapOf(
+                            "session_id" to session.sessionId,
+                            "cfg_epoch" to session.sessionCfg.configEpoch,
+                            "is_ota" to session.kind.isOta,
+                            "error" to outcome.error
+                        )
+                    )
+                )
+                if (session.kind.isOta) {
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_OTA_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "state" to "error",
+                                "error" to outcome.error
+                            )
+                        )
+                    )
+                }
+                if (session.kind.isWifi) {
+                    session.wifiTerminalStatusLogged = true
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_WIFI_CONFIG_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "connected" to false,
+                                "reason" to "setup_error",
+                                "error" to outcome.error
+                            )
+                        )
+                    )
+                }
+            }
+            is SessionOutcome.AuthRejected -> {
+                appendRawLog = true
+                statusText = "GATT #${session.sessionId} auth rejected (${outcome.rawHex})"
+                effects.add(
+                    Effect.LogHwEvent(
+                        "GATT_AUTH_REJECTED",
+                        mapOf(
+                            "session_id" to session.sessionId,
+                            "cfg_epoch" to session.sessionCfg.configEpoch,
+                            "mac" to session.mac,
+                            "cmd" to outcome.cmd,
+                            "status_code" to outcome.statusCode,
+                            "raw_hex" to outcome.rawHex
+                        )
+                    )
+                )
+                if (session.kind.isOta) {
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_OTA_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "state" to "rejected",
+                                "raw_val" to outcome.statusCode,
+                                "raw_hex" to outcome.rawHex,
+                                "error_detail" to QingpingBleParser.describePairBOtaRejectCode(outcome.statusCode)
+                            )
+                        )
+                    )
+                }
+                if (session.kind.isWifi) {
+                    session.wifiTerminalStatusLogged = true
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_WIFI_CONFIG_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "connected" to false,
+                                "reason" to "auth_rejected",
+                                "raw_hex" to outcome.rawHex
+                            )
+                        )
+                    )
+                }
+            }
+            is SessionOutcome.AuthTimedOut -> {
+                appendRawLog = true
+                statusText = "GATT #${session.sessionId} auth reply timed out after ${outcome.timeoutMs / 1000L}s"
+                effects.add(
+                    Effect.LogHwEvent(
+                        "GATT_AUTH_TIMEOUT",
+                        mapOf(
+                            "session_id" to session.sessionId,
+                            "cfg_epoch" to session.sessionCfg.configEpoch,
+                            "mac" to session.mac,
+                            "timeout_ms" to outcome.timeoutMs
+                        )
+                    )
+                )
+                if (session.kind.isOta) {
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_OTA_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "state" to "timeout",
+                                "timeout_ms" to outcome.timeoutMs
+                            )
+                        )
+                    )
+                }
+                if (session.kind.isWifi) {
+                    session.wifiTerminalStatusLogged = true
+                    effects.add(
+                        Effect.LogHwEvent(
+                            "DEV_WIFI_CONFIG_STATUS",
+                            mapOf(
+                                "session_id" to session.sessionId,
+                                "cfg_epoch" to session.sessionCfg.configEpoch,
+                                "connected" to false,
+                                "reason" to "auth_timeout"
+                            )
+                        )
+                    )
+                }
+            }
+            is SessionOutcome.OtaRejected -> {
+                statusText = "OTA #${session.sessionId} rejected: ${outcome.errorDetail}"
+            }
+            is SessionOutcome.OtaTimedOut -> {
+                appendRawLog = true
+                statusText = "OTA #${session.sessionId} timed out after ${outcome.timeoutMs / 1000L}s without 000E reply"
+                effects.add(
+                    Effect.LogHwEvent(
+                        "DEV_OTA_STATUS",
+                        mapOf(
+                            "session_id" to session.sessionId,
+                            "cfg_epoch" to session.sessionCfg.configEpoch,
+                            "state" to "timeout",
+                            "timeout_ms" to outcome.timeoutMs
+                        )
+                    )
+                )
+            }
+            is SessionOutcome.PostOpsCompleted -> {
+                statusText = "GATT #${session.sessionId} Keep-Alive Complete (${session.sessionCfg.strategy.id})"
+            }
+            SessionOutcome.OtaCompleted -> {
+                resumeScan = false
+                statusText = gattStatusText
+            }
+        }
+
+        effects.addAll(extraEvents)
         if (clearOtaFlag) {
             isOtaUpgradeInFlight = false
         }
-        session.disconnectHandled = true
         if (appendRawLog) {
             effects.add(Effect.AppendRawFrameLog(statusText))
         }
         appendSessionSummaryIfNeeded(effects, session, summaryStatus, nowMs)
-        activeSession = null
-        isProbeInFlight = false
-        phase = Phase.IDLE
+        state = State.Idle
         gattStatusText = statusText
         effects.add(Effect.CloseGatt(session.sessionId, disconnectFirst = disconnectFirst))
         if (resumeScan) {
@@ -1843,6 +1728,25 @@ internal class GattSessionStateMachine(
         }
         effects.add(Effect.NotifyListeners)
         return effects
+    }
+
+    private fun buildOtaStatusEvent(
+        session: ActiveSession,
+        otaStatus: QingpingBleParser.PairBOtaNotifyStatus,
+        rawHex: String,
+        rejectDetail: String?
+    ): Effect.LogHwEvent {
+        val statusFields = LinkedHashMap<String, Any?>()
+        statusFields["session_id"] = session.sessionId
+        statusFields["cfg_epoch"] = session.sessionCfg.configEpoch
+        statusFields["state"] = otaStatus.state
+        statusFields["raw_val"] = otaStatus.rawValue
+        statusFields["progress_pct"] = otaStatus.progressPct
+        statusFields["raw_hex"] = rawHex
+        if (rejectDetail != null) {
+            statusFields["error_detail"] = rejectDetail
+        }
+        return Effect.LogHwEvent("DEV_OTA_STATUS", statusFields)
     }
 
     private fun appendSessionSummaryIfNeeded(

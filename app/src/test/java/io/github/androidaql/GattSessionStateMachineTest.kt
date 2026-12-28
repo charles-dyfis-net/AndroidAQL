@@ -793,6 +793,57 @@ class GattSessionStateMachineTest {
         assertEquals(Phase.CONNECTING, h.sm.phase)
     }
 
+    @Test
+    fun reconnectSchedulerEnforcesCooldownsIntervalsAndSignalGapReset() {
+        val scheduler = io.github.androidaql.service.GattReconnectScheduler()
+        val cfg = AqlCollectorService.DevKeepAliveConfig(
+            configEpoch = 1,
+            strategy = AqlCollectorService.KeepAlivePayloadStrategy.TIME_SYNC_0509,
+            intervalSec = 210,
+            retryCooldownSec = 15
+        )
+        val unprov = MonitorContext(
+            devConfig = cfg,
+            isProvisionedNormalMode = false,
+            isBtHomeV2 = false,
+            lastSampledFrameTimestampMs = 1_000_000L,
+            isSleepingForAbsentCompanion = false
+        )
+        assertTrue(scheduler.shouldConnectOnFdcdUnprovisionedHeard(MAC, 1_000_000L, unprov, false, false, 1_000_000L))
+        scheduler.onSessionAttemptStarted(1_000_000L)
+        assertFalse(scheduler.shouldConnectOnFdcdUnprovisionedHeard(MAC, 1_010_000L, unprov, false, false, 1_010_000L))
+        assertTrue(scheduler.shouldConnectOnFdcdUnprovisionedHeard(MAC, 1_015_000L, unprov, false, false, 1_015_000L))
+
+        scheduler.onSessionFinished(setupComplete = true, connectedOk = true, nowMs = 1_020_000L)
+        assertFalse(scheduler.needsActiveUnprovisionedGattDiscovery(unprov))
+        assertFalse(
+            scheduler.shouldConnectPeriodicKeepAlive(
+                MAC,
+                unprov.copy(lastSampledFrameTimestampMs = 1_100_000L),
+                false,
+                false,
+                1_100_000L
+            )
+        )
+        assertTrue(
+            scheduler.shouldConnectPeriodicKeepAlive(
+                MAC,
+                unprov.copy(lastSampledFrameTimestampMs = 1_230_000L),
+                false,
+                false,
+                1_230_000L
+            )
+        )
+
+        // Signal gap > 90 s re-arms initial discovery.
+        scheduler.onSignalGapCheck(
+            io.github.androidaql.engine.ExcursionStateMachine.CollectorState.IDLE_OUT_OF_RANGE,
+            hasActiveSession = false,
+            nowMs = 1_200_000L
+        )
+        assertTrue(scheduler.needsActiveUnprovisionedGattDiscovery(unprov))
+    }
+
     companion object {
         private const val MAC = "58:2D:34:12:AB:BC"
         private const val PAIR_A_NOTIFY_UUID = "00000002-0000-1000-8000-00805f9b34fb"
