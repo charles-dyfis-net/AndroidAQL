@@ -13,11 +13,11 @@ See [`patterns.md`](patterns.md) for app-wide runtime/modularization conventions
 - `CollectorPolicies.kt` → Cross-cutting pure lifecycle, watchdog interval, excursion persistence, foreground service type, and companion-sleep policies.
 - `BleScanController.kt` → BLE scan lifecycle, scan filter/mode/offloaded-batch scheduler, `BleIdentifierMode`-scoped filter specs (`REAL_ONLY` / `TEST_ONLY` / `REAL_AND_TEST`), pre-allocated `ParcelUuid` service-data extraction, single-pass batch handling, CGDN1 MiBeacon PID (`0x0C3D`) / monitor-name gating with FE95 frame-counter reset detection, and co-located pure scan policies.
 - `QingpingGattProtocol.kt` → Pure-Kotlin (zero Android imports) GATT frame encoder, script sanitizer, Wi-Fi notify parser, keep-alive window policies, and session planners (`PlannedGattOp`).
-- `GattSessionController.kt` → Stateful `BluetoothGatt` connection, retry/watchdog, and single-delay `Wait`-paced op runner executing `QingpingGattProtocol` plans.
+- `GattSessionController.kt` → Stateful `BluetoothGatt` connection, retry/watchdog, Pair A `11 02` auth-reply gating (`GATT_AUTH_REJECTED` / 10 s `GATT_AUTH_TIMEOUT`), Wi-Fi association timeout logging, completion-deferred setup latch (requiring planned write ops for automatic setup and reset on `0x88 → pairing` transitions), session reset, and single-delay `Wait`-paced op runner executing `QingpingGattProtocol` plans.
 - `MovementCollector.kt` → GPS (`LocationManager`) and hardware step-detector (`SensorManager`) lifecycle with co-located pure cadence/backoff policies.
 - `WifiContextResolver.kt` → `ConnectivityManager` Wi-Fi callback, SSID/BSSID resolution, known-place matching, background-restriction tracking, and co-located pure Wi-Fi policies.
 - `ServiceNotificationManager.kt` → Foreground status, air-quality alert, manual-trip-stop, restricted-Wi-Fi, resume-required, and companion-link notification builders/posters with cached `NotificationManager` and co-located pure notification policies.
-- Lazy dev/demo harnesses → `DemoReplayAndSeeder.kt` (demo telemetry stream, XLSX replay, demo database/calendar seeders) and `DevCommandHandler.kt` (`ACTION_DEV_COMMAND` intent router and path-confined file resolution).
+- Lazy dev/demo harnesses → `DemoReplayAndSeeder.kt` (demo telemetry stream, XLSX replay, demo database/calendar seeders) and `DevCommandHandler.kt` (`ACTION_DEV_COMMAND` intent router including `reset_session_state` → `DEV_STATE_RESET`, and path-confined file resolution).
 - Companion & system entrypoints → `CompanionDeviceHelper.kt`, `AqlCompanionDeviceService.kt`, `AqlAutoStartReceiver.kt`, `AlertActionReceiver.kt`.
 
 ---

@@ -99,7 +99,9 @@ def send_dev_command(
     serial: Optional[str],
     strategy: Optional[str],
     interval_sec: Optional[int],
+    retry_sec: Optional[int],
     dedup_fdcd: Optional[bool],
+    reset_session_state: bool,
     poke_now: bool,
     note: Optional[str],
     gatt_script: Optional[str] = None,
@@ -121,8 +123,12 @@ def send_dev_command(
         remote_args.extend(["--es", "strategy", strategy])
     if interval_sec is not None:
         remote_args.extend(["--ei", "interval_sec", str(interval_sec)])
+    if retry_sec is not None:
+        remote_args.extend(["--ei", "retry_sec", str(retry_sec)])
     if dedup_fdcd is not None:
         remote_args.extend(["--ez", "dedup_fdcd", "true" if dedup_fdcd else "false"])
+    if reset_session_state:
+        remote_args.extend(["--ez", "reset_session_state", "true"])
     if poke_now:
         remote_args.extend(["--ez", "poke_now", "true"])
     if note:
@@ -238,9 +244,27 @@ def analyze_events(
             )
         elif ev == "DEV_WIFI_CONFIG_STATUS":
             ok = "CONNECTED_OK" if e.get("connected") else "FAILED"
+            reason = f" reason={e.get('reason')}" if e.get("reason") else ""
             print(
-                f"  [{ts}] 📶 DEV_WIFI_STATUS    sess=#{e.get('session_id', '?')} status={ok} "
+                f"  [{ts}] 📶 DEV_WIFI_STATUS    sess=#{e.get('session_id', '?')} status={ok}{reason} "
                 f"raw={e.get('raw_hex', '-')}"
+            )
+        elif ev == "GATT_AUTH_REJECTED":
+            print(
+                f"  [{ts}] 🚫 GATT_AUTH_REJECTED sess=#{e.get('session_id', '?')} cmd=0x{int(e.get('cmd', 0)):02X} "
+                f"status={e.get('status_code')} raw={e.get('raw_hex', '-')}"
+            )
+        elif ev == "GATT_AUTH_TIMEOUT":
+            print(
+                f"  [{ts}] ⏱️  GATT_AUTH_TIMEOUT  sess=#{e.get('session_id', '?')} mac={e.get('mac')} "
+                f"timeout_ms={e.get('timeout_ms')}"
+            )
+        elif ev == "DEV_STATE_RESET":
+            print(
+                f"  [{ts}] 🔁 DEV_STATE_RESET    epoch={e.get('_epoch')} strat={e.get('_strategy')} "
+                f"dedup={e.get('dedup_fdcd')} retry={e.get('retry_sec')}s dev={e.get('developer_mode')} "
+                f"scan={e.get('ble_scanning')} mode={e.get('identifier_mode')} ver={e.get('version_name')} "
+                f"comp={e.get('has_companion_link')} def_tok={e.get('auth_token_is_default')}"
             )
         elif ev == "DEV_GATT_SCRIPT_ERROR":
             print(
@@ -393,7 +417,9 @@ def main() -> None:
         help="Switch keep-alive strategy on live device",
     )
     parser.add_argument("--set-interval", type=int, help="Set keep-alive interval in seconds on live device")
+    parser.add_argument("--retry-sec", type=int, help="Set GATT retry cooldown in seconds on live device")
     parser.add_argument("--dedup", choices=["true", "false"], help="Enable or disable 350ms FDCD frame deduplication")
+    parser.add_argument("--reset-session-state", action="store_true", help="Reset transient BLE/GATT/frame/demo state on live device and emit DEV_STATE_RESET")
     parser.add_argument("--poke-now", action="store_true", help="Trigger an immediate keep-alive GATT poke on live device")
     parser.add_argument("--note", help="Write a DEV_USER_NOTE observation marker into the live device trace")
     parser.add_argument("--gatt-script", help="Queue a one-shot semicolon-separated GATT command script")
@@ -459,7 +485,9 @@ def main() -> None:
     has_remote_cmd = any([
         args.set_strategy,
         args.set_interval is not None,
+        args.retry_sec is not None,
         args.dedup is not None,
+        args.reset_session_state,
         args.poke_now,
         args.note,
         args.gatt_script,
@@ -473,7 +501,9 @@ def main() -> None:
             serial=args.serial,
             strategy=args.set_strategy,
             interval_sec=args.set_interval,
+            retry_sec=args.retry_sec,
             dedup_fdcd=(args.dedup == "true") if args.dedup is not None else None,
+            reset_session_state=args.reset_session_state,
             poke_now=args.poke_now,
             note=args.note,
             gatt_script=args.gatt_script,

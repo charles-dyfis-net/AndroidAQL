@@ -100,6 +100,11 @@ internal object ServicePreferences {
         return parsed.copyOf()
     }
 
+    fun isUsingDefaultAuthToken(context: Context): Boolean {
+        val savedHex = bondPrefs(context).getString(KEY_AUTH_TOKEN_HEX, null)
+        return savedHex.isNullOrBlank() || savedHex.equals(DEFAULT_AUTH_TOKEN_HEX, ignoreCase = true)
+    }
+
     fun getWifiLossDebounceSec(context: Context): Long =
         uiPrefs(context)
             .getLong(

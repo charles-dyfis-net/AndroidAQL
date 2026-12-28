@@ -495,6 +495,10 @@ class AqlCollectorService : Service() {
                     this@AqlCollectorService.triggerImmediateKeepAlivePoke(reason)
                 }
 
+                override fun resetDevSessionState() {
+                    this@AqlCollectorService.resetDevSessionState()
+                }
+
                 override fun stopDemoStream() {
                     this@AqlCollectorService.stopDemoStream()
                 }
@@ -1056,6 +1060,50 @@ class AqlCollectorService : Service() {
 
     fun triggerImmediateKeepAlivePoke(reason: String = "manual_poke") {
         gattSessionController.triggerImmediateKeepAlivePoke(reason)
+    }
+
+    fun resetDevSessionState() {
+        stopDemoStream()
+        gattSessionController.resetSessionState()
+        frameAssembler.clear()
+        lastSampledFrame = null
+        lastInterPacketDeltaMs = null
+        latestCo2Ppm = 0
+        latestPm25Ugm3 = 0
+        latestPm10Ugm3 = 0
+        latestTempC = 0f
+        latestHumidityPct = 0f
+        latestBatteryPct = 255
+        isPassiveBroadcastConfirmed = false
+        prevDecodedFrameCtrl = -1
+        lastLoggedFdcdRawHex = ""
+        lastLoggedFdcdTsMs = 0L
+        skippedFdcdRepeatCount = 0
+        lastRealBleHeardMs = 0L
+        lastLiveTelemetryBleAddress = null
+        lastLiveTelemetryDeviceName = null
+        lastLiveTelemetryBleMs = 0L
+        rawFrameHistory.clear()
+        hasLinkedCompanionDevice = CompanionDeviceHelper.hasAssociations(this)
+        bleScanController.resetSessionState()
+        hwLogger.logEvent(
+            "DEV_STATE_RESET",
+            mapOf(
+                "cfg_epoch" to devConfig.configEpoch,
+                "developer_mode" to ServicePreferences.isDeveloperModeEnabled(this),
+                "ble_scanning" to bleScanController.isScanning,
+                "strategy" to devConfig.strategy.id,
+                "dedup_fdcd" to devConfig.deduplicateFdcdTrace,
+                "retry_sec" to devConfig.retryCooldownSec,
+                "identifier_mode" to currentBleIdentifierMode().name,
+                "version_name" to BuildConfig.VERSION_NAME,
+                "has_companion_link" to hasLinkedCompanionDevice,
+                "auth_token_is_default" to ServicePreferences.isUsingDefaultAuthToken(this),
+                "demo_stream_running" to isDemoStreamRunning
+            )
+        )
+        notificationManager.updateOngoingForegroundNotification()
+        notifyListeners()
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -1643,8 +1691,10 @@ class AqlCollectorService : Service() {
         isPassiveBroadcastConfirmed = decoded.isProvisionedNormalMode || decoded.isBtHomeV2
 
         val assembled = frameAssembler.onFrame(decoded)
-        if (!decoded.isWarmupZeroCo2) {
-            lastSampledFrame = decoded
+        val wasProvisioned = lastSampledFrame?.isProvisionedNormalMode == true
+        lastSampledFrame = decoded
+        if (wasProvisioned && !decoded.isProvisionedNormalMode && !decoded.isBtHomeV2) {
+            gattSessionController.onUnprovisionedModeEntered()
         }
         lastInterPacketDeltaMs = assembled.interPacketDeltaMs
         val deltaMs = assembled.interPacketDeltaMs ?: -1L

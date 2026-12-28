@@ -36,6 +36,7 @@ internal class DevCommandHandler(
         fun queueWifiCredentials(ssid: String, password: String)
         fun queueOneShotGattScript(script: String)
         fun triggerImmediateKeepAlivePoke(reason: String)
+        fun resetDevSessionState()
         fun stopDemoStream()
         fun startLivePlaybackFromXlsx(
             file: File,
@@ -83,6 +84,10 @@ internal class DevCommandHandler(
                 deduplicateFdcdTrace = dedup,
                 reason = "adb_intent"
             )
+        }
+
+        if (intent.getBooleanExtra("reset_session_state", false)) {
+            callbacks.resetDevSessionState()
         }
 
         val currentCfg = callbacks.devConfig

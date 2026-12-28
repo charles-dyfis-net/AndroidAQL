@@ -2,6 +2,7 @@ package io.github.androidaql
 
 import io.github.androidaql.ble.BleIdentifierMode
 import io.github.androidaql.ble.QingpingBleParser
+import io.github.androidaql.ble.QingpingFrameAssembler
 import io.github.androidaql.engine.ExcursionStateMachine
 import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.service.BleScanController
@@ -130,7 +131,7 @@ class ServiceBackendHelpersTest {
         assertTrue(otaPlan.chunkCount > 0)
         val otaWrites = otaPlan.ops.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         assertTrue(otaPlan.ops.first() is QingpingGattProtocol.PlannedGattOp.ReadFirmwareRevision)
-        assertTrue(otaWrites.any { it.stepLabel == "ota_a_1102" })
+        assertTrue(otaWrites.any { it.stepLabel == "ota_a_1102" && it.waitsForAuthConfirmReply })
         assertFalse(otaWrites.any { it.stepLabel.contains("1101") })
         assertTrue(otaWrites.any { it.stepLabel == "ota_b_0108" })
         val otaCmd3Writes = otaWrites.filter { it.stepLabel.startsWith("ota_b_cmd3_c") }
@@ -138,7 +139,7 @@ class ServiceBackendHelpersTest {
         assertTrue(otaCmd3Writes.last().armsOtaWatchdogOnComplete)
         assertTrue(otaCmd3Writes.dropLast(1).none { it.armsOtaWatchdogOnComplete })
         val otaWaits = otaPlan.ops.filterIsInstance<QingpingGattProtocol.PlannedGattOp.Wait>()
-        assertEquals(listOf(2L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS, 2L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS), otaWaits.map { it.durationMs })
+        assertEquals(listOf(2L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS), otaWaits.map { it.durationMs })
 
         val wifiOps = QingpingGattProtocol.planWifiProvisioningOps(
             ssid = "MyHome",
@@ -148,6 +149,7 @@ class ServiceBackendHelpersTest {
         )
         val wifiWrites = wifiOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1101" && it.marksWindowReset1101 })
+        assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1102" && it.waitsForAuthConfirmReply })
         val wifiCredWrites = wifiWrites.filter { it.stepLabel.startsWith("wifi_b_creds_c") }
         assertTrue(wifiCredWrites.isNotEmpty())
         assertTrue(wifiCredWrites.all { it.redactPayload && it.summaryLabel.contains("<redacted>") && !it.summaryLabel.contains("Pass1234") })
@@ -155,6 +157,19 @@ class ServiceBackendHelpersTest {
         assertTrue(wifiWaits.contains(25L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS))
         assertTrue(wifiWaits.contains(62L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS))
         assertTrue(wifiWaits.contains(12L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS))
+        val assocWaitIdx = wifiOps.indexOfFirst {
+            it is QingpingGattProtocol.PlannedGattOp.Wait &&
+                it.durationMs == 62L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS
+        }
+        val checkTimeoutIdx = wifiOps.indexOfFirst { it === QingpingGattProtocol.PlannedGattOp.CheckWifiAssocTimeout }
+        val histStdIdx = wifiOps.indexOfFirst {
+            it is QingpingGattProtocol.PlannedGattOp.WriteChar && it.stepLabel == "wifi_b_hist_std"
+        }
+        val mqttIdx = wifiOps.indexOfFirst {
+            it is QingpingGattProtocol.PlannedGattOp.WriteChar && it.stepLabel.startsWith("wifi_b_mqtt_c")
+        }
+        assertTrue(assocWaitIdx >= 0 && checkTimeoutIdx == assocWaitIdx + 1)
+        assertTrue(histStdIdx > checkTimeoutIdx && mqttIdx > histStdIdx)
 
         val autoOfflineOps = QingpingGattProtocol.planAutoOfflineSetupOps(
             authToken = token,
@@ -163,7 +178,7 @@ class ServiceBackendHelpersTest {
         )
         val offlineWrites = autoOfflineOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>()
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1101" && it.marksWindowReset1101 })
-        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1102" })
+        assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1102" && it.waitsForAuthConfirmReply })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_0509" })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_b_0108" })
         assertTrue(offlineWrites.any { it.stepLabel.startsWith("auto_offline_b_mqtt_c") })
@@ -218,6 +233,7 @@ class ServiceBackendHelpersTest {
             at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().map { it.stepLabel }
         )
         assertTrue(at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().first().marksWindowReset1101)
+        assertTrue(at24m.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().first { it.stepLabel == "auth_confirm_1102" }.waitsForAuthConfirmReply)
 
         val scriptOps = QingpingGattProtocol.planOneShotScriptOps(
             script = "a:1101;a:1102;a:0509;a:0102;b:0108;c:aa;b_ltv:4:hello;b_wifi:Net:Secret;b_hist_std;b_mqtt:1.2.3.4:1883;b_ota:https://fw;wait:1000",
@@ -232,6 +248,9 @@ class ServiceBackendHelpersTest {
                 QingpingGattProtocol.CharPair.PAIR_C
             ),
             cccdPairs
+        )
+        assertFalse(
+            scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().any { it.waitsForAuthConfirmReply }
         )
         assertTrue(scriptOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.WriteChar>().any {
             it.stepLabel.startsWith("script_b_wifi") && it.redactPayload && !it.summaryLabel.contains("Secret")
@@ -489,5 +508,170 @@ class ServiceBackendHelpersTest {
                 collectorState = ExcursionStateMachine.CollectorState.FIELD_EXCURSION_SIGNAL_PAUSED
             )
         )
+    }
+
+    @Test
+    fun parsePairAStatusNotifyDecodesOkRejectedAndIgnoresOtherFrames() {
+        val ok = QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x00, 0x00))
+        assertNotNull(ok)
+        assertEquals(0x02, ok!!.cmd)
+        assertEquals(0, ok.statusCode)
+        assertTrue(ok.isOk)
+
+        val rejected = QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01, 0x00))
+        assertNotNull(rejected)
+        assertEquals(0x02, rejected!!.cmd)
+        assertEquals(1, rejected.statusCode)
+        assertFalse(rejected.isOk)
+
+        val highByteStatus = QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x01, 0x02, 0x03))
+        assertNotNull(highByteStatus)
+        assertEquals(0x01, highByteStatus!!.cmd)
+        assertEquals(0x0302, highByteStatus.statusCode)
+        assertFalse(highByteStatus.isOk)
+
+        assertNull(QingpingGattProtocol.parsePairAStatusNotify("000e", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01, 0x00)))
+        assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01)))
+        assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x03, 0xFF.toByte(), 0x02, 0x00, 0x00)))
+        assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0x01, 0x02, 0x00, 0x00)))
+    }
+
+    @Test
+    fun shouldMarkSetupDiscoveryCompleteRequiresCleanUninterruptedCompletion() {
+        assertTrue(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = false,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = true,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = true,
+                authRejected = false,
+                authTimedOut = false
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = true,
+                authTimedOut = false
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = true
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false,
+                requiresSetupWrites = true,
+                plannedSetupWriteCount = 0
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false,
+                requiresSetupWrites = true,
+                plannedSetupWriteCount = 1
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false,
+                requiresSetupWrites = false,
+                plannedSetupWriteCount = 0
+            )
+        )
+    }
+
+    @Test
+    fun warmupZeroCo2PairingFrameUpdatesModeWhileAssemblerPreservesValidCo2() {
+        val assembler = QingpingFrameAssembler(carryForwardWindowMs = 30_000L)
+        val provisioned = QingpingBleParser.parseServiceData(
+            QingpingBleParser.fromHexString("8824BAAB12342D580104E700A80112040100010013029B02"),
+            timestampMs = 1_700_000_000_000L,
+            rssiDbm = -55
+        )!!
+        assertTrue(provisioned.isProvisionedNormalMode)
+        assertFalse(provisioned.isWarmupZeroCo2)
+        assertEquals(667, assembler.onFrame(provisioned).mergedCo2Ppm)
+
+        val warmupPairing = QingpingBleParser.parseServiceData(
+            QingpingBleParser.fromHexString("0A24BAAB12342D580104E700A80112040100010013020000"),
+            timestampMs = 1_700_000_002_000L,
+            rssiDbm = -55
+        )!!
+        assertTrue(warmupPairing.isWarmupZeroCo2)
+        assertFalse(warmupPairing.isProvisionedNormalMode)
+        assertFalse(warmupPairing.isShutdownZeroFrame)
+        assertEquals(667, assembler.onFrame(warmupPairing).mergedCo2Ppm)
+    }
+
+    @Test
+    fun qingpingFrameAssemblerClearDropsCachedMetricsAndDelta() {
+        val assembler = QingpingFrameAssembler(carryForwardWindowMs = 30_000L)
+        val first = DemoReplayAndSeeder.buildSyntheticCgdn1Frame(
+            co2Ppm = 777,
+            pm25Ugm3 = 12,
+            pm10Ugm3 = 18,
+            tempX10 = 231,
+            humX10 = 445,
+            batteryPct = 80,
+            rssiDbm = -55,
+            timestampMs = 1_700_000_000_000L
+        )!!
+        val s1 = assembler.onFrame(first)
+        assertEquals(777, s1.mergedCo2Ppm)
+        assertNull(s1.interPacketDeltaMs)
+
+        assembler.clear()
+
+        val second = first.copy(timestampMs = 1_700_000_005_000L, co2Ppm = null)
+        val s2 = assembler.onFrame(second)
+        assertNull(s2.interPacketDeltaMs)
+        assertEquals(0, s2.mergedCo2Ppm)
     }
 }

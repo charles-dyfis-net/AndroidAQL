@@ -611,6 +611,11 @@ class QingpingFrameAssembler(
 
     private val stateByMac = mutableMapOf<String, DeviceState>()
 
+    @Synchronized
+    fun clear() {
+        stateByMac.clear()
+    }
+
     data class AssembledSample(
         val frame: QingpingBleParser.DecodedQingpingFrame,
         val interPacketDeltaMs: Long?,

@@ -10,9 +10,17 @@ import java.util.Locale
 internal object QingpingGattProtocol {
 
     const val GATT_OP_STEP_DELAY_MS = 320L
+    const val AUTH_CONFIRM_REPLY_TIMEOUT_MS = 10_000L
     const val UNPROVISIONED_KEEPALIVE_WINDOW_MS = 11L * 60_000L
     const val EXCURSION_24M_RESET_ARM_THRESHOLD_MS = 10L * 60_000L
     const val PERIODIC_24M_RESET_INTERVAL_MS = 24L * 60_000L
+
+    data class PairAStatusNotify(
+        val cmd: Int,
+        val statusCode: Int
+    ) {
+        val isOk: Boolean get() = statusCode == 0
+    }
 
     enum class CharPair {
         PAIR_A,
@@ -30,8 +38,10 @@ internal object QingpingGattProtocol {
             val summaryLabel: String,
             val redactPayload: Boolean = false,
             val marksWindowReset1101: Boolean = false,
-            val armsOtaWatchdogOnComplete: Boolean = false
+            val armsOtaWatchdogOnComplete: Boolean = false,
+            val waitsForAuthConfirmReply: Boolean = false
         ) : PlannedGattOp()
+        object CheckWifiAssocTimeout : PlannedGattOp()
         data class Wait(val durationMs: Long) : PlannedGattOp()
     }
 
@@ -70,6 +80,29 @@ internal object QingpingGattProtocol {
                 part
             }
         }
+
+    fun parsePairAStatusNotify(charPrefix: String, value: ByteArray): PairAStatusNotify? {
+        if (charPrefix != "0002" || value.size < 5) return null
+        if ((value[0].toInt() and 0xFF) != 0x04 || (value[1].toInt() and 0xFF) != 0xFF) return null
+        val cmd = value[2].toInt() and 0xFF
+        val statusCode = (value[3].toInt() and 0xFF) or ((value[4].toInt() and 0xFF) shl 8)
+        return PairAStatusNotify(cmd = cmd, statusCode = statusCode)
+    }
+
+    fun shouldMarkSetupDiscoveryComplete(
+        servicesDiscoveredOk: Boolean,
+        hasRemainingNonWaitOps: Boolean,
+        awaitingAuthConfirmReply: Boolean,
+        authRejected: Boolean,
+        authTimedOut: Boolean,
+        requiresSetupWrites: Boolean = false,
+        plannedSetupWriteCount: Int = 0
+    ): Boolean = servicesDiscoveredOk &&
+        !hasRemainingNonWaitOps &&
+        !awaitingAuthConfirmReply &&
+        !authRejected &&
+        !authTimedOut &&
+        (!requiresSetupWrites || plannedSetupWriteCount > 0)
 
     fun parseWifiAssocNotify(charPrefix: String, value: ByteArray): Boolean? {
         if (charPrefix == "000e" &&
@@ -144,10 +177,10 @@ internal object QingpingGattProtocol {
                     pair = CharPair.PAIR_A,
                     payload = buildAuthCmd(0x02, authToken),
                     stepLabel = "ota_a_1102",
-                    summaryLabel = "a:1102"
+                    summaryLabel = "a:1102",
+                    waitsForAuthConfirmReply = true
                 )
             )
-            ops.add(PlannedGattOp.Wait(2 * GATT_OP_STEP_DELAY_MS))
         }
         ops.add(
             PlannedGattOp.WriteChar(
@@ -194,10 +227,10 @@ internal object QingpingGattProtocol {
                 pair = CharPair.PAIR_A,
                 payload = buildAuthCmd(0x02, authToken),
                 stepLabel = "wifi_a_1102",
-                summaryLabel = "a:1102"
+                summaryLabel = "a:1102",
+                waitsForAuthConfirmReply = true
             )
         )
-        ops.add(PlannedGattOp.Wait(2 * GATT_OP_STEP_DELAY_MS))
         ops.add(
             PlannedGattOp.WriteChar(
                 pair = CharPair.PAIR_A,
@@ -234,6 +267,7 @@ internal object QingpingGattProtocol {
             redactPayload = true
         )
         ops.add(PlannedGattOp.Wait(62 * GATT_OP_STEP_DELAY_MS))
+        ops.add(PlannedGattOp.CheckWifiAssocTimeout)
         val histStdBytes = QingpingBleParser.fromHexString(
             QingpingBleParser.QINGPING_PAIR_B_STANDARD_HISTORY_TYPE_HEX
         )
@@ -423,7 +457,8 @@ internal object QingpingGattProtocol {
                 pair = CharPair.PAIR_A,
                 payload = buildAuthCmd(0x02, authToken),
                 stepLabel = "auto_offline_1102",
-                summaryLabel = "1102"
+                summaryLabel = "1102",
+                waitsForAuthConfirmReply = true
             )
         )
         val syncPayload = buildEpochTimeSyncCmd(epochSec)
@@ -492,7 +527,8 @@ internal object QingpingGattProtocol {
                     pair = CharPair.PAIR_A,
                     payload = buildAuthCmd(0x02, authToken),
                     stepLabel = "auth_confirm_1102",
-                    summaryLabel = "1102"
+                    summaryLabel = "1102",
+                    waitsForAuthConfirmReply = true
                 )
             )
         }

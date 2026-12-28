@@ -394,6 +394,20 @@ internal class BleScanController(
         }
     }
 
+    fun resetSessionState() {
+        stopBleScan(force = true)
+        lastSeenBleDevice = null
+        lastFdcdBleDevice = null
+        lastConnectableQingpingDevice = null
+        lastFe95FrameCntByMac.clear()
+        lastNonFdcdLogMsByMac.clear()
+        lastAnyScanResultMs = 0L
+        lastBatchFlushMs = 0L
+        if (!callbacks.isSleepingForAbsentCompanion()) {
+            startBleScan()
+        }
+    }
+
     private val parcelUuidQingping: ParcelUuid by lazy(LazyThreadSafetyMode.NONE) {
         ParcelUuid.fromString(QingpingBleParser.QINGPING_SERVICE_UUID_STRING)
     }
@@ -592,15 +606,12 @@ internal class BleScanController(
             return
         }
 
+        val isUnprovisionedQingping = !decoded.isShutdownZeroFrame &&
+            !decoded.isBtHomeV2 &&
+            !decoded.isProvisionedNormalMode
+        val gattTarget = if (isUnprovisionedQingping) resolveConnectableQingpingDevice() else null
         if (!decoded.isShutdownZeroFrame) {
             callbacks.onRealBleHeard(nowMs)
-            if (!decoded.isBtHomeV2 && !decoded.isProvisionedNormalMode) {
-                callbacks.onFdcdUnprovisionedHeard(
-                    resolveConnectableQingpingDevice(),
-                    packetTimestampMs,
-                    nowMs
-                )
-            }
         }
 
         val otaBleAddress = result.device?.address
@@ -611,6 +622,13 @@ internal class BleScanController(
                 overTheAirBleAddress = otaBleAddress,
                 advertisedDeviceName = advertisedName
             )
+            if (isUnprovisionedQingping) {
+                callbacks.onFdcdUnprovisionedHeard(
+                    gattTarget,
+                    packetTimestampMs,
+                    nowMs
+                )
+            }
         }
     }
 

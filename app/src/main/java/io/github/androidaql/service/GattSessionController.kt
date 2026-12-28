@@ -57,6 +57,7 @@ internal class GattSessionController(
         private set
 
     private var otaInactivityTimeoutRunnable: Runnable? = null
+    private var authReplyTimeoutRunnable: Runnable? = null
 
     var gattStatusText: String = "Disconnected (Passive Mode)"
         private set
@@ -119,6 +120,10 @@ internal class GattSessionController(
     fun onShutdownZeroFrame() {
         hasCompletedInitialGattDiscovery = false
         lastMonitorHeardMs = 0L
+    }
+
+    fun onUnprovisionedModeEntered() {
+        hasCompletedInitialGattDiscovery = false
     }
 
     fun onMonitorFrameAssembled(timestampMs: Long, deltaMs: Long) {
@@ -300,9 +305,29 @@ internal class GattSessionController(
         otaInactivityTimeoutRunnable = null
     }
 
+    private fun cancelAuthReplyTimeout() {
+        authReplyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        authReplyTimeoutRunnable = null
+    }
+
+    fun resetSessionState() {
+        pendingOneShotGattScript = null
+        pendingWifiCredentials = null
+        pendingOtaUrl = null
+        disconnectGatt(clearOtaFlag = true)
+        gattServicesLog.clear()
+        hasCompletedInitialGattDiscovery = false
+        lastPeriodicGattPokeMs = 0L
+        lastAutoGattAttemptMs = 0L
+        lastWindowReset1101Ms = 0L
+        lastMonitorHeardMs = 0L
+        gattStatusText = "Disconnected (Session Reset)"
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnectGatt(clearOtaFlag: Boolean = true) {
         cancelOtaWatchdog()
+        cancelAuthReplyTimeout()
         if (clearOtaFlag) {
             isOtaUpgradeInFlight = false
         }
@@ -348,6 +373,16 @@ internal class GattSessionController(
         var servicesCount = 0
         var summaryLogged = false
         var otaFwChar: BluetoothGattCharacteristic? = null
+        val sessionOpsQueue = ArrayDeque<QueuedGattStep>()
+        var servicesDiscoveredOk = false
+        var plannedSetupWriteCount = 0
+        var requiresSetupWrites = false
+        var isOneShotScriptSession = false
+        var awaitingAuthConfirmReply = false
+        var authRejected = false
+        var authTimedOut = false
+        var wifiAssocResultReceived = false
+        var activeDrainRunnable: Runnable? = null
         val writesSent = mutableListOf<String>()
         val notifiesRcvd = mutableListOf<String>()
         val readsRcvd = mutableListOf<String>()
@@ -392,9 +427,57 @@ internal class GattSessionController(
                 callbacks.appendRawFrameLog(gattStatusText)
                 emitSessionSummary(0)
                 disconnectGatt(clearOtaFlag = true)
+                if (!callbacks.isSleepingForAbsentCompanion()) {
+                    callbacks.startBleScan()
+                }
                 callbacks.notifyListeners()
             }
             otaInactivityTimeoutRunnable = runnable
+            mainHandler.postDelayed(runnable, timeoutMs)
+        }
+
+        fun armAuthReplyTimeout(
+            gatt: BluetoothGatt,
+            timeoutMs: Long = QingpingGattProtocol.AUTH_CONFIRM_REPLY_TIMEOUT_MS
+        ) {
+            cancelAuthReplyTimeout()
+            val runnable = Runnable {
+                if (activeGatt !== gatt || !awaitingAuthConfirmReply) return@Runnable
+                awaitingAuthConfirmReply = false
+                authTimedOut = true
+                sessionOpsQueue.clear()
+                hwLogger.logEvent(
+                    "GATT_AUTH_TIMEOUT",
+                    mapOf(
+                        "session_id" to sessionId,
+                        "cfg_epoch" to sessionCfg.configEpoch,
+                        "mac" to device.address,
+                        "timeout_ms" to timeoutMs
+                    )
+                )
+                if (isOtaSession) {
+                    cancelOtaWatchdog()
+                    isOtaUpgradeInFlight = false
+                    hwLogger.logEvent(
+                        "DEV_OTA_STATUS",
+                        mapOf(
+                            "session_id" to sessionId,
+                            "cfg_epoch" to sessionCfg.configEpoch,
+                            "state" to "timeout",
+                            "timeout_ms" to timeoutMs
+                        )
+                    )
+                }
+                gattStatusText = "GATT #$sessionId auth reply timed out after ${timeoutMs / 1000L}s"
+                callbacks.appendRawFrameLog(gattStatusText)
+                emitSessionSummary(0)
+                disconnectGatt(clearOtaFlag = true)
+                if (!callbacks.isSleepingForAbsentCompanion()) {
+                    callbacks.startBleScan()
+                }
+                callbacks.notifyListeners()
+            }
+            authReplyTimeoutRunnable = runnable
             mainHandler.postDelayed(runnable, timeoutMs)
         }
 
@@ -435,6 +518,25 @@ internal class GattSessionController(
                             if (disconnectHandled) return@post
                             disconnectHandled = true
                             cancelOtaWatchdog()
+                            cancelAuthReplyTimeout()
+                            val hasRemainingNonWaitOps = sessionOpsQueue.any { it !is QueuedGattStep.Wait }
+                            if (QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                                    servicesDiscoveredOk = servicesDiscoveredOk,
+                                    hasRemainingNonWaitOps = hasRemainingNonWaitOps,
+                                    awaitingAuthConfirmReply = awaitingAuthConfirmReply,
+                                    authRejected = authRejected,
+                                    authTimedOut = authTimedOut,
+                                    requiresSetupWrites = requiresSetupWrites,
+                                    plannedSetupWriteCount = plannedSetupWriteCount
+                                )
+                            ) {
+                                hasCompletedInitialGattDiscovery = true
+                                lastPeriodicGattPokeMs = System.currentTimeMillis()
+                            } else if (connectedOk) {
+                                lastAutoGattAttemptMs = System.currentTimeMillis()
+                            }
+                            awaitingAuthConfirmReply = false
+                            sessionOpsQueue.clear()
                             val isExplicitSession = isOtaSession || isWifiSession || pendingOneShotGattScript != null
                             if (!connectedOk && isExplicitSession && connectAttempt < maxConnectAttempts) {
                                 emitSessionSummary(status)
@@ -493,7 +595,8 @@ internal class GattSessionController(
 
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                     val summary = mutableListOf<String>()
-                    val gattOpsQueue = ArrayDeque<QueuedGattStep>()
+                    val plannedSteps = mutableListOf<QueuedGattStep>()
+                    var localPlannedWriteCount = 0
                     servicesCount = gatt.services.size
 
                     for (svc in gatt.services) {
@@ -518,12 +621,13 @@ internal class GattSessionController(
 
                     fun queueCharRead(ch: BluetoothGattCharacteristic?) {
                         if (ch == null) return
-                        gattOpsQueue.add(
+                        plannedSteps.add(
                             QueuedGattStep.Run {
                                 try {
                                     gatt.readCharacteristic(ch)
                                 } catch (_: Exception) {
                                 }
+                                false
                             }
                         )
                     }
@@ -553,6 +657,7 @@ internal class GattSessionController(
                             pendingOneShotGattScript = null
                         }
                     }
+                    isOneShotScriptSession = !isOtaSession && !isWifiSession && oneShotScript != null
 
                     fun findCustomChar(vararg prefixes: String): BluetoothGattCharacteristic? {
                         val svc = qingpingSvc ?: return null
@@ -571,7 +676,7 @@ internal class GattSessionController(
 
                     fun queueCccdEnable(ch: BluetoothGattCharacteristic?) {
                         if (ch == null) return
-                        gattOpsQueue.add(
+                        plannedSteps.add(
                             QueuedGattStep.Run {
                                 try {
                                     gatt.setCharacteristicNotification(ch, true)
@@ -581,6 +686,7 @@ internal class GattSessionController(
                                     }
                                 } catch (_: Exception) {
                                 }
+                                false
                             }
                         )
                     }
@@ -591,14 +697,21 @@ internal class GattSessionController(
                         otaChunkCount: Int = 0
                     ) {
                         if (ch == null) return
+                        localPlannedWriteCount++
                         val writeType = resolveWriteType(ch)
-                        gattOpsQueue.add(
+                        plannedSteps.add(
                             QueuedGattStep.Run {
+                                var pausedForAuth = false
                                 try {
                                     val loggedHex = if (op.redactPayload) {
                                         "<redacted>"
                                     } else {
                                         QingpingBleParser.toHexString(op.payload)
+                                    }
+                                    if (op.waitsForAuthConfirmReply) {
+                                        awaitingAuthConfirmReply = true
+                                        armAuthReplyTimeout(gatt)
+                                        pausedForAuth = true
                                     }
                                     val rc = gatt.writeCharacteristic(ch, op.payload, writeType)
                                     writesSent.add(op.summaryLabel)
@@ -623,7 +736,13 @@ internal class GattSessionController(
                                         callbacks.notifyListeners()
                                     }
                                 } catch (_: Exception) {
+                                    if (pausedForAuth) {
+                                        awaitingAuthConfirmReply = false
+                                        cancelAuthReplyTimeout()
+                                        pausedForAuth = false
+                                    }
                                 }
+                                pausedForAuth
                             }
                         )
                     }
@@ -655,8 +774,29 @@ internal class GattSessionController(
                                         }
                                         queueCharWrite(ch, op, otaChunkCount)
                                     }
+                                    QingpingGattProtocol.PlannedGattOp.CheckWifiAssocTimeout -> {
+                                        plannedSteps.add(
+                                            QueuedGattStep.Run {
+                                                if (isWifiSession && !wifiAssocResultReceived && activeGatt === gatt) {
+                                                    hwLogger.logEvent(
+                                                        "DEV_WIFI_CONFIG_STATUS",
+                                                        mapOf(
+                                                            "session_id" to sessionId,
+                                                            "cfg_epoch" to sessionCfg.configEpoch,
+                                                            "connected" to false,
+                                                            "reason" to "timeout"
+                                                        )
+                                                    )
+                                                    gattStatusText = "Wi-Fi config #$sessionId: timed out awaiting association reply"
+                                                    callbacks.appendRawFrameLog(gattStatusText)
+                                                    callbacks.notifyListeners()
+                                                }
+                                                false
+                                            }
+                                        )
+                                    }
                                     is QingpingGattProtocol.PlannedGattOp.Wait ->
-                                        gattOpsQueue.add(QueuedGattStep.Wait(op.durationMs))
+                                        plannedSteps.add(QueuedGattStep.Wait(op.durationMs))
                                 }
                             }
                         }
@@ -746,6 +886,9 @@ internal class GattSessionController(
                             callbacks.appendRawFrameLog(gattStatusText)
                             emitSessionSummary(status)
                             disconnectGatt(clearOtaFlag = true)
+                            if (!callbacks.isSleepingForAbsentCompanion()) {
+                                callbacks.startBleScan()
+                            }
                             callbacks.notifyListeners()
                         }
                     }
@@ -763,55 +906,91 @@ internal class GattSessionController(
                     if (setupError) {
                         return
                     }
-                    if (status == BluetoothGatt.GATT_SUCCESS && gatt.services.isNotEmpty()) {
-                        hasCompletedInitialGattDiscovery = true
-                        lastPeriodicGattPokeMs = System.currentTimeMillis()
-                    }
+                    val discoveredOk = status == BluetoothGatt.GATT_SUCCESS && gatt.services.isNotEmpty()
+                    val localRequiresSetupWrites = shouldAutoDisconnect &&
+                        !isOtaSession &&
+                        !isWifiSession &&
+                        !isOneShotScriptSession &&
+                        sessionCfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE
 
                     val drainRunnable = object : Runnable {
                         override fun run() {
-                            if (activeGatt !== gatt) return
-                            when (val nextStep = gattOpsQueue.pollFirst()) {
+                            if (activeGatt !== gatt || awaitingAuthConfirmReply) return
+                            when (val nextStep = sessionOpsQueue.pollFirst()) {
                                 is QueuedGattStep.Run -> {
-                                    nextStep.action.invoke()
-                                    mainHandler.postDelayed(this, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+                                    val paused = nextStep.action.invoke()
+                                    if (!paused && activeGatt === gatt && !awaitingAuthConfirmReply) {
+                                        mainHandler.postDelayed(this, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+                                    }
                                 }
                                 is QueuedGattStep.Wait -> {
                                     mainHandler.postDelayed(this, nextStep.durationMs)
                                 }
-                                null -> if (shouldAutoDisconnect) {
-                                    mainHandler.postDelayed({
-                                        if (activeGatt === gatt) {
-                                            lastPeriodicGattPokeMs = System.currentTimeMillis()
-                                            isGattProbeInFlight = false
-                                            emitSessionSummary(0)
-                                            gattStatusText = "GATT #$sessionId Keep-Alive Complete (${sessionCfg.strategy.id})"
-                                            disconnectGatt()
-                                            callbacks.notifyListeners()
-                                        }
-                                    }, 800L)
-                                } else {
-                                    lastPeriodicGattPokeMs = System.currentTimeMillis()
-                                    if (!isOtaSession) {
-                                        isGattProbeInFlight = false
-                                        gattStatusText = "GATT #$sessionId Held Open (${sessionCfg.strategy.id})"
+                                null -> {
+                                    val setupComplete = QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                                        servicesDiscoveredOk = servicesDiscoveredOk,
+                                        hasRemainingNonWaitOps = false,
+                                        awaitingAuthConfirmReply = awaitingAuthConfirmReply,
+                                        authRejected = authRejected,
+                                        authTimedOut = authTimedOut,
+                                        requiresSetupWrites = requiresSetupWrites,
+                                        plannedSetupWriteCount = plannedSetupWriteCount
+                                    )
+                                    if (setupComplete) {
+                                        hasCompletedInitialGattDiscovery = true
+                                        lastPeriodicGattPokeMs = System.currentTimeMillis()
+                                    } else {
+                                        lastAutoGattAttemptMs = System.currentTimeMillis()
                                     }
-                                    callbacks.notifyListeners()
+                                    if (shouldAutoDisconnect) {
+                                        mainHandler.postDelayed({
+                                            if (activeGatt === gatt) {
+                                                if (setupComplete) {
+                                                    lastPeriodicGattPokeMs = System.currentTimeMillis()
+                                                } else {
+                                                    lastAutoGattAttemptMs = System.currentTimeMillis()
+                                                }
+                                                isGattProbeInFlight = false
+                                                emitSessionSummary(0)
+                                                gattStatusText = "GATT #$sessionId Keep-Alive Complete (${sessionCfg.strategy.id})"
+                                                disconnectGatt()
+                                                if (!callbacks.isSleepingForAbsentCompanion()) {
+                                                    callbacks.startBleScan()
+                                                }
+                                                callbacks.notifyListeners()
+                                            }
+                                        }, 800L)
+                                    } else {
+                                        if (setupComplete) {
+                                            lastPeriodicGattPokeMs = System.currentTimeMillis()
+                                        }
+                                        if (!isOtaSession) {
+                                            isGattProbeInFlight = false
+                                            gattStatusText = "GATT #$sessionId Held Open (${sessionCfg.strategy.id})"
+                                        }
+                                        callbacks.notifyListeners()
+                                    }
                                 }
                             }
                         }
                     }
+                    activeDrainRunnable = drainRunnable
 
                     mainHandler.post {
+                        if (activeGatt !== gatt) return@post
+                        servicesDiscoveredOk = discoveredOk
+                        plannedSetupWriteCount = localPlannedWriteCount
+                        requiresSetupWrites = localRequiresSetupWrites
+                        sessionOpsQueue.addAll(plannedSteps)
                         if (!callbacks.isSleepingForAbsentCompanion()) {
                             callbacks.startBleScan()
                         }
                         gattServicesLog.clear()
                         gattServicesLog.addAll(summary)
                         gattStatusText = if (isOtaSession) {
-                            "OTA #$sessionId: queuing ${gattOpsQueue.size} ops..."
+                            "OTA #$sessionId: queuing ${sessionOpsQueue.size} ops..."
                         } else {
-                            "GATT #$sessionId (${sessionCfg.strategy.id}): running ${gattOpsQueue.size} ops..."
+                            "GATT #$sessionId (${sessionCfg.strategy.id}): running ${sessionOpsQueue.size} ops..."
                         }
                         callbacks.notifyListeners()
                         mainHandler.postDelayed(drainRunnable, 150L)
@@ -864,6 +1043,7 @@ internal class GattSessionController(
                             "raw_hex" to hex
                         )
                     )
+                    val pairAStatus = QingpingGattProtocol.parsePairAStatusNotify(charPrefix, value)
                     val wifiAssocConnected = QingpingGattProtocol.parseWifiAssocNotify(charPrefix, value)
                     val otaStatus = if (isOtaSession && charPrefix == "000e") {
                         QingpingBleParser.parsePairBOtaNotify(value)
@@ -872,7 +1052,59 @@ internal class GattSessionController(
                     }
                     mainHandler.post {
                         callbacks.appendRawFrameLog("GATT NOTIFY [${characteristic.uuid.toString().take(8)}]: $hex")
+                        if (pairAStatus != null && pairAStatus.cmd == 0x02 && activeGatt === gatt) {
+                            if (pairAStatus.isOk) {
+                                if (awaitingAuthConfirmReply) {
+                                    awaitingAuthConfirmReply = false
+                                    cancelAuthReplyTimeout()
+                                    activeDrainRunnable?.let {
+                                        mainHandler.postDelayed(it, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+                                    }
+                                }
+                            } else if (!isOneShotScriptSession) {
+                                awaitingAuthConfirmReply = false
+                                authRejected = true
+                                cancelAuthReplyTimeout()
+                                sessionOpsQueue.clear()
+                                hwLogger.logEvent(
+                                    "GATT_AUTH_REJECTED",
+                                    mapOf(
+                                        "session_id" to sessionId,
+                                        "cfg_epoch" to sessionCfg.configEpoch,
+                                        "mac" to device.address,
+                                        "cmd" to pairAStatus.cmd,
+                                        "status_code" to pairAStatus.statusCode,
+                                        "raw_hex" to hex
+                                    )
+                                )
+                                if (isOtaSession) {
+                                    cancelOtaWatchdog()
+                                    isOtaUpgradeInFlight = false
+                                    hwLogger.logEvent(
+                                        "DEV_OTA_STATUS",
+                                        mapOf(
+                                            "session_id" to sessionId,
+                                            "cfg_epoch" to sessionCfg.configEpoch,
+                                            "state" to "rejected",
+                                            "raw_val" to pairAStatus.statusCode,
+                                            "raw_hex" to hex,
+                                            "error_detail" to QingpingBleParser.describePairBOtaRejectCode(pairAStatus.statusCode)
+                                        )
+                                    )
+                                }
+                                gattStatusText = "GATT #$sessionId auth rejected ($hex)"
+                                callbacks.appendRawFrameLog(gattStatusText)
+                                emitSessionSummary(0)
+                                disconnectGatt(clearOtaFlag = true)
+                                if (!callbacks.isSleepingForAbsentCompanion()) {
+                                    callbacks.startBleScan()
+                                }
+                                callbacks.notifyListeners()
+                                return@post
+                            }
+                        }
                         if (wifiAssocConnected != null && activeGatt === gatt) {
+                            wifiAssocResultReceived = true
                             hwLogger.logEvent(
                                 "DEV_WIFI_CONFIG_STATUS",
                                 mapOf(
@@ -916,6 +1148,9 @@ internal class GattSessionController(
                                     gattStatusText = "OTA #$sessionId rejected: $rejectDetail"
                                     emitSessionSummary(0)
                                     disconnectGatt(clearOtaFlag = true)
+                                    if (!callbacks.isSleepingForAbsentCompanion()) {
+                                        callbacks.startBleScan()
+                                    }
                                 }
                                 "complete" -> {
                                     cancelOtaWatchdog()
@@ -946,7 +1181,7 @@ internal class GattSessionController(
     }
 
     private sealed class QueuedGattStep {
-        data class Run(val action: () -> Unit) : QueuedGattStep()
+        data class Run(val action: () -> Boolean) : QueuedGattStep()
         data class Wait(val durationMs: Long) : QueuedGattStep()
     }
 }
