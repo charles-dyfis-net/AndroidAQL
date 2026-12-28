@@ -93,6 +93,7 @@ class GattSessionStateMachineTest {
 
         fun pumpOpsUntilPausedOrDone(
             autoAckAuth: Boolean = true,
+            autoAckPairB: Boolean = autoAckAuth,
             maxSteps: Int = 50
         ) {
             repeat(maxSteps) {
@@ -102,6 +103,18 @@ class GattSessionStateMachineTest {
                             currentSessionId,
                             currentSessionMac,
                             PAIR_A_NOTIFY_UUID,
+                            byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x00, 0x00),
+                            ctx.isSleepingForAbsentCompanion,
+                            nowMs
+                        )
+                    )
+                }
+                if (sm.phase == Phase.AWAITING_REPLY && autoAckPairB) {
+                    record(
+                        sm.onCharNotify(
+                            currentSessionId,
+                            currentSessionMac,
+                            PAIR_B_NOTIFY_UUID,
                             byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x00, 0x00),
                             ctx.isSleepingForAbsentCompanion,
                             nowMs
@@ -710,6 +723,74 @@ class GattSessionStateMachineTest {
         assertFalse(rendered.contains("TopSecretPw!"))
         assertTrue(rendered.contains("<redacted>"))
         assertTrue(rendered.contains("HomeNet"))
+    }
+
+    @Test
+    fun linkLostAfterB0108DuringAutoSetupDoesNotLatchDiscoveryAndRetriesAfterCooldown() {
+        val h = Harness(
+            ctx = MonitorContext(
+                devConfig = AqlCollectorService.DevKeepAliveConfig(
+                    configEpoch = 10,
+                    strategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
+                    intervalSec = 210,
+                    retryCooldownSec = 5
+                ),
+                isProvisionedNormalMode = false,
+                isBtHomeV2 = false,
+                lastSampledFrameTimestampMs = 1_000_000L,
+                isSleepingForAbsentCompanion = false
+            ),
+            savedToken = null
+        )
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        val sid = h.connectAndDiscover()
+        // ACK Pair A 11 02, do NOT ACK Pair B b_mqtt (link died after b:0108).
+        h.pumpOpsUntilPausedOrDone(autoAckAuth = true, autoAckPairB = false)
+        assertEquals(Phase.AWAITING_REPLY, h.sm.phase)
+        assertTrue(h.writes.any { it.op.stepLabel.startsWith("auto_offline_b_mqtt") })
+
+        // Link drops with status 147 before any 04 FF 02 00 00 ACK on Pair B.
+        h.nowMs += 1_500L
+        h.record(h.sm.onDisconnected(sid, MAC, h.currentSessionCfgEpoch, 147, false, h.nowMs))
+        assertEquals(Phase.IDLE, h.sm.phase)
+        assertTrue(h.sm.needsActiveUnprovisionedGattDiscovery(h.ctx))
+
+        // After retryCooldownSec (5 s), NOT 210 s, auto-setup tries again!
+        h.nowMs += 6_000L
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        assertEquals(Phase.CONNECTING, h.sm.phase)
+    }
+
+    @Test
+    fun autoSetupPairBMqttReplyTimeoutDoesNotLatchDiscoveryAndRetriesAfterCooldown() {
+        val h = Harness(
+            ctx = MonitorContext(
+                devConfig = AqlCollectorService.DevKeepAliveConfig(
+                    configEpoch = 11,
+                    strategy = AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP,
+                    intervalSec = 210,
+                    retryCooldownSec = 5
+                ),
+                isProvisionedNormalMode = false,
+                isBtHomeV2 = false,
+                lastSampledFrameTimestampMs = 1_000_000L,
+                isSleepingForAbsentCompanion = false
+            ),
+            savedToken = null
+        )
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        h.connectAndDiscover()
+        h.pumpOpsUntilPausedOrDone(autoAckAuth = true, autoAckPairB = false)
+        assertEquals(Phase.AWAITING_REPLY, h.sm.phase)
+
+        val effects = h.fireTimer(TimerKind.REPLY_TIMEOUT)
+        assertEquals(Phase.IDLE, h.sm.phase)
+        assertTrue(effects.any { it is Effect.StartBleScan })
+        assertTrue(h.sm.needsActiveUnprovisionedGattDiscovery(h.ctx))
+
+        h.nowMs += 6_000L
+        h.record(h.sm.onFdcdUnprovisionedHeard(MAC, h.nowMs, h.ctx, h.nowMs))
+        assertEquals(Phase.CONNECTING, h.sm.phase)
     }
 
     companion object {

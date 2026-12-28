@@ -204,7 +204,13 @@ class ServiceBackendHelpersTest {
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_0509" })
         assertTrue(offlineWrites.any { it.stepLabel == "auto_offline_b_0108" })
-        assertTrue(offlineWrites.any { it.stepLabel.startsWith("auto_offline_b_mqtt_c") })
+        val offlineMqttWrites = offlineWrites.filter { it.stepLabel.startsWith("auto_offline_b_mqtt_c") }
+        assertTrue(offlineMqttWrites.isNotEmpty())
+        assertTrue(
+            offlineMqttWrites.last().expectedReply ==
+                QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck(cmd = 0x02, marksSetupAck = true)
+        )
+        assertTrue(offlineMqttWrites.dropLast(1).all { it.expectedReply == null })
         assertEquals(
             listOf(12L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS),
             autoOfflineOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.Wait>().map { it.durationMs }
@@ -559,6 +565,15 @@ class ServiceBackendHelpersTest {
         assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01)))
         assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x03, 0xFF.toByte(), 0x02, 0x00, 0x00)))
         assertNull(QingpingGattProtocol.parsePairAStatusNotify("0002", byteArrayOf(0x04, 0x01, 0x02, 0x00, 0x00)))
+
+        val pairBOk = QingpingGattProtocol.parsePairBStatusNotify("000e", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x00, 0x00))
+        assertNotNull(pairBOk)
+        assertEquals(0x02, pairBOk!!.cmd)
+        assertTrue(pairBOk.isOk)
+        val pairBAltOk = QingpingGattProtocol.parsePairBStatusNotify("0010", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x01, 0x00))
+        assertNotNull(pairBAltOk)
+        assertFalse(pairBAltOk!!.isOk)
+        assertNull(QingpingGattProtocol.parsePairBStatusNotify("0002", byteArrayOf(0x04, 0xFF.toByte(), 0x02, 0x00, 0x00)))
     }
 
     @Test
@@ -648,6 +663,32 @@ class ServiceBackendHelpersTest {
                 authTimedOut = false,
                 requiresSetupWrites = false,
                 plannedSetupWriteCount = 0
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false,
+                requiresSetupWrites = true,
+                plannedSetupWriteCount = 4,
+                requiresSetupAck = true,
+                setupAckReceived = false
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
+                servicesDiscoveredOk = true,
+                hasRemainingNonWaitOps = false,
+                awaitingAuthConfirmReply = false,
+                authRejected = false,
+                authTimedOut = false,
+                requiresSetupWrites = true,
+                plannedSetupWriteCount = 4,
+                requiresSetupAck = true,
+                setupAckReceived = true
             )
         )
     }

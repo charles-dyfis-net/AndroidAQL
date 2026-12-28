@@ -11,6 +11,7 @@ internal object QingpingGattProtocol {
 
     const val GATT_OP_STEP_DELAY_MS = 320L
     const val AUTH_CONFIRM_REPLY_TIMEOUT_MS = 10_000L
+    const val PAIR_B_ACK_REPLY_TIMEOUT_MS = 4_000L
     const val DEFAULT_MAX_CONNECT_ATTEMPTS = 8
     const val EXPLICIT_RETRY_DELAY_MS = 2_000L
     const val EXPLICIT_PREEMPT_SETTLE_DELAY_MS = 1_000L
@@ -23,6 +24,27 @@ internal object QingpingGattProtocol {
         val statusCode: Int
     ) {
         val isOk: Boolean get() = statusCode == 0
+    }
+
+    data class PairBStatusNotify(
+        val cmd: Int,
+        val statusCode: Int
+    ) {
+        val isOk: Boolean get() = statusCode == 0
+    }
+
+    sealed class ExpectedWriteReply {
+        abstract val timeoutMs: Long
+
+        data class PairAAuthConfirm(
+            override val timeoutMs: Long = AUTH_CONFIRM_REPLY_TIMEOUT_MS
+        ) : ExpectedWriteReply()
+
+        data class PairBStatusAck(
+            val cmd: Int,
+            override val timeoutMs: Long = PAIR_B_ACK_REPLY_TIMEOUT_MS,
+            val marksSetupAck: Boolean = false
+        ) : ExpectedWriteReply()
     }
 
     enum class CharPair {
@@ -42,9 +64,12 @@ internal object QingpingGattProtocol {
             val redactPayload: Boolean = false,
             val marksWindowReset1101: Boolean = false,
             val armsOtaWatchdogOnComplete: Boolean = false,
-            val waitsForAuthConfirmReply: Boolean = false,
+            val expectedReply: ExpectedWriteReply? = null,
             val marksTerminalExplicitWrite: Boolean = false
-        ) : PlannedGattOp()
+        ) : PlannedGattOp() {
+            val waitsForAuthConfirmReply: Boolean
+                get() = expectedReply is ExpectedWriteReply.PairAAuthConfirm
+        }
         object CheckWifiAssocTimeout : PlannedGattOp()
         data class Wait(val durationMs: Long) : PlannedGattOp()
     }
@@ -104,6 +129,14 @@ internal object QingpingGattProtocol {
         return PairAStatusNotify(cmd = cmd, statusCode = statusCode)
     }
 
+    fun parsePairBStatusNotify(charPrefix: String, value: ByteArray): PairBStatusNotify? {
+        if ((charPrefix != "000e" && charPrefix != "0010") || value.size < 5) return null
+        if ((value[0].toInt() and 0xFF) != 0x04 || (value[1].toInt() and 0xFF) != 0xFF) return null
+        val cmd = value[2].toInt() and 0xFF
+        val statusCode = (value[3].toInt() and 0xFF) or ((value[4].toInt() and 0xFF) shl 8)
+        return PairBStatusNotify(cmd = cmd, statusCode = statusCode)
+    }
+
     fun shouldRetryExplicitSessionDisconnect(
         connectedOk: Boolean,
         isOtaSession: Boolean,
@@ -150,13 +183,16 @@ internal object QingpingGattProtocol {
         authRejected: Boolean,
         authTimedOut: Boolean,
         requiresSetupWrites: Boolean = false,
-        plannedSetupWriteCount: Int = 0
+        plannedSetupWriteCount: Int = 0,
+        requiresSetupAck: Boolean = false,
+        setupAckReceived: Boolean = false
     ): Boolean = servicesDiscoveredOk &&
         !hasRemainingNonWaitOps &&
         !awaitingAuthConfirmReply &&
         !authRejected &&
         !authTimedOut &&
-        (!requiresSetupWrites || plannedSetupWriteCount > 0)
+        (!requiresSetupWrites || plannedSetupWriteCount > 0) &&
+        (!requiresSetupAck || setupAckReceived)
 
     fun parseWifiAssocNotify(charPrefix: String, value: ByteArray): Boolean? {
         if (charPrefix == "000e" &&
@@ -233,7 +269,7 @@ internal object QingpingGattProtocol {
                     stepLabel = "ota_a_1102",
                     summaryLabel = "a:1102",
                     redactPayload = true,
-                    waitsForAuthConfirmReply = true
+                    expectedReply = ExpectedWriteReply.PairAAuthConfirm()
                 )
             )
         }
@@ -306,7 +342,7 @@ internal object QingpingGattProtocol {
                 stepLabel = "wifi_a_1102",
                 summaryLabel = "a:1102",
                 redactPayload = true,
-                waitsForAuthConfirmReply = true
+                expectedReply = ExpectedWriteReply.PairAAuthConfirm()
             )
         )
         ops.add(
@@ -366,7 +402,8 @@ internal object QingpingGattProtocol {
             ops = ops,
             chunks = mqttChunks,
             stepPrefix = "wifi_b_mqtt",
-            summaryPrefix = "b_mqtt"
+            summaryPrefix = "b_mqtt",
+            expectedReplyOnLast = ExpectedWriteReply.PairBStatusAck(cmd = 0x02, marksSetupAck = true)
         )
         ops.add(PlannedGattOp.Wait(12 * GATT_OP_STEP_DELAY_MS))
         return ops
@@ -541,7 +578,7 @@ internal object QingpingGattProtocol {
                 stepLabel = "auto_offline_1102",
                 summaryLabel = "1102",
                 redactPayload = true,
-                waitsForAuthConfirmReply = true
+                expectedReply = ExpectedWriteReply.PairAAuthConfirm()
             )
         )
         val syncPayload = buildEpochTimeSyncCmd(epochSec)
@@ -565,7 +602,13 @@ internal object QingpingGattProtocol {
             val mqttChunks = QingpingBleParser.encodePairBMqttServerChunks(
                 QingpingBleParser.QINGPING_OFFLINE_PROVISION_MQTT_SPEC
             )
-            appendPairBChunks(ops, mqttChunks, "auto_offline_b_mqtt", "b_mqtt")
+            appendPairBChunks(
+                ops = ops,
+                chunks = mqttChunks,
+                stepPrefix = "auto_offline_b_mqtt",
+                summaryPrefix = "b_mqtt",
+                expectedReplyOnLast = ExpectedWriteReply.PairBStatusAck(cmd = 0x02, marksSetupAck = true)
+            )
             // Wait ~3.8s (+800ms drain tail = ~4.6s) for 04 FF 02 00 00 ACK & 0x8A->0x88 transition
             ops.add(PlannedGattOp.Wait(12 * GATT_OP_STEP_DELAY_MS))
         }
@@ -613,7 +656,7 @@ internal object QingpingGattProtocol {
                     stepLabel = "auth_confirm_1102",
                     summaryLabel = "1102",
                     redactPayload = true,
-                    waitsForAuthConfirmReply = true
+                    expectedReply = ExpectedWriteReply.PairAAuthConfirm()
                 )
             )
         }
@@ -638,7 +681,8 @@ internal object QingpingGattProtocol {
         summaryPrefix: String,
         redactPayload: Boolean = false,
         armOtaWatchdogOnLast: Boolean = false,
-        marksTerminalExplicitWrite: Boolean = false
+        marksTerminalExplicitWrite: Boolean = false,
+        expectedReplyOnLast: ExpectedWriteReply? = null
     ) {
         chunks.forEachIndexed { idx, chunk ->
             val isLast = idx == chunks.lastIndex
@@ -655,6 +699,7 @@ internal object QingpingGattProtocol {
                     summaryLabel = chunkSummary,
                     redactPayload = redactPayload,
                     armsOtaWatchdogOnComplete = armOtaWatchdogOnLast && isLast,
+                    expectedReply = if (isLast) expectedReplyOnLast else null,
                     marksTerminalExplicitWrite = marksTerminalExplicitWrite
                 )
             )

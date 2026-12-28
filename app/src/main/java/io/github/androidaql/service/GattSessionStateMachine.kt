@@ -23,6 +23,7 @@ internal class GattSessionStateMachine(
         DISCOVERING,
         RUNNING_OPS,
         AWAITING_AUTH_CONFIRM,
+        AWAITING_REPLY,
         AWAITING_OTA_REPLIES,
         POST_OPS_DISCONNECT_DELAY,
         POST_OTA_COMPLETE_DELAY,
@@ -35,6 +36,7 @@ internal class GattSessionStateMachine(
         DISCOVER_TIMEOUT,
         OP_STEP,
         AUTH_TIMEOUT,
+        REPLY_TIMEOUT,
         OTA_WATCHDOG,
         POST_OPS_CLOSE,
         OTA_COMPLETE_CLOSE,
@@ -139,6 +141,9 @@ internal class GattSessionStateMachine(
         var servicesDiscoveredOk: Boolean = false
         var plannedSetupWriteCount: Int = 0
         var requiresSetupWrites: Boolean = false
+        var requiresSetupAck: Boolean = false
+        var setupAckReceived: Boolean = false
+        var pendingExpectedReply: QingpingGattProtocol.ExpectedWriteReply? = null
         var hasFirmwareRevisionRead: Boolean = false
         var otaChunkCount: Int = 0
         var awaitingAuthConfirmReply: Boolean = false
@@ -562,16 +567,19 @@ internal class GattSessionStateMachine(
         effects.add(Effect.CancelTimer(TimerKind.DISCOVER_TIMEOUT))
         effects.add(Effect.CancelTimer(TimerKind.OTA_WATCHDOG))
         effects.add(Effect.CancelTimer(TimerKind.AUTH_TIMEOUT))
+        effects.add(Effect.CancelTimer(TimerKind.REPLY_TIMEOUT))
 
         val hasRemainingNonWaitOps = session.opsQueue.any { it !is QueuedOp.Wait }
         if (QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                 servicesDiscoveredOk = session.servicesDiscoveredOk,
                 hasRemainingNonWaitOps = hasRemainingNonWaitOps,
-                awaitingAuthConfirmReply = session.awaitingAuthConfirmReply,
+                awaitingAuthConfirmReply = session.awaitingAuthConfirmReply || session.pendingExpectedReply != null,
                 authRejected = session.authRejected,
                 authTimedOut = session.authTimedOut,
                 requiresSetupWrites = session.requiresSetupWrites,
-                plannedSetupWriteCount = session.plannedSetupWriteCount
+                plannedSetupWriteCount = session.plannedSetupWriteCount,
+                requiresSetupAck = session.requiresSetupAck,
+                setupAckReceived = session.setupAckReceived
             )
         ) {
             hasCompletedInitialGattDiscovery = true
@@ -580,6 +588,7 @@ internal class GattSessionStateMachine(
             lastAutoGattAttemptMs = nowMs
         }
         session.awaitingAuthConfirmReply = false
+        session.pendingExpectedReply = null
         session.pendingPairingAuthToken = null
         session.opsQueue.clear()
 
@@ -693,6 +702,9 @@ internal class GattSessionStateMachine(
                     is QingpingGattProtocol.PlannedGattOp.WriteChar -> {
                         if (hasWriteCharForPair(caps, op.pair)) {
                             localPlannedWriteCount++
+                            if ((op.expectedReply as? QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck)?.marksSetupAck == true) {
+                                session.requiresSetupAck = true
+                            }
                             plannedOps.add(QueuedOp.WriteChar(op))
                         }
                     }
@@ -988,13 +1000,26 @@ internal class GattSessionStateMachine(
     fun onCharWriteFailed(sessionId: Int): List<Effect> {
         val session = activeSession ?: return emptyList()
         if (session.sessionId != sessionId || session.disconnectHandled) return emptyList()
-        if (phase != Phase.AWAITING_AUTH_CONFIRM && !session.awaitingAuthConfirmReply) return emptyList()
-        session.awaitingAuthConfirmReply = false
-        phase = Phase.RUNNING_OPS
-        return listOf(
-            Effect.CancelTimer(TimerKind.AUTH_TIMEOUT),
-            Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
-        )
+        return when {
+            phase == Phase.AWAITING_AUTH_CONFIRM || session.awaitingAuthConfirmReply -> {
+                session.awaitingAuthConfirmReply = false
+                session.pendingExpectedReply = null
+                phase = Phase.RUNNING_OPS
+                listOf(
+                    Effect.CancelTimer(TimerKind.AUTH_TIMEOUT),
+                    Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+                )
+            }
+            phase == Phase.AWAITING_REPLY || session.pendingExpectedReply is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> {
+                session.pendingExpectedReply = null
+                phase = Phase.RUNNING_OPS
+                listOf(
+                    Effect.CancelTimer(TimerKind.REPLY_TIMEOUT),
+                    Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS)
+                )
+            }
+            else -> emptyList()
+        }
     }
 
     fun onCharNotify(
@@ -1050,6 +1075,7 @@ internal class GattSessionStateMachine(
             if (pairAStatus.isOk) {
                 if (session.awaitingAuthConfirmReply) {
                     session.awaitingAuthConfirmReply = false
+                    session.pendingExpectedReply = null
                     phase = Phase.RUNNING_OPS
                     effects.add(Effect.CancelTimer(TimerKind.AUTH_TIMEOUT))
                     effects.add(
@@ -1062,6 +1088,7 @@ internal class GattSessionStateMachine(
                 }
             } else if (!session.kind.isOneShotScript) {
                 session.awaitingAuthConfirmReply = false
+                session.pendingExpectedReply = null
                 session.authRejected = true
                 session.pendingPairingAuthToken = null
                 session.opsQueue.clear()
@@ -1123,6 +1150,28 @@ internal class GattSessionStateMachine(
                     )
                 )
                 return effects
+            }
+        }
+
+        val pairBStatus = QingpingGattProtocol.parsePairBStatusNotify(charPrefix, value)
+        if (pairBStatus != null) {
+            val expectedB = session.pendingExpectedReply as? QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck
+            if (expectedB != null && expectedB.cmd == pairBStatus.cmd) {
+                if (pairBStatus.isOk && expectedB.marksSetupAck) {
+                    session.setupAckReceived = true
+                }
+                session.pendingExpectedReply = null
+                phase = Phase.RUNNING_OPS
+                effects.add(Effect.CancelTimer(TimerKind.REPLY_TIMEOUT))
+                effects.add(
+                    Effect.ScheduleTimer(
+                        TimerKind.OP_STEP,
+                        session.sessionId,
+                        QingpingGattProtocol.GATT_OP_STEP_DELAY_MS
+                    )
+                )
+            } else if (session.requiresSetupAck && pairBStatus.cmd == 0x02 && pairBStatus.isOk) {
+                session.setupAckReceived = true
             }
         }
 
@@ -1238,6 +1287,7 @@ internal class GattSessionStateMachine(
             TimerKind.DISCOVER_TIMEOUT -> handleConnectOrDiscoverTimeout(session, isDiscoverTimeout = true, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.OP_STEP -> handleOpStep(session, nowMs)
             TimerKind.AUTH_TIMEOUT -> handleAuthTimeout(session, ctx.isSleepingForAbsentCompanion, nowMs)
+            TimerKind.REPLY_TIMEOUT -> handleReplyTimeout(session, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.OTA_WATCHDOG -> handleOtaWatchdog(session, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.POST_OPS_CLOSE -> handlePostOpsClose(session, ctx.isSleepingForAbsentCompanion, nowMs)
             TimerKind.OTA_COMPLETE_CLOSE -> handleOtaCompleteClose(session, nowMs)
@@ -1346,7 +1396,9 @@ internal class GattSessionStateMachine(
     }
 
     private fun handleOpStep(session: ActiveSession, nowMs: Long): List<Effect> {
-        if (session.awaitingAuthConfirmReply || phase != Phase.RUNNING_OPS) return emptyList()
+        if (session.awaitingAuthConfirmReply || session.pendingExpectedReply != null || phase != Phase.RUNNING_OPS) {
+            return emptyList()
+        }
         val effects = mutableListOf<Effect>()
         when (val nextOp = session.opsQueue.pollFirst()) {
             is QueuedOp.ReadInitialNonCustomChar -> {
@@ -1370,16 +1422,20 @@ internal class GattSessionStateMachine(
                 if (op.marksWindowReset1101) {
                     lastWindowReset1101Ms = nowMs
                 }
-                if (op.waitsForAuthConfirmReply) {
-                    session.awaitingAuthConfirmReply = true
-                    phase = Phase.AWAITING_AUTH_CONFIRM
-                    effects.add(
-                        Effect.ScheduleTimer(
-                            TimerKind.AUTH_TIMEOUT,
-                            session.sessionId,
-                            QingpingGattProtocol.AUTH_CONFIRM_REPLY_TIMEOUT_MS
-                        )
-                    )
+                val expected = op.expectedReply
+                when (expected) {
+                    is QingpingGattProtocol.ExpectedWriteReply.PairAAuthConfirm -> {
+                        session.awaitingAuthConfirmReply = true
+                        session.pendingExpectedReply = expected
+                        phase = Phase.AWAITING_AUTH_CONFIRM
+                        effects.add(Effect.ScheduleTimer(TimerKind.AUTH_TIMEOUT, session.sessionId, expected.timeoutMs))
+                    }
+                    is QingpingGattProtocol.ExpectedWriteReply.PairBStatusAck -> {
+                        session.pendingExpectedReply = expected
+                        phase = Phase.AWAITING_REPLY
+                        effects.add(Effect.ScheduleTimer(TimerKind.REPLY_TIMEOUT, session.sessionId, expected.timeoutMs))
+                    }
+                    null -> Unit
                 }
                 effects.add(Effect.WriteChar(session.sessionId, session.mac, op))
                 if (op.armsOtaWatchdogOnComplete) {
@@ -1389,7 +1445,7 @@ internal class GattSessionStateMachine(
                     effects.add(Effect.ScheduleTimer(TimerKind.OTA_WATCHDOG, session.sessionId, OTA_WATCHDOG_TIMEOUT_MS))
                     effects.add(Effect.NotifyListeners)
                 }
-                if (!op.waitsForAuthConfirmReply) {
+                if (expected == null) {
                     effects.add(Effect.ScheduleTimer(TimerKind.OP_STEP, session.sessionId, QingpingGattProtocol.GATT_OP_STEP_DELAY_MS))
                 }
             }
@@ -1421,11 +1477,13 @@ internal class GattSessionStateMachine(
                 val setupComplete = QingpingGattProtocol.shouldMarkSetupDiscoveryComplete(
                     servicesDiscoveredOk = session.servicesDiscoveredOk,
                     hasRemainingNonWaitOps = false,
-                    awaitingAuthConfirmReply = session.awaitingAuthConfirmReply,
+                    awaitingAuthConfirmReply = session.awaitingAuthConfirmReply || session.pendingExpectedReply != null,
                     authRejected = session.authRejected,
                     authTimedOut = session.authTimedOut,
                     requiresSetupWrites = session.requiresSetupWrites,
-                    plannedSetupWriteCount = session.plannedSetupWriteCount
+                    plannedSetupWriteCount = session.plannedSetupWriteCount,
+                    requiresSetupAck = session.requiresSetupAck,
+                    setupAckReceived = session.setupAckReceived
                 )
                 session.setupCompleteOnFinish = setupComplete
                 if (setupComplete) {
@@ -1458,6 +1516,7 @@ internal class GattSessionStateMachine(
     ): List<Effect> {
         if (!session.awaitingAuthConfirmReply) return emptyList()
         session.awaitingAuthConfirmReply = false
+        session.pendingExpectedReply = null
         session.authTimedOut = true
         session.pendingPairingAuthToken = null
         session.opsQueue.clear()
@@ -1510,6 +1569,32 @@ internal class GattSessionStateMachine(
                 disconnectFirst = true,
                 resumeScan = !isSleepingForAbsentCompanion,
                 statusText = "GATT #${session.sessionId} auth reply timed out after ${timeoutMs / 1000L}s",
+                appendRawLog = true,
+                nowMs = nowMs
+            )
+        )
+        return effects
+    }
+
+    private fun handleReplyTimeout(
+        session: ActiveSession,
+        isSleepingForAbsentCompanion: Boolean,
+        nowMs: Long
+    ): List<Effect> {
+        if (phase != Phase.AWAITING_REPLY) return emptyList()
+        session.pendingExpectedReply = null
+        session.opsQueue.clear()
+        lastAutoGattAttemptMs = nowMs
+        val effects = mutableListOf<Effect>()
+        appendTerminalStatusEventsForDisconnect(effects, session, GATT_TIMEOUT_STATUS)
+        effects.addAll(
+            finishSession(
+                session = session,
+                summaryStatus = GATT_TIMEOUT_STATUS,
+                clearOtaFlag = session.kind.isOta,
+                disconnectFirst = true,
+                resumeScan = !isSleepingForAbsentCompanion,
+                statusText = "GATT #${session.sessionId} timed out awaiting Pair B ACK",
                 appendRawLog = true,
                 nowMs = nowMs
             )
