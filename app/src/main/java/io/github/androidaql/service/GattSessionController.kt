@@ -16,6 +16,7 @@ import io.github.androidaql.util.HardwareDiagnosticLogger
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages CGDN1 Bluetooth GATT connections, service discovery, keep-alive pokes, Wi-Fi provisioning,
@@ -58,6 +59,7 @@ internal class GattSessionController(
 
     private var otaInactivityTimeoutRunnable: Runnable? = null
     private var authReplyTimeoutRunnable: Runnable? = null
+    private var pendingReconnectRunnable: Runnable? = null
 
     var gattStatusText: String = "Disconnected (Passive Mode)"
         private set
@@ -89,7 +91,7 @@ internal class GattSessionController(
     }
 
     fun hasActiveGattSession(): Boolean =
-        isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null
+        isOtaUpgradeInFlight || isGattProbeInFlight || activeGatt != null || pendingReconnectRunnable != null
 
     fun hasActiveGattOrPendingOps(): Boolean =
         hasActiveGattSession() ||
@@ -173,6 +175,7 @@ internal class GattSessionController(
             callbacks.getLastSampledFrame()?.isProvisionedNormalMode != true &&
             (!hasCompletedInitialGattDiscovery || periodicDue) &&
             activeGatt == null &&
+            pendingReconnectRunnable == null &&
             (nowMs - lastAutoGattAttemptMs) >= retryMs
         ) {
             lastAutoGattAttemptMs = nowMs
@@ -190,6 +193,7 @@ internal class GattSessionController(
             cfg.strategy != AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE &&
             !hasCompletedInitialGattDiscovery &&
             activeGatt == null &&
+            pendingReconnectRunnable == null &&
             gattTarget != null &&
             (nowMs - lastAutoGattAttemptMs) >= retryMs
         ) {
@@ -229,6 +233,16 @@ internal class GattSessionController(
                 callbacks.hwLogger.logEvent(
                     "DEV_OTA_REFUSED",
                     mapOf("cfg_epoch" to cfg.configEpoch, "reason" to "no_ble_device_seen")
+                )
+            } else if (reason == "adb_wifi_config") {
+                pendingWifiCredentials = null
+                callbacks.hwLogger.logEvent(
+                    "DEV_WIFI_CONFIG_STATUS",
+                    mapOf(
+                        "cfg_epoch" to cfg.configEpoch,
+                        "connected" to false,
+                        "reason" to "no_ble_device_seen"
+                    )
                 )
             }
             gattStatusText = "No CGDN1 BLE device seen yet to poke GATT"
@@ -286,7 +300,7 @@ internal class GattSessionController(
                 strategy = cfg.strategy,
                 isPassiveBroadcastActive = isPassiveBroadcastActive,
                 hasDevice = dev != null,
-                hasActiveGatt = activeGatt != null,
+                hasActiveGatt = activeGatt != null || pendingReconnectRunnable != null,
                 lastHeardMs = lastHeardMs,
                 lastPeriodicPokeMs = lastPeriodicGattPokeMs,
                 lastAutoAttemptMs = lastAutoGattAttemptMs,
@@ -310,6 +324,25 @@ internal class GattSessionController(
         authReplyTimeoutRunnable = null
     }
 
+    private fun cancelPendingReconnect() {
+        pendingReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReconnectRunnable = null
+    }
+
+    private fun scheduleReconnect(delayMs: Long, action: () -> Unit) {
+        cancelPendingReconnect()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (pendingReconnectRunnable === this) {
+                    pendingReconnectRunnable = null
+                }
+                action()
+            }
+        }
+        pendingReconnectRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     fun resetSessionState() {
         pendingOneShotGattScript = null
         pendingWifiCredentials = null
@@ -328,6 +361,7 @@ internal class GattSessionController(
     fun disconnectGatt(clearOtaFlag: Boolean = true) {
         cancelOtaWatchdog()
         cancelAuthReplyTimeout()
+        cancelPendingReconnect()
         if (clearOtaFlag) {
             isOtaUpgradeInFlight = false
         }
@@ -346,7 +380,7 @@ internal class GattSessionController(
         device: BluetoothDevice,
         disconnectAfterDiscovery: Boolean,
         connectAttempt: Int = 1,
-        maxConnectAttempts: Int = 5,
+        maxConnectAttempts: Int = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
         explicitOtaUrl: String? = null,
         explicitWifiCreds: Pair<String, String>? = null
     ) {
@@ -359,11 +393,29 @@ internal class GattSessionController(
             pendingWifiCredentials.also { pendingWifiCredentials = null }
         }
         val isWifiSession = sessionWifiCreds != null
+        val hadActiveGatt = activeGatt != null
+        val isExplicitSession = isOtaSession || isWifiSession || pendingOneShotGattScript != null
         disconnectGatt(clearOtaFlag = !isOtaSession)
-        callbacks.stopBleScan()
         if (isOtaSession) {
             isOtaUpgradeInFlight = true
         }
+        if (hadActiveGatt && isExplicitSession) {
+            gattStatusText = "Closing previous GATT session before explicit command; connecting in ${QingpingGattProtocol.EXPLICIT_PREEMPT_SETTLE_DELAY_MS}ms..."
+            callbacks.appendRawFrameLog(gattStatusText)
+            callbacks.notifyListeners()
+            scheduleReconnect(QingpingGattProtocol.EXPLICIT_PREEMPT_SETTLE_DELAY_MS) {
+                connectGattInternal(
+                    device = device,
+                    disconnectAfterDiscovery = disconnectAfterDiscovery,
+                    connectAttempt = connectAttempt,
+                    maxConnectAttempts = maxConnectAttempts,
+                    explicitOtaUrl = sessionOtaUrl,
+                    explicitWifiCreds = sessionWifiCreds
+                )
+            }
+            return
+        }
+        callbacks.stopBleScan()
         val shouldAutoDisconnect = disconnectAfterDiscovery && !isOtaSession
         val sessionId = ++gattSessionSeq
         val sessionStartMs = System.currentTimeMillis()
@@ -381,6 +433,9 @@ internal class GattSessionController(
         var awaitingAuthConfirmReply = false
         var authRejected = false
         var authTimedOut = false
+        val sessionSetupError = AtomicBoolean(false)
+        var hasWrittenTerminalCommand = false
+        val wifiTerminalStatusLogged = AtomicBoolean(false)
         var pendingPairingAuthToken: ByteArray? = null
         var wifiAssocResultReceived = false
         var activeDrainRunnable: Runnable? = null
@@ -471,6 +526,7 @@ internal class GattSessionController(
                     )
                 }
                 if (isWifiSession) {
+                    wifiTerminalStatusLogged.set(true)
                     hwLogger.logEvent(
                         "DEV_WIFI_CONFIG_STATUS",
                         mapOf(
@@ -551,8 +607,19 @@ internal class GattSessionController(
                             awaitingAuthConfirmReply = false
                             pendingPairingAuthToken = null
                             sessionOpsQueue.clear()
-                            val isExplicitSession = isOtaSession || isWifiSession || pendingOneShotGattScript != null
-                            if (!connectedOk && isExplicitSession && connectAttempt < maxConnectAttempts) {
+                            if (QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                                    connectedOk = connectedOk,
+                                    isOtaSession = isOtaSession,
+                                    isWifiSession = isWifiSession,
+                                    hasPendingOneShotScript = pendingOneShotGattScript != null,
+                                    hasWrittenTerminalCommand = hasWrittenTerminalCommand,
+                                    authRejected = authRejected,
+                                    authTimedOut = authTimedOut,
+                                    setupError = sessionSetupError.get(),
+                                    connectAttempt = connectAttempt,
+                                    maxConnectAttempts = maxConnectAttempts
+                                )
+                            ) {
                                 emitSessionSummary(status)
                                 isGattProbeInFlight = false
                                 if (activeGatt === gatt) {
@@ -561,10 +628,14 @@ internal class GattSessionController(
                                 } else {
                                     gatt.close()
                                 }
-                                gattStatusText = "BLE connect status=$status (attempt $connectAttempt/$maxConnectAttempts); retrying in 1.5s..."
+                                gattStatusText = if (connectedOk) {
+                                    "BLE link dropped before explicit command (status=$status, attempt $connectAttempt/$maxConnectAttempts); retrying in ${QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS / 1000.0}s..."
+                                } else {
+                                    "BLE connect status=$status (attempt $connectAttempt/$maxConnectAttempts); retrying in ${QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS / 1000.0}s..."
+                                }
                                 callbacks.appendRawFrameLog(gattStatusText)
                                 callbacks.notifyListeners()
-                                mainHandler.postDelayed({
+                                scheduleReconnect(QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS) {
                                     connectGattInternal(
                                         device = device,
                                         disconnectAfterDiscovery = disconnectAfterDiscovery,
@@ -573,7 +644,7 @@ internal class GattSessionController(
                                         explicitOtaUrl = sessionOtaUrl,
                                         explicitWifiCreds = sessionWifiCreds
                                     )
-                                }, 1_500L)
+                                }
                                 return@post
                             }
                             if (isOtaSession) {
@@ -589,6 +660,18 @@ internal class GattSessionController(
                                     )
                                 }
                                 isOtaUpgradeInFlight = false
+                            }
+                            if (isWifiSession && wifiTerminalStatusLogged.compareAndSet(false, true)) {
+                                hwLogger.logEvent(
+                                    "DEV_WIFI_CONFIG_STATUS",
+                                    mapOf(
+                                        "session_id" to sessionId,
+                                        "cfg_epoch" to sessionCfg.configEpoch,
+                                        "connected" to false,
+                                        "reason" to "disconnected",
+                                        "status" to status
+                                    )
+                                )
                             }
                             emitSessionSummary(status)
                             gattStatusText = "GATT #$sessionId Disconnected (status=$status, strategy=${sessionCfg.strategy.id})"
@@ -728,6 +811,9 @@ internal class GattSessionController(
                                         pausedForAuth = true
                                     }
                                     val rc = gatt.writeCharacteristic(ch, op.payload, writeType)
+                                    if (op.marksTerminalExplicitWrite) {
+                                        hasWrittenTerminalCommand = true
+                                    }
                                     writesSent.add(op.summaryLabel)
                                     hwLogger.logEvent(
                                         "GATT_CHAR_WRITE",
@@ -772,6 +858,61 @@ internal class GattSessionController(
                         val notifyCharC = findCustomChar("00000018")
                         otaFwChar = findFwRevisionChar()
 
+                        if (QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                                isOtaSession = isOtaSession,
+                                isWifiSession = isWifiSession,
+                                gattStatus = status,
+                                hasQingpingService = qingpingSvc != null,
+                                hasPairAWrite = writeCharA != null,
+                                hasPairBWrite = writeCharB != null,
+                                connectAttempt = connectAttempt,
+                                maxConnectAttempts = maxConnectAttempts
+                            )
+                        ) {
+                            val discoveredServicesCount = gatt.services.size
+                            hwLogger.logEvent(
+                                "GATT_SERVICES_DISCOVERED",
+                                mapOf(
+                                    "session_id" to sessionId,
+                                    "cfg_epoch" to sessionCfg.configEpoch,
+                                    "mac" to device.address,
+                                    "status" to status,
+                                    "services_count" to discoveredServicesCount
+                                )
+                            )
+                            mainHandler.post {
+                                if (disconnectHandled || activeGatt !== gatt) return@post
+                                disconnectHandled = true
+                                cancelOtaWatchdog()
+                                cancelAuthReplyTimeout()
+                                awaitingAuthConfirmReply = false
+                                pendingPairingAuthToken = null
+                                sessionOpsQueue.clear()
+                                emitSessionSummary(status)
+                                isGattProbeInFlight = false
+                                try {
+                                    gatt.disconnect()
+                                    gatt.close()
+                                } catch (_: Exception) {
+                                }
+                                activeGatt = null
+                                gattStatusText = "GATT #$sessionId incomplete discovery (status=$status, services=$discoveredServicesCount, attempt $connectAttempt/$maxConnectAttempts); retrying in ${QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS}ms..."
+                                callbacks.appendRawFrameLog(gattStatusText)
+                                callbacks.notifyListeners()
+                                scheduleReconnect(QingpingGattProtocol.EXPLICIT_RETRY_DELAY_MS) {
+                                    connectGattInternal(
+                                        device = device,
+                                        disconnectAfterDiscovery = disconnectAfterDiscovery,
+                                        connectAttempt = connectAttempt + 1,
+                                        maxConnectAttempts = maxConnectAttempts,
+                                        explicitOtaUrl = sessionOtaUrl,
+                                        explicitWifiCreds = sessionWifiCreds
+                                    )
+                                }
+                            }
+                            return
+                        }
+
                         fun enqueuePlannedOps(ops: List<QingpingGattProtocol.PlannedGattOp>, otaChunkCount: Int = 0) {
                             for (op in ops) {
                                 when (op) {
@@ -793,6 +934,7 @@ internal class GattSessionController(
                                         plannedSteps.add(
                                             QueuedGattStep.Run {
                                                 if (isWifiSession && !wifiAssocResultReceived && activeGatt === gatt) {
+                                                    wifiTerminalStatusLogged.set(true)
                                                     hwLogger.logEvent(
                                                         "DEV_WIFI_CONFIG_STATUS",
                                                         mapOf(
@@ -870,6 +1012,8 @@ internal class GattSessionController(
                                 }
                                 QingpingGattProtocol.WifiSessionAuthPlan.MissingSavedTokenInProvisionedMode -> {
                                     setupError = true
+                                    sessionSetupError.set(true)
+                                    wifiTerminalStatusLogged.set(true)
                                     hwLogger.logEvent(
                                         "DEV_WIFI_CONFIG_STATUS",
                                         mapOf(
@@ -892,6 +1036,8 @@ internal class GattSessionController(
                                 }
                                 QingpingGattProtocol.WifiSessionAuthPlan.UnknownMonitorMode -> {
                                     setupError = true
+                                    sessionSetupError.set(true)
+                                    wifiTerminalStatusLogged.set(true)
                                     hwLogger.logEvent(
                                         "DEV_WIFI_CONFIG_STATUS",
                                         mapOf(
@@ -955,6 +1101,7 @@ internal class GattSessionController(
                         }
                     } catch (e: Exception) {
                         setupError = true
+                        sessionSetupError.set(true)
                         val errMsg = e.message ?: e.javaClass.simpleName
                         hwLogger.logEvent(
                             "DEV_GATT_SCRIPT_ERROR",
@@ -978,6 +1125,7 @@ internal class GattSessionController(
                             isOtaUpgradeInFlight = false
                         }
                         if (isWifiSession) {
+                            wifiTerminalStatusLogged.set(true)
                             hwLogger.logEvent(
                                 "DEV_WIFI_CONFIG_STATUS",
                                 mapOf(
@@ -1215,6 +1363,7 @@ internal class GattSessionController(
                                     )
                                 }
                                 if (isWifiSession) {
+                                    wifiTerminalStatusLogged.set(true)
                                     hwLogger.logEvent(
                                         "DEV_WIFI_CONFIG_STATUS",
                                         mapOf(
@@ -1239,6 +1388,7 @@ internal class GattSessionController(
                         }
                         if (wifiAssocConnected != null && activeGatt === gatt) {
                             wifiAssocResultReceived = true
+                            wifiTerminalStatusLogged.set(true)
                             hwLogger.logEvent(
                                 "DEV_WIFI_CONFIG_STATUS",
                                 mapOf(

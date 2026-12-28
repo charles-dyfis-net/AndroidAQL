@@ -11,6 +11,9 @@ internal object QingpingGattProtocol {
 
     const val GATT_OP_STEP_DELAY_MS = 320L
     const val AUTH_CONFIRM_REPLY_TIMEOUT_MS = 10_000L
+    const val DEFAULT_MAX_CONNECT_ATTEMPTS = 8
+    const val EXPLICIT_RETRY_DELAY_MS = 2_000L
+    const val EXPLICIT_PREEMPT_SETTLE_DELAY_MS = 1_000L
     const val UNPROVISIONED_KEEPALIVE_WINDOW_MS = 11L * 60_000L
     const val EXCURSION_24M_RESET_ARM_THRESHOLD_MS = 10L * 60_000L
     const val PERIODIC_24M_RESET_INTERVAL_MS = 24L * 60_000L
@@ -39,7 +42,8 @@ internal object QingpingGattProtocol {
             val redactPayload: Boolean = false,
             val marksWindowReset1101: Boolean = false,
             val armsOtaWatchdogOnComplete: Boolean = false,
-            val waitsForAuthConfirmReply: Boolean = false
+            val waitsForAuthConfirmReply: Boolean = false,
+            val marksTerminalExplicitWrite: Boolean = false
         ) : PlannedGattOp()
         object CheckWifiAssocTimeout : PlannedGattOp()
         data class Wait(val durationMs: Long) : PlannedGattOp()
@@ -98,6 +102,44 @@ internal object QingpingGattProtocol {
         val cmd = value[2].toInt() and 0xFF
         val statusCode = (value[3].toInt() and 0xFF) or ((value[4].toInt() and 0xFF) shl 8)
         return PairAStatusNotify(cmd = cmd, statusCode = statusCode)
+    }
+
+    fun shouldRetryExplicitSessionDisconnect(
+        connectedOk: Boolean,
+        isOtaSession: Boolean,
+        isWifiSession: Boolean,
+        hasPendingOneShotScript: Boolean,
+        hasWrittenTerminalCommand: Boolean,
+        authRejected: Boolean,
+        authTimedOut: Boolean,
+        setupError: Boolean,
+        connectAttempt: Int,
+        maxConnectAttempts: Int
+    ): Boolean {
+        if (connectAttempt >= maxConnectAttempts) return false
+        if (authRejected || authTimedOut || setupError) return false
+        val isExplicitSession = isOtaSession || isWifiSession || hasPendingOneShotScript
+        if (!isExplicitSession) return false
+        if (!connectedOk) return true
+        return (isWifiSession || isOtaSession) && !hasWrittenTerminalCommand
+    }
+
+    fun shouldRetryIncompleteExplicitDiscovery(
+        isOtaSession: Boolean,
+        isWifiSession: Boolean,
+        gattStatus: Int,
+        hasQingpingService: Boolean,
+        hasPairAWrite: Boolean,
+        hasPairBWrite: Boolean,
+        connectAttempt: Int,
+        maxConnectAttempts: Int
+    ): Boolean {
+        if (connectAttempt >= maxConnectAttempts) return false
+        if (!isOtaSession && !isWifiSession) return false
+        val missingRequiredChars = !hasQingpingService ||
+            !hasPairBWrite ||
+            (isWifiSession && !hasPairAWrite)
+        return gattStatus != 0 || missingRequiredChars
     }
 
     fun shouldMarkSetupDiscoveryComplete(
@@ -210,7 +252,8 @@ internal object QingpingGattProtocol {
             stepPrefix = "ota_b_cmd3",
             summaryPrefix = "b_ota",
             redactPayload = false,
-            armOtaWatchdogOnLast = true
+            armOtaWatchdogOnLast = true,
+            marksTerminalExplicitWrite = true
         )
         return PlannedOtaSession(ops = ops, chunkCount = otaChunks.size)
     }
@@ -298,7 +341,8 @@ internal object QingpingGattProtocol {
             chunks = wifiChunks,
             stepPrefix = "wifi_b_creds",
             summaryPrefix = "b_wifi",
-            redactPayload = true
+            redactPayload = true,
+            marksTerminalExplicitWrite = true
         )
         ops.add(PlannedGattOp.Wait(62 * GATT_OP_STEP_DELAY_MS))
         ops.add(PlannedGattOp.CheckWifiAssocTimeout)
@@ -592,7 +636,8 @@ internal object QingpingGattProtocol {
         stepPrefix: String,
         summaryPrefix: String,
         redactPayload: Boolean = false,
-        armOtaWatchdogOnLast: Boolean = false
+        armOtaWatchdogOnLast: Boolean = false,
+        marksTerminalExplicitWrite: Boolean = false
     ) {
         chunks.forEachIndexed { idx, chunk ->
             val isLast = idx == chunks.lastIndex
@@ -608,7 +653,8 @@ internal object QingpingGattProtocol {
                     stepLabel = "${stepPrefix}_c$idx",
                     summaryLabel = chunkSummary,
                     redactPayload = redactPayload,
-                    armsOtaWatchdogOnComplete = armOtaWatchdogOnLast && isLast
+                    armsOtaWatchdogOnComplete = armOtaWatchdogOnLast && isLast,
+                    marksTerminalExplicitWrite = marksTerminalExplicitWrite
                 )
             )
         }

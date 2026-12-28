@@ -137,6 +137,8 @@ class ServiceBackendHelpersTest {
         assertTrue(otaWrites.any { it.stepLabel == "ota_b_0108" })
         val otaCmd3Writes = otaWrites.filter { it.stepLabel.startsWith("ota_b_cmd3_c") }
         assertEquals(otaPlan.chunkCount, otaCmd3Writes.size)
+        assertTrue(otaCmd3Writes.all { it.marksTerminalExplicitWrite })
+        assertTrue(otaWrites.filterNot { it.stepLabel.startsWith("ota_b_cmd3_c") }.none { it.marksTerminalExplicitWrite })
         assertTrue(otaCmd3Writes.last().armsOtaWatchdogOnComplete)
         assertTrue(otaCmd3Writes.dropLast(1).none { it.armsOtaWatchdogOnComplete })
         val otaWaits = otaPlan.ops.filterIsInstance<QingpingGattProtocol.PlannedGattOp.Wait>()
@@ -153,6 +155,8 @@ class ServiceBackendHelpersTest {
         assertTrue(wifiWrites.any { it.stepLabel == "wifi_a_1102" && it.waitsForAuthConfirmReply && it.redactPayload })
         val wifiCredWrites = wifiWrites.filter { it.stepLabel.startsWith("wifi_b_creds_c") }
         assertTrue(wifiCredWrites.isNotEmpty())
+        assertTrue(wifiCredWrites.all { it.marksTerminalExplicitWrite })
+        assertTrue(wifiWrites.filterNot { it.stepLabel.startsWith("wifi_b_creds_c") }.none { it.marksTerminalExplicitWrite })
         assertTrue(wifiCredWrites.all { it.redactPayload && it.summaryLabel.contains("<redacted>") && !it.summaryLabel.contains("Pass1234") })
         val wifiWaits = wifiOps.filterIsInstance<QingpingGattProtocol.PlannedGattOp.Wait>().map { it.durationMs }
         assertTrue(wifiWaits.contains(25L * QingpingGattProtocol.GATT_OP_STEP_DELAY_MS))
@@ -817,5 +821,337 @@ class ServiceBackendHelpersTest {
         assertTrue(shutdown0x08.isAllZeroMetrics)
         assertTrue(shutdown0x08.isShutdownZeroFrame)
         assertFalse(shutdown0x08.isProvisionedNormalMode)
+    }
+
+    @Test
+    fun shouldRetryExplicitSessionDisconnectHandlesPreConnectAndStaleLinkDrops() {
+        // Pre-connect (!connectedOk) retries for Wi-Fi, OTA, and one-shot scripts below maxConnectAttempts.
+        assertTrue(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = false,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = false,
+                isOtaSession = true,
+                isWifiSession = false,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 4,
+                maxConnectAttempts = 5
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = false,
+                isOtaSession = false,
+                isWifiSession = false,
+                hasPendingOneShotScript = true,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = false,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 5,
+                maxConnectAttempts = 5
+            )
+        )
+
+        // Post-connect stale-link drops retry only for Wi-Fi/OTA before the terminal write is sent.
+        assertTrue(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = true,
+                isWifiSession = false,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = true,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = true,
+                isWifiSession = false,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = true,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = false,
+                hasPendingOneShotScript = true,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = false,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+
+        // Never retry on auth rejection, auth timeout, or setup error.
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = true,
+                authTimedOut = false,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = false,
+                isWifiSession = true,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = true,
+                setupError = false,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryExplicitSessionDisconnect(
+                connectedOk = true,
+                isOtaSession = true,
+                isWifiSession = false,
+                hasPendingOneShotScript = false,
+                hasWrittenTerminalCommand = false,
+                authRejected = false,
+                authTimedOut = false,
+                setupError = true,
+                connectAttempt = 1,
+                maxConnectAttempts = 5
+            )
+        )
+    }
+
+    @Test
+    fun shouldRetryIncompleteExplicitDiscoveryRetriesTransientMissingServicesUntilExhausted() {
+        // Wi-Fi retries on non-zero GATT status or missing service/Pair A/Pair B.
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 133,
+                hasQingpingService = true,
+                hasPairAWrite = true,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 0,
+                hasQingpingService = false,
+                hasPairAWrite = true,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = false,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = true,
+                hasPairBWrite = false,
+                connectAttempt = 7,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+
+        // OTA retries on non-zero status, missing service, or missing Pair B, but not solely missing Pair A.
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = true,
+                isWifiSession = false,
+                gattStatus = 133,
+                hasQingpingService = true,
+                hasPairAWrite = true,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = true,
+                isWifiSession = false,
+                gattStatus = 0,
+                hasQingpingService = false,
+                hasPairAWrite = false,
+                hasPairBWrite = false,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertTrue(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = true,
+                isWifiSession = false,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = true,
+                hasPairBWrite = false,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = true,
+                isWifiSession = false,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = false,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+
+        // Stops when retries are exhausted, session is neither Wi-Fi nor OTA, or discovery is complete.
+        assertFalse(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 0,
+                hasQingpingService = false,
+                hasPairAWrite = false,
+                hasPairBWrite = false,
+                connectAttempt = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = false,
+                gattStatus = 133,
+                hasQingpingService = false,
+                hasPairAWrite = false,
+                hasPairBWrite = false,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
+        assertFalse(
+            QingpingGattProtocol.shouldRetryIncompleteExplicitDiscovery(
+                isOtaSession = false,
+                isWifiSession = true,
+                gattStatus = 0,
+                hasQingpingService = true,
+                hasPairAWrite = true,
+                hasPairBWrite = true,
+                connectAttempt = 1,
+                maxConnectAttempts = QingpingGattProtocol.DEFAULT_MAX_CONNECT_ATTEMPTS
+            )
+        )
     }
 }
