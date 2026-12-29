@@ -26,6 +26,8 @@ keystore.properties
 keystore.properties.gpg
 local.properties
 release/
+result
+result-*
 tmp/
 play-service-account.json
 play-service-account.json.gpg

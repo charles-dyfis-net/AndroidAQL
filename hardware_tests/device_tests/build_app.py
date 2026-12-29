@@ -1,11 +1,12 @@
-"""Build the test app: python3 build_app.py ANDROIDAQL_CHECKOUT sim|real [--install]
+"""Build the test app: python3 build_app.py [CHECKOUT] sim|real [--install]
 
-Works on a copy, never the checkout. The app gets its own ID, so the installed AirSlice and its data
+CHECKOUT is another copy of this repository, for testing a given commit. Works on a copy, never the checkout. The app gets its own ID, so the installed AirSlice and its data
 are untouched. "sim" hears only the private simulator; "real" hears only real monitors.
 """
 import os, pathlib, re, shutil, subprocess, sys, tempfile
 import rig
 
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 IDS = (("A050", "A060"), ("A051", "A061"), ("A095", "A065"), ("AirSlice TestMonitor", "TokenRig"))
 
 
@@ -13,7 +14,7 @@ def edit(path, change):
     before = path.read_text()
     after = change(before)
     if after == before:
-        sys.exit(f"nothing to change in {path}; has AndroidAQL's source moved?")
+        sys.exit(f"nothing to change in {path}; has the app's source moved?")
     path.write_text(after)
 
 
@@ -23,10 +24,11 @@ def main(checkout, target, install=False):
     copy = pathlib.Path(tempfile.gettempdir()) / "androidaql-device-test"
     files = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=checkout, capture_output=True, check=True).stdout
     copy.mkdir(exist_ok=True)
-    shutil.rmtree(copy / "app/src", ignore_errors=True)      # the build cache stays
+    for stale in ("app/src", "hardware_tests"):      # the build cache stays
+        shutil.rmtree(copy / stale, ignore_errors=True)
     for name in filter(None, files.decode().split("\0")):
         source = pathlib.Path(checkout, name)
-        if source.is_file():
+        if source.is_file() and not name.startswith("hardware_tests/"):
             (copy / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, copy / name)
 
@@ -62,6 +64,6 @@ def main(checkout, target, install=False):
 
 if __name__ == "__main__":
     arguments = [a for a in sys.argv[1:] if a != "--install"]
-    if len(arguments) != 2:
+    if len(arguments) not in (1, 2):
         sys.exit(__doc__)
-    main(os.path.expanduser(arguments[0]), arguments[1], "--install" in sys.argv)
+    main(os.path.expanduser(arguments[0]) if len(arguments) == 2 else ROOT, arguments[-1], "--install" in sys.argv)

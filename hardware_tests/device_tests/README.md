@@ -1,13 +1,13 @@
 # Device tests
 
-Hand-run tests of a development build of AndroidAQL over real Bluetooth, against a private copy of
+Hand-run tests of a development build of the app over real Bluetooth, against a private copy of
 the fixture or a real monitor. They are the starting point for the release suite described in
 `../integration_test_spec.md`.
 
 ## Test host
 
 Any Linux machine in Bluetooth range with an adapter Bumble can take over exclusively, SSH access and
-passwordless `sudo`. The scripts assume the fixture is installed as in this project's Nix
+passwordless `sudo`. The scripts assume the fixture is installed as in this repository's Nix
 configuration. For another setup, adapt the files in `host/`:
 
 - the start scripts: the tool path, the adapter (`hci0`) and the normal fixture's service name
@@ -25,12 +25,12 @@ configuration. For another setup, adapt the files in `host/`:
 | `RIG_MONITOR` | Bluetooth address of the real monitor |
 | `RIG_WIFI_FILE` | Real-monitor checks: file on the test host with network name, then password |
 
-Building needs `ANDROID_HOME` and `JAVA_HOME`. The first time, start the installed test app once by
+Run everything from this folder, inside `nix develop`. Building needs `ANDROID_HOME` and `JAVA_HOME`. The first time, start the installed test app once by
 hand, grant its Bluetooth permissions, and turn on developer mode; its event log is empty without it.
 
 ## Against the simulator
 
-    python3 build_app.py ../../AndroidAQL sim --install
+    python3 build_app.py sim --install        # this checkout; name another folder first to test that
     python3 simulator.py start
     python3 wifi_sim.py                       # tokens and Wi-Fi: every case, or name some
     python3 app_sim.py                        # telemetry, upgrades, lost links: about 8 minutes
@@ -52,7 +52,6 @@ listen. The same script runs against the monitor and against the simulator.
 
 To add a session, add it to `SESSIONS`, record it, and rebuild the reference:
 
-    nix develop                                     # Python with bumble
     python3 record_sessions.py SESSION...           # on the monitor, about a minute each
     cd ../fixture
     python3 -m airslice_beacon.compare build ../captures/sessions tests/stock-4.8.5-sessions.json
@@ -67,7 +66,7 @@ normal mode. It can also reach setup mode without the touch bar: see `reopen_set
 
 ## Against a real monitor
 
-    python3 build_app.py ../../AndroidAQL real --install
+    python3 build_app.py real --install
     python3 real_monitor.py change
     python3 real_monitor.py setup_then_change   # after a 7-second touch-bar hold
 
@@ -102,6 +101,6 @@ normal mode. It can also reach setup mode without the touch bar: see `reopen_set
 
 ## Secrets
 
-Keep network passwords and tokens out of this project, which Nix copies into its world-readable store.
+Keep network passwords and tokens out of this repository, which Nix copies into its world-readable store.
 The fixture's `.btsnoop` files contain any password sent to the fixture. `results/` is ignored by git
 because the app's log names the network.

@@ -1,32 +1,51 @@
 {
-  description = "AirSlice development, screenshot, and Fastlane Play Store toolchain";
+  description = "AirSlice development, screenshot and Fastlane toolchain, and the hardware test host";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+
+    # SSH public keys allowed to log in to the test host. The default is empty, which fails its build:
+    # pass your own with --override-input (see hardware_tests/README.md).
+    authorizedKeys = {
+      url = "path:./hardware_tests/nix/no_keys";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, authorizedKeys }:
     let
       systems = [
         "aarch64-darwin"
-        "x86_64-darwin"
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
+      nixosConfigurations.beacon = nixpkgs.lib.nixosSystem {
+        specialArgs = { inherit authorizedKeys; };
+        modules = [
+          "${nixpkgs}/nixos/modules/installer/sd-card/sd-image-aarch64.nix"
+          ./hardware_tests/nix/configuration.nix
+        ];
+      };
+
+      packages.aarch64-linux = {
+        sdImage = self.nixosConfigurations.beacon.config.system.build.sdImage;
+        airslice-beacon = self.nixosConfigurations.beacon.pkgs.callPackage ./hardware_tests/nix/package.nix { };
+      };
+
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          pythonWithPillow = pkgs.python3.withPackages (ps: [ ps.pillow ]);
+          python = pkgs.python3.withPackages (ps: [ ps.bumble ps.pillow ]); # bumble: hardware_tests/
         in
         {
           default = pkgs.mkShell {
             name = "airslice-dev";
 
             packages = [
-              pythonWithPillow
+              python
               pkgs.dejavu_fonts
               pkgs.fastlane
               pkgs.ffmpeg

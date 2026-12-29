@@ -13,7 +13,7 @@ in
     message = ''
       No SSH public key given. Add to your nix command:
         --override-input authorizedKeys path:/absolute/path/to/your_key.pub
-      See README.md.
+      See hardware_tests/README.md.
     '';
   }];
 

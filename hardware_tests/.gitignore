@@ -1,6 +1,3 @@
-result
-result-*
-
 # Your own SSH public key(s); see README.md
 nix/authorized_keys
 

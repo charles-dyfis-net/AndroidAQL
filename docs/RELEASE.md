@@ -6,7 +6,7 @@ Maintainer reference for building signed releases, updating Play Store screensho
 
 ## 1. Development & Release Shell (Nix Flake)
 
-[`flake.nix`](../flake.nix) provides a reproducible shell containing `fastlane` (with its own Nix-managed Ruby), Python 3 + Pillow, `ffmpeg`, `uv`, `oxipng`, `pngquant`, `resvg`, and DejaVu fonts—no OS Ruby installation is required:
+[`flake.nix`](../flake.nix) (pinned to `nixos-26.11`) provides a reproducible shell on Linux and Apple-silicon macOS containing `fastlane` (with its own Nix-managed Ruby), Python 3 + Pillow (and `bumble` for [`hardware_tests/`](../hardware_tests/README.md)), `ffmpeg`, `uv`, `oxipng`, `pngquant`, `resvg`, and DejaVu fonts—no OS Ruby installation is required:
 
 ```bash
 nix develop
