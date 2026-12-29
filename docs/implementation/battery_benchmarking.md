@@ -15,6 +15,7 @@ See [`service.md`](service.md) for the service/BLE guardrails that these benchma
   The `benchmark` build type is non-debuggable, R8-enabled (matching release ART/shrinking behavior), debug-signed (so it swaps cleanly in place with `debug` builds without wiping app data or permissions), and configured with `BleIdentifierMode.TEST_ONLY`:
   - Recognizes only test identifiers (`0xA050`, `0xA051`, `0xA095`, `"AirSlice TestMonitor"`).
   - Ignores real `CGDN1` / BTHome v2 beacons (`0xFDCD`, `0xFCD2`, `0xFE95`), preventing interference with nearby production monitors.
+  - The fixture in [`hardware_tests/`](../../hardware_tests/README.md) broadcasts these test identifiers.
 - Confirm the installed APK is non-debuggable via `adb shell dumpsys package net.dyfis.androidaql` (`flags=` must not contain `DEBUGGABLE`).
 
 ---

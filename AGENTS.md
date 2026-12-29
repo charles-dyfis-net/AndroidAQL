@@ -15,6 +15,7 @@
 | `.aqlring` binary ring buffer & `AQL2` / legacy `AQLP` pinned trip payload layout | `docs/binary_storage_format.md` |
 | 4-sheet OOXML `.xlsx` export/import schema | `docs/xlsx_export_schema.md` |
 | `CGDN1` hardware, timer & GATT wire-protocol observations | `docs/hardware_observations.md` |
+| Hardware tests: `CGDN1` test fixture, test host & phone tests | `hardware_tests/README.md`, `hardware_tests/device_tests/README.md`, `hardware_tests/integration_test_spec.md` |
 | Release, Nix devShell, signing & Play Store workflow | `docs/RELEASE.md` |
 | End-user documentation | `README.md`, `docs/FAQ.md`, `docs/trip_slicing_guide.md`, `docs/how_cgdn1_works.md`, `docs/PRIVACY_POLICY.md` |
 

@@ -1,6 +1,6 @@
 # Release integration tests: fixture control API and first test list
 
-Status: third draft (28 December 2026), updated after testing random tokens and Wi-Fi changes on the fixture and a real monitor. The control API and silent link loss are built here; the app changes and the suite are AndroidAQL's. `device_tests/` holds working hand-run versions of nearly every test below, to be moved into the suite.
+Status: third draft (28 December 2026), updated after testing random tokens and Wi-Fi changes on the fixture and a real monitor. The control API, silent link loss and app changes are built. `device_tests/` holds working hand-run versions of nearly every test below, to be moved into the suite.
 
 ## Goal
 
@@ -13,7 +13,7 @@ test runner (developer's computer) --adb--> dev phone (benchmark build)
         <-----------HTTP, firmware files----------+
 ```
 
-The API lives in this project. The suite lives in AndroidAQL.
+The API is part of the fixture in `fixture/`. The suite is not written yet; until it is, run `device_tests/` by hand.
 
 ## Fixture control API
 
@@ -77,7 +77,7 @@ The app creates a random token for each setup and saves it per monitor address, 
 - For a stale token, reset the fixture with a different random one.
 - For no saved token, remove only the fixture's entry, and set the fixture up again afterwards.
 
-`run-as` does not work on a non-debuggable benchmark build. That build needs a developer command to set or clear the fixture's token, accepted only for test beacons. **Open question for AndroidAQL.**
+`run-as` does not work on a non-debuggable benchmark build. That build needs a developer command to set or clear the fixture's token, accepted only for test beacons. **Open question.**
 
 ## First tests
 
@@ -144,7 +144,7 @@ for it. Everything therefore rests on the fixture matching those recordings:
 
 ## Needed first
 
-Done, in the working trees. The wording below describes what was missing.
+All done. The wording below describes what was missing.
 
 In the fixture:
 
@@ -168,4 +168,4 @@ In AndroidAQL:
 ## Decisions
 
 - **Wi-Fi failure:** the app still sends the offline MQTT setting, so the monitor ends up in a mode where it keeps broadcasting, and also reports the failure. The "Wi-Fi failure" test therefore expects a `0x88` fixture with Wi-Fi not connected. The real unit does the same (`normal_wrong_wifi_mqtt` in the recorded sessions).
-- **Merging into AndroidAQL:** intended eventually, deferred until the integration suite works well enough to be worth committing. Until then the suite's API version check guards against drift between the two.
+- **One repository:** the fixture and these tests were developed separately and moved here on 29 December 2026, because the tests depend on app details that change with the app. The API version check still matters: the fixture on the test host is deployed separately and can be older than this checkout.

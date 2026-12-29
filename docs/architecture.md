@@ -47,7 +47,7 @@ flowchart LR
 
 ## 3. Package & Layer Architecture
 
-All application code resides under `app/src/main/java/io/github/androidaql/`:
+All application code resides under `app/src/main/java/io/github/androidaql/` ([`hardware_tests/`](../hardware_tests/README.md) holds a separate Python test fixture and phone tests, outside the Gradle build):
 
 | Package | Responsibility | Key Components |
 | :--- | :--- | :--- |
@@ -97,4 +97,5 @@ All application code resides under `app/src/main/java/io/github/androidaql/`:
 | [`docs/binary_storage_format.md`](binary_storage_format.md) | Byte-level layout of `.aqlring` binary ring buffers and `AQL2` / legacy `AQLP` pinned blobs |
 | [`docs/xlsx_export_schema.md`](xlsx_export_schema.md) | Contract for 4-sheet OOXML `.xlsx` trip exports and imports |
 | [`docs/hardware_observations.md`](hardware_observations.md) | `CGDN1` radio, BLE advertisement, and GATT protocol observations |
+| [`hardware_tests/README.md`](../hardware_tests/README.md) | `CGDN1` test fixture, test host setup, and phone tests |
 | [`docs/RELEASE.md`](RELEASE.md) | Nix devShell, release signing, and Play Store publishing workflow |
