@@ -14,6 +14,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
@@ -70,6 +71,19 @@ internal class BleScanController(
         RESTART_NOW
     }
 
+    internal enum class ScanConfirmState {
+        IDLE,
+        PENDING_PROBE,
+        AWAITING_PROBE_ANSWER,
+        CONFIRMED
+    }
+
+    internal enum class ScanFailedAction {
+        IGNORE_STOPPED,
+        CONFIRM_RUNNING,
+        TREAT_AS_FAILURE
+    }
+
     private data class ScanDecisionContext(
         val collectorState: ExcursionStateMachine.CollectorState,
         val hasActiveGattSession: Boolean,
@@ -114,6 +128,13 @@ internal class BleScanController(
     private var pendingDeferredStartRunnable: Runnable? = null
     private var pendingDeferredResyncRunnable: Runnable? = null
     private var pendingFailureRetryRunnable: Runnable? = null
+    private var pendingConfirmProbeRunnable: Runnable? = null
+    private var pendingConfirmTimeoutRunnable: Runnable? = null
+    private var activeScanFilters: List<ScanFilter> = emptyList()
+    private var activeScanSettings: ScanSettings? = null
+    private var activeScanStartElapsedMs: Long? = null
+    @Volatile
+    private var scanConfirmState: ScanConfirmState = ScanConfirmState.IDLE
 
     private fun cancelDeferredStart() {
         pendingDeferredStartRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -130,10 +151,86 @@ internal class BleScanController(
         pendingFailureRetryRunnable = null
     }
 
+    private fun cancelConfirmCheck() {
+        pendingConfirmProbeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingConfirmProbeRunnable = null
+        pendingConfirmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingConfirmTimeoutRunnable = null
+    }
+
     private fun cancelAllPendingRunnables() {
         cancelDeferredStart()
         cancelDeferredResync()
         cancelFailureRetry()
+        cancelConfirmCheck()
+    }
+
+    private fun markScanConfirmedRunning() {
+        if (scanConfirmState != ScanConfirmState.CONFIRMED) {
+            scanConfirmState = ScanConfirmState.CONFIRMED
+            cancelConfirmCheck()
+            callbacks.hwLogger.logEvent(
+                "BLE_SCAN_CONFIRMED",
+                mapOf(
+                    "scan_mode" to activeScanMode,
+                    "report_delay_ms" to activeScanReportDelayMs
+                )
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun scheduleScanConfirmProbe() {
+        cancelConfirmCheck()
+        scanConfirmState = ScanConfirmState.PENDING_PROBE
+        val probeRunnable = Runnable {
+            pendingConfirmProbeRunnable = null
+            if (!isScanning || scanConfirmState != ScanConfirmState.PENDING_PROBE ||
+                callbacks.isSleepingForAbsentCompanion()
+            ) {
+                return@Runnable
+            }
+            val scanner = bleScanner ?: return@Runnable
+            val settings = activeScanSettings ?: return@Runnable
+            val filters = activeScanFilters
+            scanConfirmState = ScanConfirmState.AWAITING_PROBE_ANSWER
+            val timeoutRunnable = Runnable {
+                pendingConfirmTimeoutRunnable = null
+                if (!isScanning || scanConfirmState != ScanConfirmState.AWAITING_PROBE_ANSWER) {
+                    return@Runnable
+                }
+                // No ALREADY_STARTED answer arrived: the initial start was silently refused.
+                // Refused starts do not consume Android's 5-in-30s limit, so drop the refused
+                // start from local history (without recording the probe) and retry after 10 s.
+                removeRefusedScanStart(recentScanStartElapsedMs, activeScanStartElapsedMs)
+                activeScanStartElapsedMs = null
+                callbacks.hwLogger.logEvent(
+                    "BLE_SCAN_REFUSED",
+                    mapOf(
+                        "scan_mode" to activeScanMode,
+                        "report_delay_ms" to activeScanReportDelayMs,
+                        "recent_starts" to recentScanStartElapsedMs.size,
+                        "retry_delay_ms" to SCAN_REFUSED_RETRY_DELAY_MS
+                    )
+                )
+                stopBleScan(force = true)
+                if (!callbacks.isSleepingForAbsentCompanion()) {
+                    val retryRunnable = Runnable {
+                        pendingDeferredStartRunnable = null
+                        if (!callbacks.isSleepingForAbsentCompanion()) {
+                            startBleScan()
+                        }
+                    }
+                    pendingDeferredStartRunnable = retryRunnable
+                    mainHandler.postDelayed(retryRunnable, SCAN_REFUSED_RETRY_DELAY_MS)
+                }
+            }
+            pendingConfirmTimeoutRunnable = timeoutRunnable
+            mainHandler.postDelayed(timeoutRunnable, SCAN_CONFIRM_ANSWER_TIMEOUT_MS)
+            runCatching { scanner.startScan(filters, settings, bleScanCallback) }
+        }
+        pendingConfirmProbeRunnable = probeRunnable
+        mainHandler.postDelayed(probeRunnable, SCAN_CONFIRM_CHECK_DELAY_MS)
     }
 
     private fun computeScanContext(nowMs: Long = System.currentTimeMillis()): ScanDecisionContext {
@@ -453,6 +550,9 @@ internal class BleScanController(
             val filters = if (strictFdcdFilterEnabled) buildQingpingScanFilters(desiredIncludeFe95) else emptyList()
             scanner.startScan(filters, settings, bleScanCallback)
             recentScanStartElapsedMs.addLast(nowElapsedMs)
+            activeScanStartElapsedMs = nowElapsedMs
+            activeScanFilters = filters
+            activeScanSettings = settings
             isScanning = true
             activeScanMode = desiredMode
             activeIncludeFe95Filter = desiredIncludeFe95
@@ -461,6 +561,7 @@ internal class BleScanController(
             lastScanStartMs = System.currentTimeMillis()
             lastAnyScanResultMs = lastScanStartMs
             lastBatchFlushMs = lastScanStartMs
+            scheduleScanConfirmProbe()
             callbacks.hwLogger.logEvent(
                 "BLE_SCAN_STARTED",
                 mapOf(
@@ -478,12 +579,14 @@ internal class BleScanController(
             activeScanMode = -1
             activeScanReportDelayMs = 0L
             lastBatchFlushMs = 0L
+            activeScanStartElapsedMs = null
             callbacks.hwLogger.logEvent("BLE_SCAN_SECURITY_ERROR", mapOf("error" to se.message))
         } catch (e: Exception) {
             isScanning = false
             activeScanMode = -1
             activeScanReportDelayMs = 0L
             lastBatchFlushMs = 0L
+            activeScanStartElapsedMs = null
             callbacks.hwLogger.logEvent("BLE_SCAN_ERROR", mapOf("error" to e.message))
         }
     }
@@ -491,6 +594,10 @@ internal class BleScanController(
     @SuppressLint("MissingPermission")
     fun stopBleScan(force: Boolean = false) {
         cancelAllPendingRunnables()
+        scanConfirmState = ScanConfirmState.IDLE
+        activeScanFilters = emptyList()
+        activeScanSettings = null
+        activeScanStartElapsedMs = null
         if (!isScanning && !force) return
         try {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
@@ -560,22 +667,39 @@ internal class BleScanController(
 
     private val bleScanCallback = object : ScanCallback() {
         override fun onScanFailed(errorCode: Int) {
-            isScanning = false
-            activeScanMode = -1
-            activeScanReportDelayMs = 0L
-            lastBatchFlushMs = 0L
-            callbacks.hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
-            // SCAN_FAILED_ALREADY_STARTED = 1: unconditionally clear any stale registration before retrying
-            cancelFailureRetry()
-            val runnable = Runnable {
-                pendingFailureRetryRunnable = null
-                stopBleScan(force = true)
-                if (!callbacks.isSleepingForAbsentCompanion()) {
-                    startBleScan()
+            val handleFailure: () -> Unit = {
+                when (decideOnScanFailedAction(errorCode, isScanning, scanConfirmState)) {
+                    ScanFailedAction.IGNORE_STOPPED -> Unit
+                    ScanFailedAction.CONFIRM_RUNNING -> markScanConfirmedRunning()
+                    ScanFailedAction.TREAT_AS_FAILURE -> {
+                        cancelConfirmCheck()
+                        scanConfirmState = ScanConfirmState.IDLE
+                        activeScanFilters = emptyList()
+                        activeScanSettings = null
+                        activeScanStartElapsedMs = null
+                        isScanning = false
+                        activeScanMode = -1
+                        activeScanReportDelayMs = 0L
+                        lastBatchFlushMs = 0L
+                        callbacks.hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
+                        cancelFailureRetry()
+                        val runnable = Runnable {
+                            pendingFailureRetryRunnable = null
+                            stopBleScan(force = true)
+                            if (!callbacks.isSleepingForAbsentCompanion()) {
+                                startBleScan()
+                            }
+                        }
+                        pendingFailureRetryRunnable = runnable
+                        mainHandler.postDelayed(runnable, SCAN_FAILURE_RETRY_DELAY_MS)
+                    }
                 }
             }
-            pendingFailureRetryRunnable = runnable
-            mainHandler.postDelayed(runnable, 1_500L)
+            if (Looper.myLooper() == mainHandler.looper) {
+                handleFailure()
+            } else {
+                mainHandler.post(handleFailure)
+            }
         }
 
         @SuppressLint("MissingPermission")
@@ -840,6 +964,36 @@ internal class BleScanController(
         const val BATCHED_NO_RESULTS_MIN_RUN_MS = 240_000L
         const val MAX_SCAN_STARTS_PER_THROTTLE_WINDOW = 4
         const val SCAN_START_THROTTLE_WINDOW_MS = 31_000L
+        const val SCAN_REFUSED_RETRY_DELAY_MS = 10_000L
+        const val SCAN_CONFIRM_CHECK_DELAY_MS = 1_000L
+        const val SCAN_CONFIRM_ANSWER_TIMEOUT_MS = 1_000L
+        const val SCAN_FAILED_ALREADY_STARTED = 1
+        const val SCAN_FAILURE_RETRY_DELAY_MS = 1_500L
+
+        internal fun removeRefusedScanStart(
+            recentStartTimestampsMs: ArrayDeque<Long>,
+            refusedStartElapsedMs: Long?
+        ): Boolean {
+            if (refusedStartElapsedMs == null) return false
+            val idx = recentStartTimestampsMs.lastIndexOf(refusedStartElapsedMs)
+            if (idx < 0) return false
+            recentStartTimestampsMs.removeAt(idx)
+            return true
+        }
+
+        internal fun decideOnScanFailedAction(
+            errorCode: Int,
+            isScanning: Boolean,
+            confirmState: ScanConfirmState
+        ): ScanFailedAction {
+            if (!isScanning) return ScanFailedAction.IGNORE_STOPPED
+            if (errorCode == SCAN_FAILED_ALREADY_STARTED &&
+                confirmState == ScanConfirmState.AWAITING_PROBE_ANSWER
+            ) {
+                return ScanFailedAction.CONFIRM_RUNNING
+            }
+            return ScanFailedAction.TREAT_AS_FAILURE
+        }
 
         internal fun decideScanResyncAction(
             isScanning: Boolean,

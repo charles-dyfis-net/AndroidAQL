@@ -1231,4 +1231,75 @@ class ServiceBackendHelpersTest {
             )
         )
     }
+
+    @Test
+    fun decideOnScanFailedActionHandlesExpectedUnexpectedAndStoppedCallbacks() {
+        // Queued callbacks arriving after stopBleScan() must be ignored.
+        assertEquals(
+            BleScanController.ScanFailedAction.IGNORE_STOPPED,
+            BleScanController.decideOnScanFailedAction(
+                errorCode = BleScanController.SCAN_FAILED_ALREADY_STARTED,
+                isScanning = false,
+                confirmState = BleScanController.ScanConfirmState.AWAITING_PROBE_ANSWER
+            )
+        )
+        // Expected ALREADY_STARTED answer during the confirmation probe marks the scan confirmed.
+        assertEquals(
+            BleScanController.ScanFailedAction.CONFIRM_RUNNING,
+            BleScanController.decideOnScanFailedAction(
+                errorCode = BleScanController.SCAN_FAILED_ALREADY_STARTED,
+                isScanning = true,
+                confirmState = BleScanController.ScanConfirmState.AWAITING_PROBE_ANSWER
+            )
+        )
+        // Unexpected ALREADY_STARTED outside a probe still restarts as a failure.
+        assertEquals(
+            BleScanController.ScanFailedAction.TREAT_AS_FAILURE,
+            BleScanController.decideOnScanFailedAction(
+                errorCode = BleScanController.SCAN_FAILED_ALREADY_STARTED,
+                isScanning = true,
+                confirmState = BleScanController.ScanConfirmState.CONFIRMED
+            )
+        )
+        assertEquals(
+            BleScanController.ScanFailedAction.TREAT_AS_FAILURE,
+            BleScanController.decideOnScanFailedAction(
+                errorCode = BleScanController.SCAN_FAILED_ALREADY_STARTED,
+                isScanning = true,
+                confirmState = BleScanController.ScanConfirmState.PENDING_PROBE
+            )
+        )
+        // Any other error code during a probe is treated as a real failure.
+        assertEquals(
+            BleScanController.ScanFailedAction.TREAT_AS_FAILURE,
+            BleScanController.decideOnScanFailedAction(
+                errorCode = 2,
+                isScanning = true,
+                confirmState = BleScanController.ScanConfirmState.AWAITING_PROBE_ANSWER
+            )
+        )
+    }
+
+    @Test
+    fun removeRefusedScanStartDropsOnlyMatchingTimestampAndFreesBudget() {
+        assertEquals(10_000L, BleScanController.SCAN_REFUSED_RETRY_DELAY_MS)
+        val t0 = 100_000L
+        val recent = ArrayDeque<Long>().apply {
+            addLast(t0)
+            addLast(t0 + 1_000L)
+            addLast(t0 + 2_000L)
+            addLast(t0 + 3_000L)
+        }
+        assertTrue(BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 4_000L) > 0L)
+
+        // Null or missing/already-pruned timestamp leaves history untouched.
+        assertFalse(BleScanController.removeRefusedScanStart(recent, null))
+        assertFalse(BleScanController.removeRefusedScanStart(recent, t0 + 9_999L))
+        assertEquals(4, recent.size)
+
+        // Removing the refused start drops only that timestamp and frees its throttle slot.
+        assertTrue(BleScanController.removeRefusedScanStart(recent, t0 + 3_000L))
+        assertEquals(listOf(t0, t0 + 1_000L, t0 + 2_000L), recent.toList())
+        assertEquals(0L, BleScanController.computeScanStartThrottleDelayMs(recent, t0 + 4_000L))
+    }
 }
