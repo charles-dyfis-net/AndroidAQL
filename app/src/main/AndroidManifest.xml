@@ -55,6 +55,17 @@
             </intent-filter>
         </activity>
 
+        <activity-alias
+            android:name=".ui.DevCommandActivity"
+            android:targetActivity=".ui.MainActivity"
+            android:permission="android.permission.DUMP"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="net.dyfis.androidaql.DEV_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
         <service
             android:name=".service.AqlCollectorService"
             android:enabled="true"

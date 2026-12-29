@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 PACKAGE_ID = "net.dyfis.androidaql"
-ACTIVITY_COMPONENT = f"{PACKAGE_ID}/io.github.androidaql.ui.MainActivity"
+ACTIVITY_COMPONENT = f"{PACKAGE_ID}/io.github.androidaql.ui.DevCommandActivity"
 DEV_COMMAND_ACTION = f"{PACKAGE_ID}.DEV_COMMAND"
 
 

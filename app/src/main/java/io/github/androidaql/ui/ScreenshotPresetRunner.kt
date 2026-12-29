@@ -37,7 +37,8 @@ internal class ScreenshotPresetRunner {
     }
 
     fun captureFromIntent(activity: AppCompatActivity, sourceIntent: Intent?) {
-        if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
+        if (sourceIntent != null &&
+            MainActivity.isDevCommandEntryIntent(sourceIntent) &&
             AqlCollectorService.isDebugBuild(activity) &&
             sourceIntent.hasExtra("show_touch_overlay")
         ) {
@@ -46,7 +47,8 @@ internal class ScreenshotPresetRunner {
                 TouchIndicatorOverlay.installOnWindow(activity.window)
             }
         }
-        if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
+        if (sourceIntent != null &&
+            MainActivity.isDevCommandEntryIntent(sourceIntent) &&
             AqlCollectorService.isDevCommandAuthorized(activity)
         ) {
             sourceIntent.getStringExtra("screenshot_preset")

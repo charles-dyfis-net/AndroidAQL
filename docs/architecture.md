@@ -67,6 +67,7 @@ All application code resides under `app/src/main/java/io/github/androidaql/`:
 
 - **Single-process collector + binder:** `AqlCollectorService` runs in-process as `exported="false"`, exposing `LocalBinder` to `MainActivity` and scheduling work on `mainHandler` rather than spawning extra `HandlerThread`s or polling loops.
 - **Lazy tab UI (`MainActivity`):** `MainActivity` hosts three user tabs (`Now`, `Trips`, `History` — driven by `LiveTabController`, `TripsTabController`, and `HistoryTabController`) plus an opt-in `HW Test` tab enabled when Developer Mode is active. Each tab view hierarchy is inflated lazily on first selection, and live listener updates target the active tab.
+- **`DEV_COMMAND` entry point (`DevCommandActivity`):** `AndroidManifest.xml` exposes `<activity-alias>` `.ui.DevCommandActivity` (`targetActivity=".ui.MainActivity"`, `android:permission="android.permission.DUMP"`) as the `adb`-only entry point for `net.dyfis.androidaql.DEV_COMMAND`, while `MainActivity` and `ScreenshotPresetRunner` ignore direct `DEV_COMMAND` intents targeted at `MainActivity`.
 - **Background wakeups & idle sleep:**
   - `AqlCompanionDeviceService` (`BIND_COMPANION_DEVICE_SERVICE`) observes paired monitor presence via `CompanionDeviceManager` so `AqlCollectorService` can sleep when the monitor is absent and wake when it returns.
   - `AqlAutoStartReceiver` handles `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` when resume preconditions are met.

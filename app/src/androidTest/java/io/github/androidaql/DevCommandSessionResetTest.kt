@@ -95,8 +95,8 @@ class DevCommandSessionResetTest {
         val traceFile = File(context.filesDir, "hw_bringup_trace.jsonl")
         val initialLineCount = if (traceFile.exists()) traceFile.readLines().size else 0
 
-        val devIntent = Intent(context, MainActivity::class.java).apply {
-            action = AqlCollectorService.ACTION_DEV_COMMAND
+        val devIntent = Intent(AqlCollectorService.ACTION_DEV_COMMAND).apply {
+            component = ComponentName(context.packageName, MainActivity.DEV_COMMAND_ALIAS_CLASS)
             putExtra("strategy", AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE.id)
             putExtra("dedup_fdcd", false)
             putExtra("retry_sec", 5)
@@ -185,6 +185,41 @@ class DevCommandSessionResetTest {
         assertFalse(ServicePreferences.hasPersistedAuthToken(context))
         ServicePreferences.saveAuthToken(context, tokenA, macA)
         assertTrue(ServicePreferences.hasPersistedAuthToken(context))
+    }
+
+    @Test
+    fun devCommandTargetedAtMainActivityIsIgnored() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val service = bindCollectorService(context)
+        val initialStrategy = service.devConfig.strategy
+        val otherStrategy = if (initialStrategy == AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE) {
+            AqlCollectorService.KeepAlivePayloadStrategy.AUTO_OFFLINE_SETUP
+        } else {
+            AqlCollectorService.KeepAlivePayloadStrategy.NONE_PASSIVE
+        }
+        val traceFile = File(context.filesDir, "hw_bringup_trace.jsonl")
+        val initialLineCount = if (traceFile.exists()) traceFile.readLines().size else 0
+
+        val directIntent = Intent(context, MainActivity::class.java).apply {
+            action = AqlCollectorService.ACTION_DEV_COMMAND
+            putExtra("strategy", otherStrategy.id)
+            putExtra("reset_session_state", true)
+        }
+
+        ActivityScenario.launch<MainActivity>(directIntent).use {
+            SystemClock.sleep(800)
+            assertEquals(initialStrategy, service.devConfig.strategy)
+            val newLines = if (traceFile.exists()) {
+                val allLines = traceFile.readLines()
+                if (allLines.size > initialLineCount) allLines.subList(initialLineCount, allLines.size) else emptyList()
+            } else {
+                emptyList()
+            }
+            assertFalse(
+                "Expected direct MainActivity DEV_COMMAND intent to be ignored",
+                newLines.any { it.contains("\"DEV_STATE_RESET\"") }
+            )
+        }
     }
 
     private fun bindCollectorService(context: Context): AqlCollectorService {

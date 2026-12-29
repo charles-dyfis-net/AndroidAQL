@@ -1,9 +1,11 @@
 package io.github.androidaql
 
+import io.github.androidaql.service.AqlCollectorService
 import io.github.androidaql.storage.AqlRingBufferStore
 import io.github.androidaql.storage.SessionSliceRecord
 import io.github.androidaql.storage.TimelineNoteRecord
 import io.github.androidaql.ui.LiveTabController
+import io.github.androidaql.ui.MainActivity
 import io.github.androidaql.ui.TripDialogs
 import io.github.androidaql.ui.TripSliceCardRenderer
 import io.github.androidaql.ui.XlsxShareCoordinator
@@ -144,5 +146,45 @@ class MainActivityUiHelpersTest {
         assertFalse(LiveTabController.hasReportedBatteryPct(-1))
         assertFalse(LiveTabController.hasReportedBatteryPct(101))
         assertFalse(LiveTabController.hasReportedBatteryPct(255))
+    }
+
+    @Test
+    fun isDevCommandEntryIntentRequiresAliasComponentAndAction() {
+        assertTrue(
+            MainActivity.isDevCommandEntryIntent(
+                AqlCollectorService.ACTION_DEV_COMMAND,
+                MainActivity.DEV_COMMAND_ALIAS_CLASS
+            )
+        )
+        assertFalse(
+            MainActivity.isDevCommandEntryIntent(
+                AqlCollectorService.ACTION_DEV_COMMAND,
+                "io.github.androidaql.ui.MainActivity"
+            )
+        )
+        assertFalse(
+            MainActivity.isDevCommandEntryIntent(
+                AqlCollectorService.ACTION_DEV_COMMAND,
+                null
+            )
+        )
+        assertFalse(
+            MainActivity.isDevCommandEntryIntent(
+                AqlCollectorService.ACTION_DEV_COMMAND,
+                "com.example.DevCommandActivity"
+            )
+        )
+        assertFalse(
+            MainActivity.isDevCommandEntryIntent(
+                "android.intent.action.MAIN",
+                MainActivity.DEV_COMMAND_ALIAS_CLASS
+            )
+        )
+        assertFalse(
+            MainActivity.isDevCommandEntryIntent(
+                null,
+                MainActivity.DEV_COMMAND_ALIAS_CLASS
+            )
+        )
     }
 }

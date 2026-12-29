@@ -323,7 +323,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildServiceStartIntent(sourceIntent: Intent?): Intent =
         Intent(this, AqlCollectorService::class.java).apply {
-            if (sourceIntent?.action == AqlCollectorService.ACTION_DEV_COMMAND &&
+            if (sourceIntent != null &&
+                isDevCommandEntryIntent(sourceIntent) &&
                 AqlCollectorService.isDevCommandAuthorized(this@MainActivity)
             ) {
                 action = sourceIntent.action
@@ -503,7 +504,7 @@ class MainActivity : AppCompatActivity() {
         if (isBlockedByIncompatibleStorage) return
         permissionsCoordinator.captureCompanionLinkRequestFromIntent(intent)
         permissionsCoordinator.captureBackgroundLocationRequestFromIntent(intent)
-        if (intent.action == AqlCollectorService.ACTION_DEV_COMMAND &&
+        if (isDevCommandEntryIntent(intent) &&
             AqlCollectorService.isDevCommandAuthorized(this)
         ) {
             ContextCompat.startForegroundService(this, buildServiceStartIntent(intent))
@@ -1070,6 +1071,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        internal const val DEV_COMMAND_ALIAS_CLASS = "io.github.androidaql.ui.DevCommandActivity"
+
+        internal fun isDevCommandEntryIntent(action: String?, componentClassName: String?): Boolean =
+            action == AqlCollectorService.ACTION_DEV_COMMAND &&
+                componentClassName == DEV_COMMAND_ALIAS_CLASS
+
+        internal fun isDevCommandEntryIntent(intent: Intent?): Boolean =
+            isDevCommandEntryIntent(intent?.action, intent?.component?.className)
+
         const val MIN_PORTRAIT_SLICER_HEIGHT_DP = TripFormatters.MIN_PORTRAIT_SLICER_HEIGHT_DP
         const val MAX_PORTRAIT_SLICER_HEIGHT_DP = TripFormatters.MAX_PORTRAIT_SLICER_HEIGHT_DP
         const val PORTRAIT_SLICER_HEIGHT_FRACTION = TripFormatters.PORTRAIT_SLICER_HEIGHT_FRACTION

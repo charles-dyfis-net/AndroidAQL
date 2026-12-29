@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional
 
 
 PACKAGE_NAME = "net.dyfis.androidaql"
-ACTIVITY_COMPONENT = "net.dyfis.androidaql/io.github.androidaql.ui.MainActivity"
+ACTIVITY_COMPONENT = "net.dyfis.androidaql/io.github.androidaql.ui.DevCommandActivity"
 ACTION_DEV_COMMAND = "net.dyfis.androidaql.DEV_COMMAND"
 
 
