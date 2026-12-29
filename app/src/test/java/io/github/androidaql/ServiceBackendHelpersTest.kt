@@ -1153,4 +1153,82 @@ class ServiceBackendHelpersTest {
             BleScanController.computeScanStartThrottleDelayMs(recent, t0 - 5_000L)
         )
     }
+
+    @Test
+    fun decideScanResyncActionDeferringForcedSyncWhenThrottled() {
+        assertEquals(
+            BleScanController.ScanResyncAction.NO_CHANGE,
+            BleScanController.decideScanResyncAction(
+                isScanning = false,
+                isSleeping = false,
+                configChanged = true,
+                force = true,
+                msSinceLastScanStart = 20_000L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 0L
+            )
+        )
+        assertEquals(
+            BleScanController.ScanResyncAction.NO_CHANGE,
+            BleScanController.decideScanResyncAction(
+                isScanning = true,
+                isSleeping = true,
+                configChanged = true,
+                force = true,
+                msSinceLastScanStart = 20_000L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 0L
+            )
+        )
+        assertEquals(
+            BleScanController.ScanResyncAction.NO_CHANGE,
+            BleScanController.decideScanResyncAction(
+                isScanning = true,
+                isSleeping = false,
+                configChanged = false,
+                force = true,
+                msSinceLastScanStart = 20_000L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 0L
+            )
+        )
+        assertEquals(
+            BleScanController.ScanResyncAction.SKIP_MIN_INTERVAL,
+            BleScanController.decideScanResyncAction(
+                isScanning = true,
+                isSleeping = false,
+                configChanged = true,
+                force = false,
+                msSinceLastScanStart = 5_000L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 0L
+            )
+        )
+        // Forced sync skips MIN_SCAN_MODE_SWITCH_INTERVAL_MS when budget allows.
+        assertEquals(
+            BleScanController.ScanResyncAction.RESTART_NOW,
+            BleScanController.decideScanResyncAction(
+                isScanning = true,
+                isSleeping = false,
+                configChanged = true,
+                force = true,
+                msSinceLastScanStart = 500L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 0L
+            )
+        )
+        // Forced sync still defers when out of scan-start budget so a working scan is never stopped.
+        assertEquals(
+            BleScanController.ScanResyncAction.DEFER_FOR_THROTTLE,
+            BleScanController.decideScanResyncAction(
+                isScanning = true,
+                isSleeping = false,
+                configChanged = true,
+                force = true,
+                msSinceLastScanStart = 20_000L,
+                minSwitchIntervalMs = 10_000L,
+                throttleDelayMs = 12_000L
+            )
+        )
+    }
 }

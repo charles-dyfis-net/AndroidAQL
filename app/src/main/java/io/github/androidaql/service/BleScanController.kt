@@ -63,6 +63,13 @@ internal class BleScanController(
         fun notifyListeners()
     }
 
+    internal enum class ScanResyncAction {
+        NO_CHANGE,
+        SKIP_MIN_INTERVAL,
+        DEFER_FOR_THROTTLE,
+        RESTART_NOW
+    }
+
     private data class ScanDecisionContext(
         val collectorState: ExcursionStateMachine.CollectorState,
         val hasActiveGattSession: Boolean,
@@ -85,6 +92,7 @@ internal class BleScanController(
         private set
     private var activeScanMode: Int = -1
     private var activeIncludeFe95Filter: Boolean = true
+    private var activeStrictFdcdFilter: Boolean = true
     var activeScanReportDelayMs: Long = 0L
         private set
     private var lastScanStartMs: Long = 0L
@@ -104,10 +112,28 @@ internal class BleScanController(
     private val lastNonFdcdLogMsByMac = HashMap<String, Long>()
     private val recentScanStartElapsedMs = ArrayDeque<Long>()
     private var pendingDeferredStartRunnable: Runnable? = null
+    private var pendingDeferredResyncRunnable: Runnable? = null
+    private var pendingFailureRetryRunnable: Runnable? = null
 
     private fun cancelDeferredStart() {
         pendingDeferredStartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDeferredStartRunnable = null
+    }
+
+    private fun cancelDeferredResync() {
+        pendingDeferredResyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDeferredResyncRunnable = null
+    }
+
+    private fun cancelFailureRetry() {
+        pendingFailureRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingFailureRetryRunnable = null
+    }
+
+    private fun cancelAllPendingRunnables() {
+        cancelDeferredStart()
+        cancelDeferredResync()
+        cancelFailureRetry()
     }
 
     private fun computeScanContext(nowMs: Long = System.currentTimeMillis()): ScanDecisionContext {
@@ -188,8 +214,7 @@ internal class BleScanController(
         if (strictFdcdFilterEnabled != strict) {
             strictFdcdFilterEnabled = strict
             if (isScanning) {
-                stopBleScan()
-                startBleScan()
+                syncBleScanModeIfNeeded(force = true)
             }
             callbacks.notifyListeners()
         }
@@ -218,40 +243,83 @@ internal class BleScanController(
     }
 
     fun syncBleScanModeIfNeeded(force: Boolean = false) {
-        if (!isScanning || callbacks.isSleepingForAbsentCompanion()) return
         val nowMs = System.currentTimeMillis()
         val ctx = computeScanContext(nowMs)
         val desiredMode = computeDesiredBleScanMode(ctx)
         val desiredIncludeFe95 = computeDesiredIncludeFe95Filter(ctx)
         val desiredReportDelayMs = computeDesiredBleScanReportDelayMs(ctx)
-        if (desiredMode == activeScanMode &&
-            desiredIncludeFe95 == activeIncludeFe95Filter &&
-            desiredReportDelayMs == activeScanReportDelayMs
-        ) {
-            return
-        }
-        if (!force && (nowMs - lastScanStartMs) < AqlCollectorService.MIN_SCAN_MODE_SWITCH_INTERVAL_MS) return
-        if (!force &&
-            computeScanStartThrottleDelayMs(recentScanStartElapsedMs, SystemClock.elapsedRealtime()) > 0L
-        ) {
-            return
-        }
-        callbacks.hwLogger.logEvent(
-            "BLE_SCAN_MODE_CHANGED",
-            mapOf(
-                "from_mode" to activeScanMode,
-                "to_mode" to desiredMode,
-                "from_fe95" to activeIncludeFe95Filter,
-                "to_fe95" to desiredIncludeFe95,
-                "from_report_delay_ms" to activeScanReportDelayMs,
-                "to_report_delay_ms" to desiredReportDelayMs,
-                "state" to ctx.collectorState.name,
-                "external_power" to ctx.isExternalPowerConnected,
-                "battery_scan_profile" to ctx.batteryScanProfile.id
-            )
+        val configChanged = desiredMode != activeScanMode ||
+            desiredIncludeFe95 != activeIncludeFe95Filter ||
+            desiredReportDelayMs != activeScanReportDelayMs ||
+            strictFdcdFilterEnabled != activeStrictFdcdFilter
+        val throttleDelayMs = computeScanStartThrottleDelayMs(
+            recentScanStartElapsedMs,
+            SystemClock.elapsedRealtime()
         )
-        stopBleScan()
-        startBleScan()
+        when (
+            decideScanResyncAction(
+                isScanning = isScanning,
+                isSleeping = callbacks.isSleepingForAbsentCompanion(),
+                configChanged = configChanged,
+                force = force,
+                msSinceLastScanStart = nowMs - lastScanStartMs,
+                minSwitchIntervalMs = AqlCollectorService.MIN_SCAN_MODE_SWITCH_INTERVAL_MS,
+                throttleDelayMs = throttleDelayMs
+            )
+        ) {
+            ScanResyncAction.NO_CHANGE -> {
+                cancelDeferredResync()
+                return
+            }
+            ScanResyncAction.SKIP_MIN_INTERVAL -> return
+            ScanResyncAction.DEFER_FOR_THROTTLE -> {
+                if (pendingDeferredResyncRunnable == null) {
+                    callbacks.hwLogger.logEvent(
+                        "BLE_SCAN_RESYNC_DEFERRED",
+                        mapOf(
+                            "delay_ms" to throttleDelayMs,
+                            "recent_starts" to recentScanStartElapsedMs.size,
+                            "window_ms" to SCAN_START_THROTTLE_WINDOW_MS,
+                            "force" to force,
+                            "strict_software_filter" to strictFdcdFilterEnabled,
+                            "to_mode" to desiredMode,
+                            "to_fe95" to desiredIncludeFe95,
+                            "to_report_delay_ms" to desiredReportDelayMs
+                        )
+                    )
+                    val runnable = Runnable {
+                        pendingDeferredResyncRunnable = null
+                        if (isScanning && !callbacks.isSleepingForAbsentCompanion()) {
+                            syncBleScanModeIfNeeded(force = true)
+                        }
+                    }
+                    pendingDeferredResyncRunnable = runnable
+                    mainHandler.postDelayed(runnable, throttleDelayMs)
+                }
+                return
+            }
+            ScanResyncAction.RESTART_NOW -> {
+                cancelDeferredResync()
+                callbacks.hwLogger.logEvent(
+                    "BLE_SCAN_MODE_CHANGED",
+                    mapOf(
+                        "from_mode" to activeScanMode,
+                        "to_mode" to desiredMode,
+                        "from_fe95" to activeIncludeFe95Filter,
+                        "to_fe95" to desiredIncludeFe95,
+                        "from_strict" to activeStrictFdcdFilter,
+                        "to_strict" to strictFdcdFilterEnabled,
+                        "from_report_delay_ms" to activeScanReportDelayMs,
+                        "to_report_delay_ms" to desiredReportDelayMs,
+                        "state" to ctx.collectorState.name,
+                        "external_power" to ctx.isExternalPowerConnected,
+                        "battery_scan_profile" to ctx.batteryScanProfile.id
+                    )
+                )
+                stopBleScan()
+                startBleScan()
+            }
+        }
     }
 
     /**
@@ -342,6 +410,7 @@ internal class BleScanController(
 
         if (isScanning) {
             cancelDeferredStart()
+            cancelFailureRetry()
             return
         }
         val nowElapsedMs = SystemClock.elapsedRealtime()
@@ -368,6 +437,8 @@ internal class BleScanController(
             return
         }
         cancelDeferredStart()
+        cancelDeferredResync()
+        cancelFailureRetry()
         try {
             val ctx = computeScanContext()
             val desiredMode = computeDesiredBleScanMode(ctx)
@@ -385,6 +456,7 @@ internal class BleScanController(
             isScanning = true
             activeScanMode = desiredMode
             activeIncludeFe95Filter = desiredIncludeFe95
+            activeStrictFdcdFilter = strictFdcdFilterEnabled
             activeScanReportDelayMs = desiredReportDelayMs
             lastScanStartMs = System.currentTimeMillis()
             lastAnyScanResultMs = lastScanStartMs
@@ -418,7 +490,7 @@ internal class BleScanController(
 
     @SuppressLint("MissingPermission")
     fun stopBleScan(force: Boolean = false) {
-        cancelDeferredStart()
+        cancelAllPendingRunnables()
         if (!isScanning && !force) return
         try {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
@@ -494,12 +566,16 @@ internal class BleScanController(
             lastBatchFlushMs = 0L
             callbacks.hwLogger.logEvent("BLE_SCAN_FAILED", mapOf("error_code" to errorCode))
             // SCAN_FAILED_ALREADY_STARTED = 1: unconditionally clear any stale registration before retrying
-            mainHandler.postDelayed({
+            cancelFailureRetry()
+            val runnable = Runnable {
+                pendingFailureRetryRunnable = null
                 stopBleScan(force = true)
                 if (!callbacks.isSleepingForAbsentCompanion()) {
                     startBleScan()
                 }
-            }, 1_500L)
+            }
+            pendingFailureRetryRunnable = runnable
+            mainHandler.postDelayed(runnable, 1_500L)
         }
 
         @SuppressLint("MissingPermission")
@@ -764,6 +840,21 @@ internal class BleScanController(
         const val BATCHED_NO_RESULTS_MIN_RUN_MS = 240_000L
         const val MAX_SCAN_STARTS_PER_THROTTLE_WINDOW = 4
         const val SCAN_START_THROTTLE_WINDOW_MS = 31_000L
+
+        internal fun decideScanResyncAction(
+            isScanning: Boolean,
+            isSleeping: Boolean,
+            configChanged: Boolean,
+            force: Boolean,
+            msSinceLastScanStart: Long,
+            minSwitchIntervalMs: Long,
+            throttleDelayMs: Long
+        ): ScanResyncAction {
+            if (!isScanning || isSleeping || !configChanged) return ScanResyncAction.NO_CHANGE
+            if (!force && msSinceLastScanStart < minSwitchIntervalMs) return ScanResyncAction.SKIP_MIN_INTERVAL
+            if (throttleDelayMs > 0L) return ScanResyncAction.DEFER_FOR_THROTTLE
+            return ScanResyncAction.RESTART_NOW
+        }
 
         internal fun computeScanStartThrottleDelayMs(
             recentStartTimestampsMs: ArrayDeque<Long>,

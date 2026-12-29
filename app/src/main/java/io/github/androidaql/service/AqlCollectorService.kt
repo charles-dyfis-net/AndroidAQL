@@ -993,9 +993,11 @@ class AqlCollectorService : Service() {
             refreshWifiAndPlaceState(reRegisterWifiCallback = true)
         }
         ensureWatchdogScheduled()
-        startBleScan()
         if (intent?.action == ACTION_DEV_COMMAND && isDevCommandAuthorized(this)) {
             devCommandHandler.handleDevCommandIntent(intent)
+        }
+        if (!gattSessionController.hasActiveGattSession()) {
+            startBleScan()
         }
         val demoDataEnabled = hotUiPrefsCache.demoDataEnabled
         val persistedDemoStream = ServicePreferences.isDemoStreamEnabled(this)
