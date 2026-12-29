@@ -31,9 +31,11 @@ Do not record your key path with `nix flake lock` or commit a `flake.lock` that 
 
 ## Build and flash
 
-This needs an `aarch64-linux` builder (on a Mac, a Linux VM with Nix).
+This needs an `aarch64-linux` builder: run it on such a machine or VM, or from any computer, macOS
+included, whose Nix is set up to use one as a remote builder.
 
-    nix build .#sdImage --override-input authorizedKeys path:$PWD/hardware_tests/nix/authorized_keys
+    nix build .#packages.aarch64-linux.sdImage \
+      --override-input authorizedKeys path:$PWD/hardware_tests/nix/authorized_keys
 
 The image is `result/sd-image/*.img.zst`. Decompress it onto an SD card, replacing `/dev/XXX`
 with the card's device. **This erases the device**, so check the name first.
@@ -45,7 +47,7 @@ Connect the test host to wired Ethernet and boot it. It answers as `airslice-bea
 
 ## Update a running test host
 
-From a checkout on the builder, with SSH access to the test host:
+From a checkout on the builder, or on a computer that uses it remotely, with SSH access to the test host:
 
     HOST=aql@airslice-beacon.lan
     SYSTEM=$(nix build .#nixosConfigurations.beacon.config.system.build.toplevel \
