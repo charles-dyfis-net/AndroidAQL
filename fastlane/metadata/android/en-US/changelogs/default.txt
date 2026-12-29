@@ -1,5 +1,6 @@
+v0.7.1:
+• Setting up a monitor with stock firmware now creates a random Bluetooth key for it, replacing one key shared by all installs.
+• Made communication with stock-firmware monitors more robust.
+• Battery level is hidden when the monitor doesn't report it.
 v0.7.0:
-• Enabled lossless compressed AQL2 storage for pinned trips (typically 5–6× smaller), fitting years of pinned history inside Android's 25 MB Auto Backup quota.
-• Existing pinned trips automatically compact in the background on upgrade with zero interruption to viewing or editing.
-v0.6.4:
-• Fixed crashes with very large (11+ day / >2 MB) pinned trips, preserved both trips' samples on merge, and added pinned-storage error guards.
+• Pinned trips are stored 5–6× smaller, fitting years of history in Android's 25 MB backup quota.
