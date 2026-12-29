@@ -1,0 +1,15 @@
+result
+result-*
+
+# Your own SSH public key(s); see README.md
+nix/authorized_keys
+
+# Raw recordings of real hardware: device addresses, local network details
+captures/
+
+# Scratch and inter-agent documents not worth committing
+/tmp/
+
+# Device test output: app logs name the network used
+device_tests/results/
+__pycache__/

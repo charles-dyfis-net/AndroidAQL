@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airslice-beacon"
+version = "0.1.0"
+dependencies = ["bumble"]
+
+[project.scripts]
+airslice-beacon = "airslice_beacon.cli:main"
+
+[tool.setuptools]
+packages = ["airslice_beacon"]
